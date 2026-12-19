@@ -12,8 +12,11 @@
 //!   control's name, in English and Spanish, and the Enter key) are never done by Wayfinder: it
 //!   points at the control and waits for the user's own physical click, or key. Anything else the
 //!   user does instead stops the run. Input sent by programs cannot confirm.
-//! - It stays in the app it started in (dialogs of the same app are followed), never types into a
-//!   password field, stops after `max_steps`, and stops when it repeats itself.
+//! - Shortcuts that close, delete or send (Enter with any modifier, Delete, Alt+F4, Ctrl+W, Ctrl+Q,
+//!   Ctrl+D) are risky steps too, and the Windows key is never pressed.
+//! - It stays in the app it started in (dialogs of the same app are followed) unless the task opens
+//!   another app, which it then follows; it never types into a password field, stops after
+//!   `max_steps`, and stops when it repeats itself.
 
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -21,7 +24,12 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use log::info;
 
-use crate::act;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    VIRTUAL_KEY, VK_CONTROL, VK_DELETE, VK_MENU, VK_RETURN,
+};
+
+use crate::act::{self, Shortcut};
+use crate::apps;
 use crate::brain::{Brain, Language, Step};
 use crate::overlay::{Mark, Overlay, Status};
 use crate::screen;
@@ -38,6 +46,8 @@ const SETTLE: Duration = Duration::from_millis(600);
 const PAUSE_LIMIT: Duration = Duration::from_secs(180);
 /// The same step this many times in a row means it is stuck.
 const SAME_STEP_LIMIT: usize = 4;
+/// How long an app that was opened has to come to the front.
+const APP_START: Duration = Duration::from_secs(10);
 
 /// The user's side of the safety gate. The resident app implements it with low-level input hooks;
 /// the terminal has none, so there risky steps simply stop the run.
@@ -99,7 +109,7 @@ pub struct Report {
     pub took: Duration,
 }
 
-/// Runs a task to its end. `blocked` says whether a window must not be touched.
+/// Runs a task to its end. `blocked` says why a window must not be touched, if it must not.
 pub fn run(
     brain: &Brain,
     task: &Task,
@@ -107,7 +117,7 @@ pub fn run(
     gate: &dyn Gate,
     overlay: Option<&Overlay>,
     say: &Strings,
-    blocked: &dyn Fn(&ForegroundWindow) -> bool,
+    blocked: &dyn Fn(&ForegroundWindow) -> Option<String>,
 ) -> Result<Report> {
     let started = Instant::now();
     let mut steps = Vec::new();
@@ -129,7 +139,7 @@ fn steps_until_the_end(
     gate: &dyn Gate,
     overlay: Option<&Overlay>,
     say: &Strings,
-    blocked: &dyn Fn(&ForegroundWindow) -> bool,
+    blocked: &dyn Fn(&ForegroundWindow) -> Option<String>,
     steps: &mut Vec<DoneStep>,
 ) -> Result<Ending> {
     let show = |status: Status, text: &str, anchor: Option<Rect>| {
@@ -138,6 +148,7 @@ fn steps_until_the_end(
         }
     };
     let mut window = task.window.clone();
+    let mut opened: Option<ForegroundWindow> = None;
     for n in 1..=task.max_steps.max(1) {
         if !wait_while_paused(flags, &show, say, window.rect) {
             return Ok(if flags.cancel.load(Ordering::Relaxed) {
@@ -211,21 +222,32 @@ fn steps_until_the_end(
             if flags.paused.load(Ordering::Relaxed) {
                 continue;
             }
-            if let Err(e) = carry_out(&planned, &window) {
+            if let Planned::Open { app } = &planned {
+                match open_app(app, &window, flags, blocked, say) {
+                    Ok(front) => opened = Some(front),
+                    Err(why) => return Ok(Ending::Stopped(why)),
+                }
+            } else if let Err(e) = carry_out(&planned, &window) {
                 return Ok(Ending::Stopped(format!("{e:#}")));
             }
             false
         };
         steps.push(planned.into_done(by_user));
         std::thread::sleep(SETTLE);
+        // An app the task opened: the next steps happen in its window.
+        if let Some(front) = opened.take() {
+            info!("going on in \"{}\" ({})", front.title, front.app);
+            window = screen::current(&front).unwrap_or(front);
+            continue;
+        }
 
         // A dialog of the same app came up: go on in it. Another app is not followed.
         if let Some(front) = screen::front(&window)
             && front.hwnd != window.hwnd
             && front.app.eq_ignore_ascii_case(&window.app)
         {
-            if blocked(&front) {
-                return Ok(Ending::Stopped(say.blocked.into()));
+            if let Some(why) = blocked(&front) {
+                return Ok(Ending::Stopped(why));
             }
             info!("following the app's window \"{}\"", front.title);
             window = front;
@@ -272,7 +294,10 @@ enum Planned {
     },
     Press {
         key: String,
-        vk: u16,
+        shortcut: Shortcut,
+    },
+    Open {
+        app: String,
     },
     Finished(Ending),
 }
@@ -289,6 +314,7 @@ impl Planned {
             }
             Planned::Use { element, .. } => format!("click {} \"{}\"", element.kind, element.name),
             Planned::Press { key, .. } => format!("press {key}"),
+            Planned::Open { app } => format!("open app \"{app}\""),
             Planned::Finished(_) => String::new(),
         }
     }
@@ -314,6 +340,13 @@ impl Planned {
                 action: "press".into(),
                 kind: "key",
                 name: key,
+                by_user,
+            },
+            Planned::Open { app } => DoneStep {
+                line,
+                action: "open".into(),
+                kind: "app",
+                name: app,
                 by_user,
             },
             Planned::Finished(_) => unreachable!("a finished step is never done"),
@@ -354,11 +387,19 @@ fn plan(step: &Step, elements: &[UiElement]) -> Result<Planned, String> {
             })
         }
         "press" => {
-            let vk = act::key_named(&step.text)
+            let shortcut = act::shortcut(&step.text)
                 .ok_or_else(|| format!("\"{}\" is not a key Wayfinder presses", step.text))?;
             Ok(Planned::Press {
                 key: step.text.trim().to_string(),
-                vk: vk.0,
+                shortcut,
+            })
+        }
+        "open" => {
+            if step.text.trim().is_empty() {
+                return Err("the model wanted to open an app without naming it".into());
+            }
+            Ok(Planned::Open {
+                app: step.text.trim().to_string(),
             })
         }
         other => Err(format!("unknown action \"{other}\"")),
@@ -372,13 +413,57 @@ fn risky(planned: &Planned) -> Option<(Option<Rect>, Option<u16>)> {
         Planned::Use {
             action, element, ..
         } if action == "click" && is_risky_name(&element.name) => Some((Some(element.rect), None)),
-        Planned::Press { key, vk }
-            if key.eq_ignore_ascii_case("enter") || key.eq_ignore_ascii_case("return") =>
-        {
-            Some((None, Some(*vk)))
+        Planned::Press { shortcut, .. } if is_risky_shortcut(shortcut) => {
+            Some((None, Some(shortcut.key.0)))
         }
         _ => None,
     }
+}
+
+/// Shortcuts that send, delete or close: Enter (alone it sends a form or a message, with Ctrl it
+/// sends a mail), Delete, Alt+F4, and Ctrl+W, Ctrl+Q, Ctrl+D (close a tab, quit, delete a file in
+/// File Explorer).
+pub fn is_risky_shortcut(shortcut: &Shortcut) -> bool {
+    let letter = |c: u8| shortcut.key == VIRTUAL_KEY(c as u16);
+    shortcut.key == VK_RETURN
+        || shortcut.key == VK_DELETE
+        || (shortcut.has(VK_MENU) && shortcut.key == VIRTUAL_KEY(0x73))
+        || (shortcut.has(VK_CONTROL) && (letter(b'W') || letter(b'Q') || letter(b'D')))
+}
+
+/// Starts the app the task asked for and returns its window once it is in front.
+fn open_app(
+    app: &str,
+    from: &ForegroundWindow,
+    flags: &Flags,
+    blocked: &dyn Fn(&ForegroundWindow) -> Option<String>,
+    say: &Strings,
+) -> Result<ForegroundWindow, String> {
+    if from.vm.is_some() {
+        return Err(say.open_in_vm.into());
+    }
+    let found = apps::find(app)
+        .map_err(|e| format!("{e:#}"))?
+        .ok_or_else(|| say.app_not_found.replace("{app}", app))?;
+    found.start().map_err(|e| format!("{e:#}"))?;
+    info!("opened \"{}\"", found.name);
+    let since = Instant::now();
+    while since.elapsed() < APP_START {
+        // Cancelled: the next step sees it and ends the run.
+        if flags.cancel.load(Ordering::Relaxed) {
+            return Ok(from.clone());
+        }
+        if let Ok(front) = crate::uia::foreground_window()
+            && front.hwnd != from.hwnd
+        {
+            return match blocked(&front) {
+                Some(why) => Err(why),
+                None => Ok(front),
+            };
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    Err(say.app_not_front.replace("{app}", &found.name))
 }
 
 /// Words on a control that mean it can do something hard to undo: send, delete, pay, close…
@@ -490,8 +575,8 @@ fn carry_out(planned: &Planned, window: &ForegroundWindow) -> Result<()> {
             let used = screen::use_element(window, element, text)?;
             info!("{used} on {} \"{}\"", element.kind, element.name);
         }
-        Planned::Press { key, vk } => screen::press(window, key, *vk)?,
-        Planned::Finished(_) => {}
+        Planned::Press { key, shortcut } => screen::press(window, key, shortcut)?,
+        Planned::Open { .. } | Planned::Finished(_) => {}
     }
     Ok(())
 }
@@ -523,6 +608,7 @@ pub fn useful_path(steps: &[DoneStep]) -> Vec<String> {
     path.into_iter()
         .map(|s| match s.action.as_str() {
             "press" => format!("press {}", s.name),
+            "open" => format!("open app \"{}\"", s.name),
             "type" => format!("type into {} \"{}\"", s.kind, s.name),
             _ => format!("click {} \"{}\"", s.kind, s.name),
         })
@@ -560,6 +646,248 @@ pub fn do_prefix(text: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Words a spoken request may start with that say nothing yet: "please", "okay", "oye"…
+const FILLERS: &[&str] = &[
+    "please",
+    "okay",
+    "ok",
+    "so",
+    "hey",
+    "now",
+    "and",
+    "por favor",
+    "oye",
+    "bueno",
+    "ahora",
+    "y",
+    "a ver",
+    "porfa",
+];
+/// A request that starts like this asks to be shown or told, not to be done for the user.
+const QUESTION_STARTS: &[&str] = &[
+    "how",
+    "where",
+    "what",
+    "which",
+    "why",
+    "when",
+    "who",
+    "is",
+    "are",
+    "does",
+    "do i",
+    "can i",
+    "could i",
+    "should",
+    "show me",
+    "teach me",
+    "tell me",
+    "explain",
+    "help me find",
+    "como",
+    "donde",
+    "que",
+    "cual",
+    "cuales",
+    "por que",
+    "cuando",
+    "quien",
+    "ensename",
+    "muestrame",
+    "dime",
+    "explicame",
+    "puedo",
+    "se puede",
+    "hay",
+    "no",
+];
+/// Asking politely is still asking for it to be done: "can you open…", "¿puedes abrir…?".
+const POLITE_STARTS: &[&str] = &[
+    "can you",
+    "could you",
+    "would you",
+    "will you",
+    "i want you to",
+    "i need you to",
+    "puedes",
+    "podrias",
+    "me puedes",
+    "me podrias",
+    "quiero que",
+    "necesito que",
+];
+/// Verbs that open a request to do something, in English and Spanish (imperative, and the
+/// infinitive people often use when they speak to a computer).
+const COMMAND_VERBS: &[&str] = &[
+    "open",
+    "close",
+    "create",
+    "make",
+    "click",
+    "press",
+    "type",
+    "write",
+    "search",
+    "find",
+    "play",
+    "pause",
+    "resume",
+    "switch",
+    "turn",
+    "change",
+    "set",
+    "select",
+    "choose",
+    "pick",
+    "delete",
+    "remove",
+    "save",
+    "rename",
+    "move",
+    "copy",
+    "paste",
+    "start",
+    "launch",
+    "run",
+    "enable",
+    "disable",
+    "add",
+    "go",
+    "navigate",
+    "minimize",
+    "maximize",
+    "scroll",
+    "download",
+    "send",
+    "sort",
+    "mute",
+    "unmute",
+    "refresh",
+    "reload",
+    "empty",
+    "clear",
+    "put",
+    "show",
+    "hide",
+    "check",
+    "uncheck",
+    "toggle",
+    "zoom",
+    "undo",
+    "redo",
+    "abre",
+    "abrir",
+    "cierra",
+    "cerrar",
+    "crea",
+    "crear",
+    "haz",
+    "hacer",
+    "dale",
+    "da",
+    "pulsa",
+    "presiona",
+    "aprieta",
+    "escribe",
+    "escribir",
+    "busca",
+    "buscar",
+    "pon",
+    "ponme",
+    "poner",
+    "reproduce",
+    "pausa",
+    "deten",
+    "para",
+    "cambia",
+    "cambiar",
+    "activa",
+    "activar",
+    "desactiva",
+    "desactivar",
+    "selecciona",
+    "elige",
+    "borra",
+    "borrar",
+    "elimina",
+    "eliminar",
+    "guarda",
+    "guardar",
+    "renombra",
+    "mueve",
+    "mover",
+    "copia",
+    "copiar",
+    "pega",
+    "pegar",
+    "inicia",
+    "iniciar",
+    "ejecuta",
+    "agrega",
+    "agregar",
+    "anade",
+    "quita",
+    "quitar",
+    "minimiza",
+    "maximiza",
+    "baja",
+    "sube",
+    "descarga",
+    "descargar",
+    "envia",
+    "enviar",
+    "manda",
+    "ve",
+    "entra",
+    "ordena",
+    "silencia",
+    "actualiza",
+    "recarga",
+    "vacia",
+    "limpia",
+    "muestra",
+    "oculta",
+    "marca",
+    "desmarca",
+    "apaga",
+    "enciende",
+    "deshaz",
+    "rehaz",
+    "llevame",
+];
+
+/// Whether a request asks for something to be done ("open File Explorer", "abre el explorador y
+/// crea una carpeta") rather than shown or explained ("where is…", "¿cómo cambio…?", "show me…").
+/// When unsure, it is not: pointing never changes anything.
+pub fn is_command(text: &str) -> bool {
+    let mut plain = apps::plain(text);
+    loop {
+        let before = plain.len();
+        for filler in FILLERS {
+            if let Some(rest) = plain.strip_prefix(filler)
+                && (rest.is_empty() || rest.starts_with(' '))
+            {
+                plain = rest.trim_start().to_string();
+            }
+        }
+        if plain.len() == before {
+            break;
+        }
+    }
+    let starts = |phrase: &str| {
+        plain
+            .strip_prefix(phrase)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+    };
+    if POLITE_STARTS.iter().any(|p| starts(p)) {
+        return true;
+    }
+    if QUESTION_STARTS.iter().any(|q| starts(q)) || text.contains('?') {
+        return false;
+    }
+    COMMAND_VERBS.iter().any(|v| starts(v))
 }
 
 #[cfg(test)]
@@ -635,8 +963,17 @@ mod tests {
         ));
         assert!(plan(&step("click", Some(9), ""), &list).is_err());
         assert!(plan(&step("type", Some(2), ""), &list).is_err());
-        assert!(plan(&step("press", None, "Delete"), &list).is_err());
-        assert!(plan(&step("press", None, "F4"), &list).is_err());
+        assert!(plan(&step("press", None, "win+r"), &list).is_err());
+        assert!(plan(&step("press", None, "q"), &list).is_err());
+        assert!(matches!(
+            plan(&step("press", None, "ctrl+t"), &list),
+            Ok(Planned::Press { .. })
+        ));
+        assert!(matches!(
+            plan(&step("open", None, "File Explorer"), &list),
+            Ok(Planned::Open { .. })
+        ));
+        assert!(plan(&step("open", None, " "), &list).is_err());
         assert!(matches!(
             plan(&step("done", None, ""), &list),
             Ok(Planned::Finished(Ending::Done(_)))
@@ -650,6 +987,34 @@ mod tests {
         assert!(risky(&plan(&step("click", Some(1), ""), &list).unwrap()).is_none());
         assert!(risky(&plan(&step("press", None, "Enter"), &list).unwrap()).is_some());
         assert!(risky(&plan(&step("press", None, "Tab"), &list).unwrap()).is_none());
+        for key in [
+            "ctrl+enter",
+            "Delete",
+            "alt+F4",
+            "ctrl+w",
+            "ctrl+shift+w",
+            "ctrl+q",
+            "ctrl+d",
+        ] {
+            assert!(
+                risky(&plan(&step("press", None, key), &list).unwrap()).is_some(),
+                "{key}"
+            );
+        }
+        for key in [
+            "ctrl+t",
+            "ctrl+n",
+            "ctrl+shift+n",
+            "F2",
+            "alt+left",
+            "ctrl+l",
+        ] {
+            assert!(
+                risky(&plan(&step("press", None, key), &list).unwrap()).is_none(),
+                "{key}"
+            );
+        }
+        assert!(risky(&plan(&step("open", None, "Notepad"), &list).unwrap()).is_none());
         // Typing is not risky by itself: it can be undone; sending it is the risky step.
         assert!(risky(&plan(&step("type", Some(3), "hola"), &list).unwrap()).is_none());
     }
@@ -703,5 +1068,37 @@ mod tests {
         );
         assert_eq!(do_prefix("doing the dishes"), None);
         assert_eq!(do_prefix("¿dónde veo el historial?"), None);
+    }
+
+    #[test]
+    fn commands_are_told_from_questions() {
+        for command in [
+            "Open the File Manager and create a new folder called Test.",
+            "Abre el explorador y crea una carpeta que se llame Test.",
+            "Please close this tab.",
+            "Por favor, cierra esta pestaña.",
+            "Okay, switch to dark mode.",
+            "Can you open Notepad?",
+            "¿Puedes abrir el bloc de notas?",
+            "Cambia el tema a oscuro.",
+            "Pon la canción siguiente",
+            "Show hidden files",
+        ] {
+            assert!(is_command(command), "{command}");
+        }
+        for question in [
+            "Show me how to change the background on the Windows desktop.",
+            "¿Dónde está la configuración?",
+            "Where is the history",
+            "How do I open settings?",
+            "Enséñame a cambiar el fondo",
+            "Muéstrame dónde se guarda",
+            "No, it's in the View menu.",
+            "Qué hace este botón",
+            "The weather today",
+            "",
+        ] {
+            assert!(!is_command(question), "{question}");
+        }
     }
 }

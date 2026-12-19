@@ -119,9 +119,85 @@ pub fn is_noise(text: &str) -> bool {
     t.chars().filter(|c| c.is_alphanumeric()).count() < 2 || NOISE.contains(&t.as_str())
 }
 
+/// Whisper sometimes loops at the end of a request, saying a sentence or a few words again and
+/// again ("…called Test. Now we're going to create a folder called Test. Now we're going to
+/// create a folder c"). The text is cut where the loop starts repeating: one copy is kept.
+pub fn without_repeats(text: &str) -> String {
+    let words = |s: &str| -> Vec<String> {
+        s.split_whitespace()
+            .map(|w| {
+                w.chars()
+                    .filter(|c| c.is_alphanumeric())
+                    .collect::<String>()
+                    .to_lowercase()
+            })
+            .filter(|w| !w.is_empty())
+            .collect()
+    };
+    // A sentence said again (three words or more).
+    let mut starts = vec![0];
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if matches!(c, '.' | '!' | '?' | '…')
+            && chars.peek().is_some_and(|(_, next)| next.is_whitespace())
+        {
+            starts.push(i + c.len_utf8());
+        }
+    }
+    starts.push(text.len());
+    let sentences: Vec<Vec<String>> = starts
+        .windows(2)
+        .map(|w| words(&text[w[0]..w[1]]))
+        .collect();
+    for i in 1..sentences.len() {
+        if sentences[i].len() >= 3 && sentences[..i].contains(&sentences[i]) {
+            return text[..starts[i]].trim_end().to_string();
+        }
+    }
+    // A few words said three times in a row, without a full stop.
+    let all: Vec<&str> = text.split_whitespace().collect();
+    let plain = words(text);
+    if plain.len() == all.len() {
+        for len in 2..=8 {
+            for at in 0..plain.len().saturating_sub(3 * len - 1) {
+                let first = &plain[at..at + len];
+                if first == &plain[at + len..at + 2 * len]
+                    && first == &plain[at + 2 * len..at + 3 * len]
+                {
+                    return all[..at + len].join(" ");
+                }
+            }
+        }
+    }
+    text.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whisper_loops_are_cut() {
+        assert_eq!(
+            without_repeats(
+                "Open the File Manager and create a new folder called Test. Now, we're going to \
+                 create a new folder called Test. Now, we're going to create a new folder called \
+                 Test. Now, we're going to create a new folder c"
+            ),
+            "Open the File Manager and create a new folder called Test. Now, we're going to \
+             create a new folder called Test."
+        );
+        assert_eq!(
+            without_repeats("go to settings go to settings go to settings go to"),
+            "go to settings"
+        );
+        // Said once, or said twice on purpose, it stays.
+        let once = "Abre el explorador. Luego crea una carpeta.";
+        assert_eq!(without_repeats(once), once);
+        let twice = "Close it. Close it.";
+        assert_eq!(without_repeats(twice), twice);
+        assert_eq!(without_repeats("very very good"), "very very good");
+    }
 
     #[test]
     fn silence_lines_are_not_requests() {

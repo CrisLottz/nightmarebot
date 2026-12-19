@@ -421,6 +421,9 @@ pub struct State {
     pub wake_off: bool,
     /// Spoken answers were turned off in the menu.
     pub speak_off: bool,
+    /// "Do what I ask" was turned off in the menu: a command is then only carried out when it
+    /// starts with "hazlo" / "do it" or comes by the "do it" hotkey.
+    pub obey_off: bool,
     /// The language the user speaks, picked in the menu: `es`, `en`, or empty to let Whisper
     /// detect it on each request.
     pub speech_language: String,

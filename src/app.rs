@@ -91,6 +91,7 @@ const ID_QUIT: usize = 5;
 const ID_LESSONS: usize = 6;
 const ID_WAKE: usize = 7;
 const ID_SPEAK: usize = 8;
+const ID_OBEY: usize = 9;
 /// "Language you speak": detect it, Spanish, English.
 const ID_SPEECH: usize = 20;
 const SPEECH_CHOICES: [&str; 3] = ["", "es", "en"];
@@ -842,6 +843,12 @@ fn show_menu(hwnd: HWND) {
             };
             item(menu, MF_STRING | check, ID_SPEAK, ui.speak_answers);
         }
+        let check = if State::load().obey_off {
+            Default::default()
+        } else {
+            MF_CHECKED
+        };
+        item(menu, MF_STRING | check, ID_OBEY, ui.obey);
         let check = if autostart_on {
             MF_CHECKED
         } else {
@@ -923,6 +930,17 @@ fn show_menu(hwnd: HWND) {
             info!("spoken answers {}", if speak_off { "off" } else { "on" });
             if let Err(e) = (State { speak_off, ..state }).save() {
                 warn!("could not save the voice's state: {e:#}");
+            }
+        }
+        ID_OBEY => {
+            let state = State::load();
+            let obey_off = !state.obey_off;
+            info!(
+                "doing what is asked without \"do it\": {}",
+                if obey_off { "off" } else { "on" }
+            );
+            if let Err(e) = (State { obey_off, ..state }).save() {
+                warn!("could not save the menu's state: {e:#}");
             }
         }
         ID_QUIT => quit(),

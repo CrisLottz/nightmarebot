@@ -5,7 +5,6 @@
 //! rectangles already on this PC's screen.
 
 use anyhow::Result;
-use windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY;
 
 use crate::uia::{self, ForegroundWindow, UiSnapshot};
 use crate::{act, capture, guest};
@@ -44,14 +43,14 @@ pub fn use_element(
 }
 
 /// Presses a key in the window, which must be in front.
-pub fn press(window: &ForegroundWindow, key: &str, vk: u16) -> Result<()> {
+pub fn press(window: &ForegroundWindow, key: &str, shortcut: &act::Shortcut) -> Result<()> {
     if let Some(vm) = &window.vm {
         return guest::press(window, vm, key);
     }
     if uia::foreground_window().map(|w| w.hwnd).ok() != Some(window.hwnd) {
         anyhow::bail!("bring the window to the front so I can press {key} in it");
     }
-    act::press(VIRTUAL_KEY(vk))
+    act::press_shortcut(shortcut)
 }
 
 /// The front window now, in the same place: this PC's, or the VM's for a window inside it.

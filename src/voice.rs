@@ -45,6 +45,8 @@ const NO_SPEECH: Duration = Duration::from_secs(6);
 const LEAD_IN_SECONDS: f32 = 0.3;
 /// How long after an answer "no, …" corrects it.
 const CORRECTION_WINDOW: Duration = Duration::from_secs(120);
+/// How long a command said without "hazlo" is shown before it is carried out.
+const AUTO_PREVIEW: Duration = Duration::from_secs(2);
 /// How long after an answer the user's click says whether it was right.
 pub const CLICK_WINDOW: Duration = Duration::from_secs(30);
 
@@ -325,9 +327,9 @@ impl Assistant {
         let anchor = Some(window.rect);
         let result = match self.see(window) {
             Ok(window) if self.blocked(&window) => Ok(Outcome::Blocked),
-            Ok(window) => self
-                .start_servers()
-                .and_then(|_| self.do_task(task, guess_language(task), window, flags, &|_| {})),
+            Ok(window) => self.start_servers().and_then(|_| {
+                self.do_task(task, guess_language(task), window, flags, &|_| {}, false)
+            }),
             Err(e) => Err(e),
         };
         self.finish(result, flags, anchor)
@@ -482,6 +484,11 @@ impl Assistant {
         )?;
         // "Wayfinder, where is…": the name is how it was called, not part of the request.
         heard.text = wake::strip_name(&heard.text, &self.config.wake.words).to_string();
+        let kept = speech::without_repeats(&heard.text);
+        if kept != heard.text {
+            info!("Whisper repeated itself: the repeated end was cut");
+            heard.text = kept;
+        }
         info!(
             "heard ({}) in {} ms: {}",
             heard.language,
@@ -498,12 +505,17 @@ impl Assistant {
             .or_else(|| Language::from_whisper(&heard.language))
             .unwrap_or_else(|| guess_language(&heard.text));
 
-        // "Do it": by its hotkey, or by starting with "hazlo…" / "do it…". Just "hazlo" does what
-        // was shown last in this window.
-        let task = match (agent::do_prefix(&heard.text), mode) {
-            (Some(task), _) => Some(task),
-            (None, Mode::Do) => Some(heard.text.clone()),
-            (None, Mode::Teach) => None,
+        // "Do it": by its hotkey, by starting with "hazlo…" / "do it…", or, unless it was turned
+        // off in the menu, by asking for something to be done ("abre el explorador…"); a question
+        // is answered by pointing. Just "hazlo" does what was shown last in this window.
+        let obey = !State::load().obey_off;
+        let (task, auto) = match (agent::do_prefix(&heard.text), mode) {
+            (Some(task), _) => (Some(task), false),
+            (None, Mode::Do) => (Some(heard.text.clone()), false),
+            (None, Mode::Teach) if obey && agent::is_command(&heard.text) => {
+                (Some(heard.text.clone()), true)
+            }
+            (None, Mode::Teach) => (None, false),
         };
         if let Some(task) = task {
             let (task, lang) = if task.trim().is_empty() {
@@ -518,7 +530,7 @@ impl Assistant {
             } else {
                 (task, lang)
             };
-            return self.do_task(&task, lang, window, flags, phase);
+            return self.do_task(&task, lang, window, flags, phase, auto);
         }
 
         // "No, it's in the View menu" right after an answer in the same window: ask the same
@@ -541,7 +553,8 @@ impl Assistant {
         self.point(&heard.text, lang, window, flags, None)
     }
 
-    /// Carries out `task` in `window`, step by step, behind the safety gate (see `agent`).
+    /// Carries out `task` in `window`, step by step, behind the safety gate (see `agent`). `auto`:
+    /// the request was taken for a command without "hazlo", so it is shown first for a moment.
     fn do_task(
         &mut self,
         task: &str,
@@ -549,10 +562,28 @@ impl Assistant {
         window: ForegroundWindow,
         flags: &Flags,
         phase: &dyn Fn(Phase),
+        auto: bool,
     ) -> Result<Outcome> {
         let anchor = Some(window.rect);
         let say = strings::for_language(lang);
         self.last = None;
+        if auto {
+            // What was heard, before anything is done: a misheard command can still be stopped.
+            phase(Phase::Doing);
+            self.show(
+                Status::Confirm,
+                &format!("{}: «{task}» · {}", say.about_to, say.esc_cancels),
+                anchor,
+            );
+            let until = Instant::now() + AUTO_PREVIEW;
+            while Instant::now() < until {
+                if flags.cancelled() {
+                    self.hide();
+                    return Ok(Outcome::Cancelled);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
         let private = self.is_private(&window);
         let (brain, local) = self.brain_for(private)?;
         if local && !self.servers.llama.is_ready() {
@@ -583,7 +614,18 @@ impl Assistant {
             think: self.config.do_thinking,
         };
         let config = &self.config;
-        let blocked = |w: &ForegroundWindow| w.names().iter().any(|(t, p)| config.is_blocked(t, p));
+        let journal = &self.journal;
+        // Claude never sees a private window, even one the task opens or comes to.
+        let blocked = |w: &ForegroundWindow| {
+            let names = w.names();
+            if names.iter().any(|(t, p)| config.is_blocked(t, p)) {
+                Some(say.blocked.to_string())
+            } else if !local && names.iter().any(|(t, p)| journal.is_private(t, p)) {
+                Some(say.private_on_cloud.to_string())
+            } else {
+                None
+            }
+        };
         let report = agent::run(
             &brain,
             &job,

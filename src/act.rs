@@ -27,8 +27,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
     KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
     MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_BACK,
-    VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE,
-    VK_TAB, VK_UP,
+    VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LEFT, VK_MENU,
+    VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GetAncestor, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
@@ -253,8 +253,81 @@ pub fn key_named(name: &str) -> Option<VIRTUAL_KEY> {
         "end" => VK_END,
         "space" => VK_SPACE,
         "backspace" => VK_BACK,
-        _ => return None,
+        "delete" | "del" | "supr" => VK_DELETE,
+        "insert" => VK_INSERT,
+        other => {
+            // F1 to F12.
+            let n: u16 = other.strip_prefix('f')?.parse().ok()?;
+            if !(1..=12).contains(&n) {
+                return None;
+            }
+            VIRTUAL_KEY(0x70 + n - 1)
+        }
     })
+}
+
+/// A key and the modifiers held while it is pressed: `ctrl+t`, `alt+left`, `F2`, `Enter`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Shortcut {
+    pub modifiers: Vec<VIRTUAL_KEY>,
+    pub key: VIRTUAL_KEY,
+}
+
+impl Shortcut {
+    pub fn has(&self, modifier: VIRTUAL_KEY) -> bool {
+        self.modifiers.contains(&modifier)
+    }
+
+    /// Ctrl, Alt or Shift held, or a function key: something only a shortcut does.
+    pub fn is_combination(&self) -> bool {
+        !self.modifiers.is_empty()
+    }
+}
+
+/// The key or shortcut named `name` ("Enter", "ctrl+t", "ctrl+shift+n", "alt+left", "F2") when
+/// "do it" may press it. A letter or a digit needs Ctrl or Alt (alone it is typing, which "type"
+/// does), and the Windows key is never pressed: Win+R alone would run any command.
+pub fn shortcut(name: &str) -> Option<Shortcut> {
+    let lower = name.trim().to_lowercase();
+    let parts: Vec<&str> = lower.split('+').map(str::trim).collect();
+    let (last, held) = parts.split_last()?;
+    let mut modifiers = Vec::new();
+    for m in held {
+        let vk = match *m {
+            "ctrl" | "control" | "ctl" => VK_CONTROL,
+            "shift" => VK_SHIFT,
+            "alt" => VK_MENU,
+            _ => return None,
+        };
+        if !modifiers.contains(&vk) {
+            modifiers.push(vk);
+        }
+    }
+    let key = match key_named(last) {
+        Some(vk) => vk,
+        None => {
+            let mut chars = last.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None)
+                    if c.is_ascii_alphanumeric()
+                        && (modifiers.contains(&VK_CONTROL) || modifiers.contains(&VK_MENU)) =>
+                {
+                    VIRTUAL_KEY(c.to_ascii_uppercase() as u16)
+                }
+                _ => return None,
+            }
+        }
+    };
+    Some(Shortcut { modifiers, key })
+}
+
+/// Presses a shortcut: its modifiers down, the key, then the modifiers up in reverse.
+pub fn press_shortcut(shortcut: &Shortcut) -> Result<()> {
+    let mut inputs: Vec<INPUT> = shortcut.modifiers.iter().map(|m| key(*m, false)).collect();
+    inputs.push(key(shortcut.key, false));
+    inputs.push(key(shortcut.key, true));
+    inputs.extend(shortcut.modifiers.iter().rev().map(|m| key(*m, true)));
+    send(&inputs)
 }
 
 pub fn press(vk: VIRTUAL_KEY) -> Result<()> {
@@ -318,7 +391,26 @@ mod tests {
     fn only_known_keys_can_be_pressed() {
         assert_eq!(key_named("Enter"), Some(VK_RETURN));
         assert_eq!(key_named(" page down "), Some(VK_NEXT));
-        assert_eq!(key_named("Delete"), None);
-        assert_eq!(key_named("F4"), None);
+        assert_eq!(key_named("Delete"), Some(VK_DELETE));
+        assert_eq!(key_named("F4"), Some(VIRTUAL_KEY(0x73)));
+        assert_eq!(key_named("F13"), None);
+        assert_eq!(key_named("q"), None);
+    }
+
+    #[test]
+    fn shortcuts_are_read_and_the_windows_key_refused() {
+        let t = shortcut("Ctrl+T").unwrap();
+        assert_eq!(t.modifiers, [VK_CONTROL]);
+        assert_eq!(t.key, VIRTUAL_KEY(b'T' as u16));
+        let n = shortcut(" ctrl + shift + n ").unwrap();
+        assert_eq!(n.modifiers, [VK_CONTROL, VK_SHIFT]);
+        assert_eq!(shortcut("alt+left").unwrap().key, VK_LEFT);
+        assert_eq!(shortcut("enter").unwrap().modifiers, []);
+        assert_eq!(shortcut("F2").unwrap().key, VIRTUAL_KEY(0x71));
+        assert!(shortcut("win+r").is_none());
+        assert!(shortcut("t").is_none(), "a letter alone is typing");
+        assert!(shortcut("shift+t").is_none(), "so is a capital letter");
+        assert!(shortcut("ctrl+").is_none());
+        assert!(shortcut("ctrl+tab").is_some());
     }
 }

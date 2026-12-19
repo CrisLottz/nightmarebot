@@ -28,8 +28,9 @@ The icon's menu:
 - **Open settings**, **Open logs**, **Open what it learned**, **Start with Windows** (a value under your user's `Run` key; no admin rights).
 - **Listen for "Wayfinder"**: the wake word, on and off (when the settings enable it).
 - **Say the answers out loud**: [spoken answers](#spoken-answers), on and off (when the settings enable them).
+- **Do what I ask without saying "do it"**: on by default. A request that asks for something to be done ("open File Explorer and create a folder called Test", "abre el bloc de notas") is carried out; a question ("where…", "¿cómo…?", "show me…", "enséñame…") is answered by pointing. Off, only the ways below make it act.
 
-To have it **do** the task instead, press **Ctrl+Alt+Shift+Space** (`do_hotkey`), or start the request with "do it…" / "hazlo…" ("hazlo: cambia a modo científico"). Just "do it" after an answer does what it just showed you. See [Do it](#do-it).
+To have it **do** the task in any case, press **Ctrl+Alt+Shift+Space** (`do_hotkey`), or start the request with "do it…" / "hazlo…" ("hazlo: cambia a modo científico"). Just "do it" after an answer does what it just showed you. See [Do it](#do-it).
 
 The icon's colour says what it is doing: pink waiting, red listening, amber thinking, teal doing.
 
@@ -53,7 +54,11 @@ Para calcular la raíz cuadrada, haz clic en el botón 'Raíz cuadrada'.
 
 ## Do it
 
-Wayfinder can carry a task out in the window, one step at a time: it reads the window's controls, the model picks the next step (click a control, type into a field, press a key, or say it is done), the ring shows what it is about to use for a moment, and it uses it.
+Wayfinder can carry a task out in the window, one step at a time: it reads the window's controls, the model picks the next step (click a control, type into a field, press a key or a shortcut, open an app, or say it is done), the ring shows what it is about to use for a moment, and it uses it.
+
+- **Shortcuts**: Ctrl, Alt and Shift with a letter, a digit or a named key (`ctrl+t`, `ctrl+shift+n`, `alt+left`), and F1 to F12. The Windows key is never pressed: Win+R alone would run any command.
+- **Opening an app**: when the task needs another app than the window in front ("open File Explorer and…"), it starts it as a click in the Start menu would, by its name there (any app in `Get-StartApps`, in the language of Windows, plus everyday names such as "file manager" or "configuración"), and goes on in its window. Not inside a VM yet.
+- **Commands said without "do it"**: what was heard is shown for 2 s first ("I'll do it: «…» · Esc cancels"), so a misheard request can be stopped before anything happens. A transcript where Whisper repeated itself at the end is cut where the loop starts.
 
 Controls are used through UI Automation (Invoke, Select, Toggle, Expand, SetValue), so it needs no mouse and works on a window that is not in front. A real click is sent only for a control that offers none of those, and only if nothing covers it.
 
@@ -71,8 +76,8 @@ Controls are used through UI Automation (Invoke, Select, Toggle, Expand, SetValu
 **The safety gate does not depend on the model:**
 
 - **You can take over at any time.** A key, a click, the wheel or moving the mouse pauses the task (shortcuts with Ctrl, Alt or Win do not, so the hotkeys work). The hotkey goes on; **Esc** stops at any moment.
-- **Risky steps are yours.** A control whose name means sending, deleting, paying, buying, closing, accepting, signing, installing or confirming ("Send", "Eliminar", "Don't save", "Yes" in a confirmation dialog…), in English or Spanish, and the Enter key, are never used by Wayfinder. It points at the control and waits up to a minute for **your own physical click** on it (or the key); anything else you do stops the task. Input sent by programs, Wayfinder's included, cannot confirm.
-- It stays in the app it started in (following that app's dialogs), never types into a password field, never reads blocked windows, stops after `max_steps` (12) and stops when it repeats the same step.
+- **Risky steps are yours.** A control whose name means sending, deleting, paying, buying, closing, accepting, signing, installing or confirming ("Send", "Eliminar", "Don't save", "Yes" in a confirmation dialog…), in English or Spanish, and the shortcuts that send, delete or close (Enter with any modifier, Delete, Alt+F4, Ctrl+W, Ctrl+Q, Ctrl+D), are never used by Wayfinder. It points at the control and waits up to a minute for **your own physical click** on it (or the key); anything else you do stops the task. Input sent by programs, Wayfinder's included, cannot confirm.
+- It stays in the app it started in (following that app's dialogs) unless the task opens another app; with Claude it stops at a window in `private`. It never types into a password field, never reads blocked windows, stops after `max_steps` (12) and stops when it repeats the same step.
 
 The model reasons before each step (`do_thinking`). On a 4B model that is the difference between "12 × 7" done right and the model losing count (it typed 7 × 123456… without it); it costs about 5 s a step instead of 3. Measured on Windows Calculator with Holo3.1-4B:
 
@@ -284,7 +289,7 @@ cargo build --release
 
 1. **Teach me** — overlay that points with a ring and a label, hotkey, voice questions. *Done.*
    - **Lessons and session log** — learns from your clicks and corrections; a digest of each session for your notes. *Done.*
-2. **Do it** — clicks and typing through UI Automation, behind a safety gate: your input pauses it, Esc stops it, risky steps are left to your own click. *Done.* Next: tasks in windows without accessible controls (from a screenshot).
+2. **Do it** — clicks, typing, shortcuts and opening apps through UI Automation, behind a safety gate: your input pauses it, Esc stops it, risky steps are left to your own click; a command is carried out without "do it" when it asks for something to be done. *Done.* Next: tasks in windows without accessible controls (from a screenshot).
 3. **Wake word** — a tiny on-device model that only knows "Wayfinder", so nothing else you say is ever processed; your own voice and names trained locally. *Done.*
 4. **Hyper-V guests** — a small agent inside a Hyper-V VM, reached over a Hyper-V socket, so Wayfinder can work inside the VM too. *Done.*
 5. **Spoken answers** — Windows' voices or Kokoro, local. *Done.* A heavier model is a settings entry (see [How well it points](#how-well-it-points)).

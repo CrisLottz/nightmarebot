@@ -313,7 +313,7 @@ impl Brain {
         // "Two" in `reply` and picked the id of "Nine".)
         let names = serde_json::to_string(&element_names(snapshot))?;
         let schema = format!(
-            r#"{{"type":"object","properties":{{"reply":{{"type":"string"}},"action":{{"enum":["click","type","press","done","stop"]}},"name":{{"anyOf":[{{"enum":{names}}},{{"type":"null"}}]}},"text":{{"type":"string"}}}},"required":["reply","action","name","text"]}}"#
+            r#"{{"type":"object","properties":{{"reply":{{"type":"string"}},"action":{{"enum":["click","type","press","open","done","stop"]}},"name":{{"anyOf":[{{"enum":{names}}},{{"type":"null"}}]}},"text":{{"type":"string"}}}},"required":["reply","action","name","text"]}}"#
         );
         let content = self.chat_raw(
             &self.do_system,
@@ -393,10 +393,14 @@ pub fn step_prompt(
     }
     out.push_str(&format!(
         "Choose the next single step. `action`: \"click\" an element; \"type\" puts `text` into an \
-         edit element, replacing what is there; \"press\" presses one key named in `text` (Enter, \
-         Tab, Escape, Up, Down, Left, Right, PageUp, PageDown, Home, End, Space, Backspace); \
-         \"done\" when the list shows the task is finished; \"stop\" when it cannot be done in this \
-         window. `name` is the element's name for \"click\" and \"type\", otherwise null. \
+         edit element, replacing what is there; \"press\" presses the key or shortcut named in \
+         `text` (Enter, Tab, Escape, Up, Down, Left, Right, PageUp, PageDown, Home, End, Space, \
+         Backspace, Delete, F1 to F12, or a shortcut such as ctrl+t, ctrl+shift+n, alt+left); \
+         \"open\" starts the app named in `text` as the Start menu calls it (\"File Explorer\", \
+         \"Settings\", \"Notepad\"), when the task needs an app other than this window's, and the \
+         next steps happen in its window; \"done\" when the list shows the task is finished; \
+         \"stop\" when it cannot be done. `name` is the element's name for \"click\" and \"type\", \
+         otherwise null. \
          {BEHIND_A_MENU_LIST} Write `reply` first, in {}: for a step, a few words on what you do \
          now; for \"done\" or \"stop\", the result or the reason.",
         lang.name()

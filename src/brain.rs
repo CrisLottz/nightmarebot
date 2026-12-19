@@ -40,6 +40,14 @@ earlier in the conversation (in the notes), or what follows plainly from them (a
 summary, a translation); when neither has the answer, say so in one sentence. `reply` is read out loud: plain sentences, no lists, no markdown, at most three short \
 sentences unless the user asks for something to be read out word for word.";
 
+const TOUR_SYSTEM: &str = "You are {name}, a desktop assistant that shows the user around a \
+window: you point at its main parts, numbered in the order worth knowing, each with a `label` of at \
+most four words, and say in `reply`, in two or three short sentences, what the window is for. You \
+never click.";
+
+/// The most parts a tour points at.
+pub const TOUR_MARKS: usize = 5;
+
 /// How much of the window's text goes into a question answered in words: enough for an email or
 /// a page of a document, short enough for the local model's context.
 const WORDS_TEXT_CHARS: usize = 8000;
@@ -156,6 +164,28 @@ pub struct Brain {
     system: String,
     do_system: String,
     words_system: String,
+    tour_system: String,
+}
+
+/// A tour of a window (see `Brain::tour`): what it is for, and its main parts, in order.
+#[derive(Debug, Clone)]
+pub struct Tour {
+    pub reply: String,
+    /// Element ids from the snapshot, with their labels.
+    pub marks: Vec<(usize, String)>,
+    pub took: Duration,
+}
+
+#[derive(Deserialize)]
+struct TourReply {
+    reply: String,
+    marks: Vec<TourMark>,
+}
+
+#[derive(Deserialize)]
+struct TourMark {
+    element: i64,
+    label: String,
 }
 
 /// How much the local model may write: a pointer or a step, an answer in words, or a step thought
@@ -233,6 +263,7 @@ impl Brain {
             system: SYSTEM.replace("{name}", name),
             do_system: DO_SYSTEM.replace("{name}", name),
             words_system: WORDS_SYSTEM.replace("{name}", name),
+            tour_system: TOUR_SYSTEM.replace("{name}", name),
         }
     }
 
@@ -419,6 +450,66 @@ impl Brain {
         })
     }
 
+    /// A tour of the window: its main parts (up to `TOUR_MARKS`, from the accessibility list, in
+    /// order, each once) with short labels, and what the window is for.
+    pub fn tour(
+        &self,
+        request: &str,
+        lang: Language,
+        snapshot: &UiSnapshot,
+        notes: &[String],
+    ) -> Result<Tour> {
+        let started = Instant::now();
+        let mut prompt = element_prompt_head(snapshot);
+        prompt.push_str(&notes_block(notes));
+        prompt.push_str(&format!(
+            "\nUser: {request}\nPick up to {TOUR_MARKS} elements that matter most for what the user \
+             asks, the main parts of the window in a sensible order, each with a `label` of at most \
+             four words. Write `reply` and the labels in {}.",
+            lang.name()
+        ));
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "reply": { "type": "string" },
+                "marks": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "element": { "type": "integer" },
+                            "label": { "type": "string" }
+                        },
+                        "required": ["element", "label"]
+                    },
+                    "maxItems": TOUR_MARKS
+                }
+            },
+            "required": ["reply", "marks"]
+        });
+        let content = self.chat_raw(
+            &self.tour_system,
+            vec![json!({ "type": "text", "text": prompt })],
+            &serde_json::to_string(&schema)?,
+            Room::Words,
+        )?;
+        let parsed: TourReply = serde_json::from_str(&content)
+            .with_context(|| format!("the model answered {content:?}"))?;
+        let mut marks: Vec<(usize, String)> = Vec::new();
+        for m in parsed.marks {
+            let id = m.element.max(0) as usize;
+            if snapshot.element(id).is_some() && marks.iter().all(|(seen, _)| *seen != id) {
+                marks.push((id, m.label));
+            }
+        }
+        marks.truncate(TOUR_MARKS);
+        Ok(Tour {
+            reply: parsed.reply.trim().to_string(),
+            marks,
+            took: started.elapsed(),
+        })
+    }
+
     fn chat(&self, system: &str, user: Vec<Value>, schema: Value) -> Result<String> {
         self.chat_raw(system, user, &serde_json::to_string(&schema)?, Room::Short)
     }
@@ -550,6 +641,22 @@ pub fn words_prompt(
     out
 }
 
+/// The window and its numbered elements, as pointing and tours give them to the model.
+fn element_prompt_head(snapshot: &UiSnapshot) -> String {
+    let mut out = format!(
+        "Window: \"{}\" ({})\nElements (id kind \"name\"):\n",
+        snapshot.window.title, snapshot.window.process
+    );
+    for e in &snapshot.elements {
+        if e.name.is_empty() {
+            out.push_str(&format!("{} {}\n", e.id, e.kind));
+        } else {
+            out.push_str(&format!("{} {} \"{}\"\n", e.id, e.kind, e.name));
+        }
+    }
+    out
+}
+
 /// How "do it" names an element: its name, or `#id` when it has none.
 pub fn step_name(e: &crate::uia::UiElement) -> String {
     if e.name.trim().is_empty() {
@@ -594,17 +701,7 @@ pub fn element_prompt(
     snapshot: &UiSnapshot,
     notes: &[String],
 ) -> String {
-    let mut out = format!(
-        "Window: \"{}\" ({})\nElements (id kind \"name\"):\n",
-        snapshot.window.title, snapshot.window.process
-    );
-    for e in &snapshot.elements {
-        if e.name.is_empty() {
-            out.push_str(&format!("{} {}\n", e.id, e.kind));
-        } else {
-            out.push_str(&format!("{} {} \"{}\"\n", e.id, e.kind, e.name));
-        }
-    }
+    let mut out = element_prompt_head(snapshot);
     out.push_str(&notes_block(notes));
     out.push_str(&format!(
         "\nUser: {request}\n\

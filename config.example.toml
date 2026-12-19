@@ -13,6 +13,9 @@ screenshot_max_side = 1280
 # Seconds the ring stays around what Wayfinder points at.
 point_seconds = 10
 
+# The color of the rings, labels and answers, as "#RRGGBB" (empty: the default pink, #FF3D7F).
+accent = ""
+
 # The key that starts a request.
 hotkey = "Ctrl+Alt+Space"
 

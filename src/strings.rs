@@ -38,6 +38,7 @@ pub struct Strings {
     pub open_lessons: &'static str,
     pub open_preferences: &'static str,
     pub forget_preferences: &'static str,
+    pub clear_drawings: &'static str,
     /// A preference was kept; `{what}` is it.
     pub remembered: &'static str,
     pub forgot: &'static str,
@@ -113,6 +114,7 @@ pub static EN: Strings = Strings {
     open_lessons: "Open what it learned",
     open_preferences: "Open my preferences",
     forget_preferences: "Forget my preferences",
+    clear_drawings: "Clear the drawings",
     remembered: "I'll keep it in mind: {what}",
     forgot: "Done: I forgot what you asked me to keep in mind.",
     listen_for: "Listen for",
@@ -184,6 +186,7 @@ pub static ES: Strings = Strings {
     open_lessons: "Abrir lo aprendido",
     open_preferences: "Abrir mis preferencias",
     forget_preferences: "Olvidar mis preferencias",
+    clear_drawings: "Borrar los dibujos",
     remembered: "Lo tendré en cuenta: {what}",
     forgot: "Listo: olvidé lo que me pediste tener en cuenta.",
     listen_for: "Escuchar",

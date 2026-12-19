@@ -30,7 +30,7 @@ use crate::conversation::{self, Conversation, Kind};
 use crate::intent;
 use crate::journal::{self, Ended, Entry, Journal};
 use crate::lessons::{self, How, Lessons};
-use crate::overlay::{Overlay, Status};
+use crate::overlay::{Mark, Overlay, Status};
 use crate::preferences;
 use crate::servers::Servers;
 use crate::speech;
@@ -59,6 +59,10 @@ const WORDS_ELEMENTS: usize = 200;
 pub const WORDS: &str = "words";
 /// The `place` of a request that added a preference or forgot them (kept out of the journal).
 pub const PREFERENCES: &str = "preferences";
+/// The `place` of a tour of the window: its main parts numbered on screen.
+pub const TOUR: &str = "tour";
+/// The `place` of a request that cleared the drawings.
+pub const CLEARED: &str = "cleared";
 
 /// Set from other threads while a request runs.
 #[derive(Default)]
@@ -314,7 +318,9 @@ impl Assistant {
     /// Keeps an answered request in the conversation, for a follow-up.
     fn remember(&mut self, result: &Result<Outcome>, app: &str, private: bool) {
         let (request, reply, kind) = match result {
-            Ok(Outcome::Answered { place, .. }) if place == PREFERENCES => return,
+            Ok(Outcome::Answered { place, .. }) if place == PREFERENCES || place == CLEARED => {
+                return;
+            }
             Ok(Outcome::Answered {
                 request,
                 reply,
@@ -369,6 +375,10 @@ impl Assistant {
                     if let Some(command) = preferences::command(request) {
                         let anchor = Some(window.rect);
                         self.preference(command, request, lang, anchor)
+                    } else if intent::wants_clear(request) {
+                        Ok(self.clear(request, lang))
+                    } else if intent::wants_tour(request) {
+                        self.tour(request, lang, window, flags)
                     } else if self.wants_words(request) {
                         self.explain(request, lang, window, flags)
                     } else {
@@ -433,7 +443,9 @@ impl Assistant {
         let (ended, request, target, took, correction) = match result {
             Ok(Outcome::Blocked) => return,
             // What the user asked to keep in mind is in its own file, not in the session log.
-            Ok(Outcome::Answered { place, .. }) if place == PREFERENCES => return,
+            Ok(Outcome::Answered { place, .. }) if place == PREFERENCES || place == CLEARED => {
+                return;
+            }
             Ok(Outcome::Answered {
                 request,
                 took,
@@ -582,6 +594,10 @@ impl Assistant {
         if let Some(command) = preferences::command(&heard.text) {
             return self.preference(command, &heard.text, lang, anchor);
         }
+        // "Borra los dibujos" (before commands: "borra" is one).
+        if intent::wants_clear(&heard.text) {
+            return Ok(self.clear(&heard.text, lang));
+        }
 
         // "Do it": by its hotkey, by starting with "hazlo…" / "do it…", or, unless it was turned
         // off in the menu, by asking for something to be done ("abre el explorador…"); a question
@@ -628,6 +644,9 @@ impl Assistant {
             };
             return self.point(&last.request, last.lang, window, flags, Some(fix));
         }
+        if intent::wants_tour(&heard.text) {
+            return self.tour(&heard.text, lang, window, flags);
+        }
         if self.wants_words(&heard.text) {
             return self.explain(&heard.text, lang, window, flags);
         }
@@ -670,6 +689,106 @@ impl Assistant {
         })
     }
 
+    /// Takes the drawings and the answer off the screen ("borra los dibujos").
+    fn clear(&mut self, request: &str, lang: Language) -> Outcome {
+        self.hide();
+        info!("drawings cleared");
+        Outcome::Answered {
+            request: request.to_string(),
+            language: lang,
+            target: None,
+            reply: String::new(),
+            label: String::new(),
+            place: CLEARED.into(),
+            took: Duration::ZERO,
+            from_memory: false,
+            correction: false,
+        }
+    }
+
+    /// Waits for the local model when it is the one answering and still loading, showing so.
+    /// `None` when cancelled meanwhile; otherwise how long it waited.
+    fn wait_for_local(
+        &mut self,
+        local: bool,
+        loading: &str,
+        thinking: &str,
+        anchor: Option<Rect>,
+        flags: &Flags,
+    ) -> Result<Option<Duration>> {
+        if !local || self.servers.llama.is_ready() {
+            return Ok(Some(Duration::ZERO));
+        }
+        let since = Instant::now();
+        self.show(Status::Loading, loading, anchor);
+        if !self.servers.llama.wait_ready(&flags.cancel)? {
+            return Ok(None);
+        }
+        self.show(Status::Thinking, thinking, anchor);
+        Ok(Some(since.elapsed()))
+    }
+
+    /// Shows the user around `window` ("explícame esta ventana", "show me around"): its main
+    /// parts numbered on screen, and what it is for, shown and said. A window without enough
+    /// controls is answered in words instead.
+    fn tour(
+        &mut self,
+        request: &str,
+        lang: Language,
+        window: ForegroundWindow,
+        flags: &Flags,
+    ) -> Result<Outcome> {
+        let anchor = Some(window.rect);
+        let say = strings::for_language(lang);
+        let thinking = format!("{}: {request}", say.thinking);
+        self.show(Status::Thinking, &thinking, anchor);
+        let started = Instant::now();
+        let snapshot = screen::snapshot(&window, teach::MAX_ELEMENTS)?;
+        if snapshot.elements.len() < teach::MIN_ELEMENTS {
+            return self.explain(request, lang, window, flags);
+        }
+        let private = self.is_private(&window);
+        let (brain, local) = self.brain_for(private)?;
+        let loading = format!("{}: {request}", say.loading);
+        let Some(waited) = self.wait_for_local(local, &loading, &thinking, anchor, flags)? else {
+            return Ok(Outcome::Cancelled);
+        };
+        let mut notes = preferences::notes(&preferences::load());
+        notes.extend(self.conversation.notes(!local));
+        let tour = brain.tour(request, lang, &snapshot, &notes);
+        self.servers.touch();
+        let tour = tour?;
+        if flags.cancelled() {
+            return Ok(Outcome::Cancelled);
+        }
+        info!(
+            "tour in {} ms: {} parts",
+            tour.took.as_millis(),
+            tour.marks.len()
+        );
+        if let Some(o) = &self.overlay {
+            o.clear_marks();
+            for (id, label) in &tour.marks {
+                if let Some(e) = snapshot.element(*id) {
+                    o.mark(Mark::Area(e.rect), label);
+                }
+            }
+            o.status(Status::Answer, &tour.reply, anchor);
+        }
+        self.say(&tour.reply, lang);
+        Ok(Outcome::Answered {
+            request: request.to_string(),
+            language: lang,
+            target: None,
+            reply: tour.reply,
+            label: String::new(),
+            place: TOUR.into(),
+            took: started.elapsed().saturating_sub(waited),
+            from_memory: false,
+            correction: false,
+        })
+    }
+
     /// Whether a request is answered in words: a question about the window, or a follow-up of
     /// an answer in words a moment ago ("¿y la segunda?").
     fn wants_words(&mut self, request: &str) -> bool {
@@ -702,21 +821,10 @@ impl Assistant {
                 None
             }
         };
-        let mut waited = Duration::ZERO;
-        if local && !self.servers.llama.is_ready() {
-            let since = Instant::now();
-            self.show(
-                Status::Loading,
-                &format!("{}: {request}", say.loading),
-                anchor,
-            );
-            let ready = self.servers.llama.wait_ready(&flags.cancel)?;
-            waited = since.elapsed();
-            if !ready {
-                return Ok(Outcome::Cancelled);
-            }
-            self.show(Status::Thinking, &thinking, anchor);
-        }
+        let loading = format!("{}: {request}", say.loading);
+        let Some(waited) = self.wait_for_local(local, &loading, &thinking, anchor, flags)? else {
+            return Ok(Outcome::Cancelled);
+        };
         let mut notes = preferences::notes(&preferences::load());
         notes.extend(self.conversation.notes(!local));
         let words = brain.answer_in_words(request, lang, &snapshot, png.as_deref(), &notes);
@@ -946,6 +1054,15 @@ impl Assistant {
             question.lessons = Some(&self.lessons);
         }
         let (hwnd, process, vm) = (window.hwnd, window.app.clone(), window.vm.clone());
+        // The ring of the answer just before, kept next to this one for a follow-up.
+        let earlier = (fix.is_none() && conversation::follows_up(asked))
+            .then(|| {
+                self.last
+                    .as_ref()
+                    .filter(|l| l.hwnd == hwnd && l.at.elapsed() < CORRECTION_WINDOW)
+                    .map(|l| (l.element.rect, l.label.clone()))
+            })
+            .flatten();
         // The model may still be loading: wait for it only if memory does not know the answer.
         let (llama, overlay) = (&mut self.servers.llama, self.overlay.as_ref());
         let mut waited = Duration::ZERO;
@@ -976,7 +1093,15 @@ impl Assistant {
         }
         if let Some(o) = &self.overlay {
             if let Some(mark) = found.mark {
-                o.point(mark, &found.answer.label);
+                // "¿Y ese?" right after an answer in the same window: both rings stay, numbered.
+                match &earlier {
+                    Some((rect, label)) => {
+                        o.clear_marks();
+                        o.mark(Mark::Area(*rect), label);
+                        o.mark(mark, &found.answer.label);
+                    }
+                    None => o.point(mark, &found.answer.label),
+                }
             }
             o.status(Status::Answer, &found.answer.reply, anchor);
         }

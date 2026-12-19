@@ -27,7 +27,7 @@ The icon's menu:
 - **Model**: switch between the models listed in the settings (for example a computer-use model, a general one, or [Claude](#claude-optional-and-paid)). The new one loads on the next request.
 - **Language you speak**: Spanish, English, or detect it on each request. Pick yours if you speak one language: when Whisper guesses wrong (a request that starts with an English name, such as the wake word, tips it towards English), it translates the request instead of writing it down.
 - **Free the memory now**: unloads both models at once, before a game for instance. They also unload by themselves after 30 idle minutes (`idle_unload_minutes`).
-- **Open settings**, **Open logs**, **Open what it learned**, **Open my preferences**, **Forget my preferences** (see [Preferences](#preferences)), **Start with Windows** (a value under your user's `Run` key; no admin rights).
+- **Open settings**, **Open logs**, **Open what it learned**, **Open my preferences**, **Forget my preferences** (see [Preferences](#preferences)), **Clear the drawings** (see [What it draws](#what-it-draws)), **Start with Windows** (a value under your user's `Run` key; no admin rights).
 - **Listen for "Wayfinder"**: the wake word, on and off (when the settings enable it).
 - **Say the answers out loud**: [spoken answers](#spoken-answers), on and off (when the settings enable them).
 - **Do what I ask without saying "do it"**: on by default. A request that asks for something to be done ("open File Explorer and create a folder called Test", "abre el bloc de notas") is carried out; a question ("where…", "¿cómo…?", "show me…", "enséñame…") is answered by pointing. Off, only the ways below make it act.
@@ -260,7 +260,13 @@ The digest keeps only the names of controls (buttons, tabs, menus); a list item,
 ## What it draws
 
 - A **ring** around what to use, pulsing for a moment so the eye finds it, with a short label.
+- **Several numbered rings** at once (up to six):
+  - "Show me around", "explain this window", "what can I do here?", "explícame esta ventana", "¿qué puedo hacer aquí?" give a tour: the window's main parts (up to five), numbered in a sensible order with short labels, and two or three sentences on what the window is for, shown and said.
+  - A follow-up that points again in the same window ("¿y ese?", "and the other one?") keeps the first ring next to the new one, numbered 1 and 2.
+  - Numbered rings stay two minutes. "Clear the drawings", "borra los dibujos", "limpia la pantalla" or **Clear the drawings** in the icon's menu takes them off at once, along with the answer.
 - A **status pill** under the window: what you asked while it thinks, then the answer.
+
+The rings, labels and answers are pink unless `accent = "#RRGGBB"` in the settings says otherwise.
 
 Both are click-through, always-on-top layered windows that never take the focus. They are also excluded from screen capture: Wayfinder's own screenshots never contain its ring, and neither do your screen recordings or screen shares. (`--visible-to-capture` turns that off, which is how the demo above was recorded.)
 
@@ -327,7 +333,7 @@ cargo build --release
 
 ## Roadmap
 
-1. **Teach me** — overlay that points with a ring and a label, hotkey, voice questions; questions about what the window shows are answered in words; follow-ups go on from the last few exchanges. *Done.*
+1. **Teach me** — overlay that points with a ring and a label, hotkey, voice questions; questions about what the window shows are answered in words; follow-ups go on from the last few exchanges; a tour of a window with numbered rings. *Done.*
    - **Lessons and session log** — learns from your clicks and corrections; a digest of each session for your notes. *Done.*
 2. **Do it** — clicks, typing, shortcuts, scrolling, opening apps and switching to open windows through UI Automation, behind a safety gate: your input pauses it, Esc stops it, risky steps are left to your own click; a command is carried out without "do it" when it asks for something to be done. *Done.* Next: tasks in windows without accessible controls (from a screenshot).
 3. **Wake word** — a tiny on-device model that only knows "Wayfinder", so nothing else you say is ever processed; your own voice and names trained locally. *Done.*

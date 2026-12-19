@@ -94,6 +94,7 @@ const ID_SPEAK: usize = 8;
 const ID_OBEY: usize = 9;
 const ID_PREFERENCES: usize = 10;
 const ID_FORGET: usize = 11;
+const ID_CLEAR: usize = 12;
 /// "Language you speak": detect it, Spanish, English.
 const ID_SPEECH: usize = 20;
 const SPEECH_CHOICES: [&str; 3] = ["", "es", "en"];
@@ -820,6 +821,7 @@ fn show_menu(hwnd: HWND) {
         item(menu, MF_STRING, ID_LESSONS, ui.open_lessons);
         item(menu, MF_STRING, ID_PREFERENCES, ui.open_preferences);
         item(menu, MF_STRING, ID_FORGET, ui.forget_preferences);
+        item(menu, MF_STRING, ID_CLEAR, ui.clear_drawings);
         if config.wake.enabled {
             let check = if listening {
                 MF_CHECKED
@@ -911,6 +913,13 @@ fn show_menu(hwnd: HWND) {
             Ok(()) => info!("the preferences were emptied from the menu"),
             Err(e) => warn!("could not empty the preferences: {e:#}"),
         },
+        ID_CLEAR => {
+            with_app(|app| {
+                if let Some(overlay) = &app.overlay {
+                    overlay.hide();
+                }
+            });
+        }
         ID_AUTOSTART => {
             if let Err(e) = autostart::set(!autostart_on) {
                 warn!("start with Windows: {e:#}");
@@ -1112,6 +1121,7 @@ fn work(
     let overlay = match Overlay::start(overlay::Options {
         point_seconds: config.point_seconds,
         visible_to_capture: false,
+        accent: overlay::parse_color(&config.accent),
     }) {
         Ok(o) => Some(o),
         Err(e) => {

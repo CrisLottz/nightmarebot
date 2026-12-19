@@ -79,6 +79,8 @@ pub struct Flags {
     pub paused: AtomicBool,
     /// "Do it": the user's answer to a risky step: 0 waiting, 1 they did it, 2 they did not.
     pub confirm: AtomicU8,
+    /// "Do it": Shift was tapped alone: listen before the next step, to stop or add to the task.
+    pub interject: AtomicBool,
 }
 
 impl Flags {
@@ -87,6 +89,7 @@ impl Flags {
         self.stop_listening.store(false, Ordering::Relaxed);
         self.paused.store(false, Ordering::Relaxed);
         self.confirm.store(0, Ordering::Relaxed);
+        self.interject.store(false, Ordering::Relaxed);
     }
 
     fn cancelled(&self) -> bool {
@@ -1037,6 +1040,19 @@ impl Assistant {
             notes.extend(self.conversation.notes(!local));
         }
         let app = window.app.clone();
+        // Shift during the task: heard by Whisper when it is up (it is, for a spoken task).
+        let whisper = self
+            .servers
+            .whisper
+            .is_ready()
+            .then(|| self.servers.whisper.base_url());
+        let hear = || match &whisper {
+            Some(url) => self.interjection(flags, url),
+            None => {
+                info!("Shift during the task, but speech recognition is not loaded");
+                None
+            }
+        };
         let job = Task {
             request: task,
             lang,
@@ -1045,6 +1061,7 @@ impl Assistant {
             notes,
             think: self.config.do_thinking && !State::load().quick_steps,
             pace: State::load().pace,
+            hear: Some(&hear),
         };
         let config = &self.config;
         let journal = &self.journal;
@@ -1068,6 +1085,7 @@ impl Assistant {
             say,
             &blocked,
         );
+        let task_window = job.window.clone();
         self.servers.touch();
         let report = report?;
         let mut ending = report.ending;
@@ -1080,7 +1098,7 @@ impl Assistant {
             report.steps.len(),
             report.took.as_secs_f32()
         );
-        let anchor = screen::current(&job.window).map(|w| w.rect).or(anchor);
+        let anchor = screen::current(&task_window).map(|w| w.rect).or(anchor);
         match &ending {
             Ending::Done(reply) => {
                 self.show(Status::Answer, reply, anchor);
@@ -1538,6 +1556,35 @@ impl Assistant {
                 .min(recorded.len())
         };
         Ok(Some(audio::to_16k(&recorded[from..], rate)))
+    }
+
+    /// Shift tapped during a task: records until the user stops talking and returns what they
+    /// said, or `None` when nothing was said or it could not be heard. The microphone is open
+    /// only for this.
+    fn interjection(&self, flags: &Flags, whisper: &str) -> Option<String> {
+        let audio = match self.listen(flags, &TapGuard(None)) {
+            Ok(Some(audio)) => audio,
+            Ok(None) => return None,
+            Err(e) => {
+                warn!("could not listen during the task: {e:#}");
+                return None;
+            }
+        };
+        let spoken = State::load().spoken_language();
+        let heard = match speech::transcribe(
+            whisper,
+            &audio::wav(&audio),
+            &self.config.whisper.vocabulary,
+            spoken.map(Language::code),
+        ) {
+            Ok(heard) => heard,
+            Err(e) => {
+                warn!("could not transcribe what was said during the task: {e:#}");
+                return None;
+            }
+        };
+        let text = speech::without_repeats(&heard.text);
+        (!speech::is_noise(&text)).then_some(text)
     }
 
     fn show(&self, status: Status, text: &str, anchor: Option<Rect>) {

@@ -2,7 +2,7 @@
 //!
 //! They stay loaded between requests so answers are fast, and stop after `idle_unload_minutes`
 //! without use to give the VRAM and RAM back. Both run inside a Windows job object that is
-//! closed when NightmareBot exits, so they can never outlive it, even after a crash.
+//! closed when Wayfinder exits, so they can never outlive it, even after a crash.
 
 use std::fs::File;
 use std::os::windows::process::CommandExt;
@@ -134,10 +134,7 @@ impl Server {
             .spawn()
             .with_context(|| format!("starting {}", self.exe.display()))?;
         if let Err(e) = job().and_then(|job| assign(job, &child)) {
-            warn!(
-                "{} is not tied to NightmareBot's lifetime: {e:#}",
-                self.name
-            );
+            warn!("{} is not tied to Wayfinder's lifetime: {e:#}", self.name);
         }
         self.child = Some(child);
 
@@ -243,7 +240,7 @@ impl Servers {
     }
 }
 
-/// One job object for the whole process: closing its last handle (when NightmareBot exits, for
+/// One job object for the whole process: closing its last handle (when Wayfinder exits, for
 /// any reason) kills every process assigned to it.
 fn job() -> Result<HANDLE> {
     static JOB: OnceLock<Mutex<Option<isize>>> = OnceLock::new();

@@ -1,4 +1,4 @@
-//! NightmareBot: a local voice agent for the Windows desktop.
+//! Wayfinder: a local voice agent for the Windows desktop.
 //!
 //! "Teach me", driven from the command line: foreground window → accessibility tree (or a
 //! screenshot) → the local model → a ring and a label on screen around what to use.
@@ -33,13 +33,13 @@ const MAX_ELEMENTS: usize = 80;
 const MIN_ELEMENTS: usize = 3;
 
 const USAGE: &str = "\
-NightmareBot — a local voice agent for the Windows desktop
+Wayfinder — a local voice agent for the Windows desktop
 
 Usage:
-  nightmarebot ask \"<request>\" [--delay S]   point at what the request needs in the foreground window
-  nightmarebot uia [--delay S]               list the foreground window's accessibility elements
-  nightmarebot snap <file.png> [--delay S]   save a screenshot of the foreground window
-  nightmarebot servers                       start the model servers, wait for Enter, stop them
+  wayfinder ask \"<request>\" [--delay S]   point at what the request needs in the foreground window
+  wayfinder uia [--delay S]               list the foreground window's accessibility elements
+  wayfinder snap <file.png> [--delay S]   save a screenshot of the foreground window
+  wayfinder servers                       start the model servers, wait for Enter, stop them
 
 Options:
   --delay S        seconds to wait first, so you can bring the window you want to the front (default 3)
@@ -47,7 +47,7 @@ Options:
   --no-overlay     answer in the terminal only, without drawing on screen
   --visible-to-capture
                    let screenshots and screen recordings see the overlay (for recording demos)
-  --config <path>  config file (default %APPDATA%\\nightmarebot\\config.toml)
+  --config <path>  config file (default %APPDATA%\\wayfinder\\config.toml)
 ";
 
 fn main() {
@@ -124,7 +124,7 @@ fn run(raw: Vec<String>) -> Result<()> {
             let request = args.positional.join(" ");
             if request.trim().is_empty() {
                 bail!(
-                    "ask needs a request, for example: nightmarebot ask \"where do I change the theme?\""
+                    "ask needs a request, for example: wayfinder ask \"where do I change the theme?\""
                 );
             }
             cmd_ask(&load_config()?, &request, &args)
@@ -207,12 +207,12 @@ fn cmd_ask(config: &Config, request: &str, args: &Args) -> Result<()> {
         config.check_paths()?;
         servers.llama.ensure_running()?;
     }
-    let brain = Brain::new(llama_url);
+    let brain = Brain::new(llama_url, &config.name);
 
     let window = target(args)?;
     if config.is_blocked(&window.title, &window.process) {
         bail!(
-            "\"{}\" ({}) is in blocked_windows: NightmareBot leaves it alone",
+            "\"{}\" ({}) is in blocked_windows: Wayfinder leaves it alone",
             window.title,
             window.process
         );

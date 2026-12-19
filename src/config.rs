@@ -1,4 +1,4 @@
-//! Settings, read from `%APPDATA%\nightmarebot\config.toml`.
+//! Settings, read from `%APPDATA%\wayfinder\config.toml`.
 //!
 //! The repository ships `config.example.toml`; the real file (with local paths) lives only on the
 //! user's machine. Every field has a default, so a config only needs the lines that differ.
@@ -15,14 +15,16 @@ pub struct Config {
     pub llama: LlamaConfig,
     /// Speech recognition (whisper.cpp's `whisper-server`).
     pub whisper: WhisperConfig,
+    /// What the assistant is called. It introduces itself with this name.
+    pub name: String,
     /// Minutes without a request before both model servers are stopped to free VRAM and RAM.
     /// 0 keeps them loaded.
     pub idle_unload_minutes: u64,
     /// Longest side, in pixels, of the screenshot sent to the model. Fewer pixels, faster answers.
     pub screenshot_max_side: u32,
-    /// Seconds the ring stays around what NightmareBot points at.
+    /// Seconds the ring stays around what Wayfinder points at.
     pub point_seconds: f32,
-    /// Windows NightmareBot must never read or touch: case-insensitive substrings of the window
+    /// Windows Wayfinder must never read or touch: case-insensitive substrings of the window
     /// title or of the process name (`notepad.exe`).
     pub blocked_windows: Vec<String>,
 }
@@ -55,6 +57,7 @@ impl Default for Config {
         Self {
             llama: LlamaConfig::default(),
             whisper: WhisperConfig::default(),
+            name: "Wayfinder".into(),
             idle_unload_minutes: 30,
             screenshot_max_side: 1280,
             point_seconds: 10.0,
@@ -88,16 +91,16 @@ impl Default for WhisperConfig {
     }
 }
 
-/// `%APPDATA%\nightmarebot`.
+/// `%APPDATA%\wayfinder`.
 pub fn config_dir() -> Result<PathBuf> {
     let appdata = std::env::var_os("APPDATA").context("APPDATA is not set")?;
-    Ok(PathBuf::from(appdata).join("nightmarebot"))
+    Ok(PathBuf::from(appdata).join("wayfinder"))
 }
 
-/// `%LOCALAPPDATA%\nightmarebot`: logs and other files that are not settings.
+/// `%LOCALAPPDATA%\wayfinder`: logs and other files that are not settings.
 pub fn data_dir() -> Result<PathBuf> {
     let local = std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is not set")?;
-    Ok(PathBuf::from(local).join("nightmarebot"))
+    Ok(PathBuf::from(local).join("wayfinder"))
 }
 
 pub fn default_path() -> Result<PathBuf> {

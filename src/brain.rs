@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 
 use crate::uia::UiSnapshot;
 
-const SYSTEM: &str = "You are NightmareBot, a desktop assistant that shows the user where things \
+const SYSTEM: &str = "You are {name}, a desktop assistant that shows the user where things \
 are on their screen. You never click: you point. `reply` is one or two short sentences: what to use \
 now and, if more steps follow, what comes after. `label` is at most four words, drawn next to what \
 you point at.";
@@ -38,7 +38,7 @@ const BEHIND_A_MENU_IMAGE: &str = "When what the user wants is not visible, it i
 menu: point at the menu button that most likely leads there (\u{2630}, \"Open Navigation\", \"More \
 options\", \"Settings\", a menu bar item).";
 
-/// The language NightmareBot answers in.
+/// The language Wayfinder answers in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Language {
     Spanish,
@@ -114,6 +114,7 @@ pub struct Answer {
 pub struct Brain {
     base_url: String,
     agent: ureq::Agent,
+    system: String,
 }
 
 #[derive(Deserialize)]
@@ -131,12 +132,17 @@ struct PointReply {
 }
 
 impl Brain {
-    pub fn new(base_url: String) -> Self {
+    /// `name` is what the assistant is called (the `name` setting), so it can introduce itself.
+    pub fn new(base_url: String, name: &str) -> Self {
         let agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(120)))
             .build()
             .into();
-        Self { base_url, agent }
+        Self {
+            base_url,
+            agent,
+            system: SYSTEM.replace("{name}", name),
+        }
     }
 
     /// Way 1: choose from the accessibility list.
@@ -234,7 +240,7 @@ impl Brain {
     fn chat(&self, user: Vec<Value>, schema: Value) -> Result<String> {
         let body = json!({
             "messages": [
-                { "role": "system", "content": SYSTEM },
+                { "role": "system", "content": self.system },
                 { "role": "user", "content": user }
             ],
             "temperature": 0,
@@ -256,7 +262,7 @@ impl Brain {
 }
 
 /// The accessibility list, one short line per element: `12 button "Settings"`. Positions are
-/// left out on purpose: they cost tokens, and NightmareBot already knows each element's rectangle.
+/// left out on purpose: they cost tokens, and Wayfinder already knows each element's rectangle.
 pub fn element_prompt(request: &str, lang: Language, snapshot: &UiSnapshot) -> String {
     let mut out = format!(
         "Window: \"{}\" ({})\nElements (id kind \"name\"):\n",

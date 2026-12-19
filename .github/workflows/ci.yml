@@ -33,7 +33,7 @@ jobs:
         run: cargo build --release
 
   privacy:
-    if: github.repository == 'CrisLottz/nightmarebot'
+    if: github.repository == 'CrisLottz/wayfinder'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

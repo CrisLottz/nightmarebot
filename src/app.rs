@@ -91,6 +91,9 @@ const ID_QUIT: usize = 5;
 const ID_LESSONS: usize = 6;
 const ID_WAKE: usize = 7;
 const ID_SPEAK: usize = 8;
+/// "Language you speak": detect it, Spanish, English.
+const ID_SPEECH: usize = 20;
+const SPEECH_CHOICES: [&str; 3] = ["", "es", "en"];
 const ID_MODEL: usize = 100;
 
 /// The hidden window, as a raw handle the worker and the hook can post to.
@@ -763,6 +766,11 @@ fn show_menu(hwnd: HWND) {
             let _ = DestroyMenu(menu);
             return;
         };
+        let Ok(languages) = CreatePopupMenu() else {
+            let _ = DestroyMenu(menu);
+            let _ = DestroyMenu(models);
+            return;
+        };
         let item = |m: HMENU, flags, id: usize, text: &str| {
             let _ = AppendMenuW(m, flags, id, &HSTRING::from(text));
         };
@@ -782,6 +790,21 @@ fn show_menu(hwnd: HWND) {
             item(models, MF_STRING | check, ID_MODEL + i, &choice.name);
         }
         item(menu, MF_POPUP, models.0 as usize, ui.model);
+        let speech = State::load().speech_language;
+        for (i, code) in SPEECH_CHOICES.iter().enumerate() {
+            let check = if speech == *code {
+                MF_CHECKED
+            } else {
+                Default::default()
+            };
+            let label = match *code {
+                "es" => "Español",
+                "en" => "English",
+                _ => ui.detect_language,
+            };
+            item(languages, MF_STRING | check, ID_SPEECH + i, label);
+        }
+        item(menu, MF_POPUP, languages.0 as usize, ui.speech_language);
         let loaded = if LOADED.load(Ordering::Relaxed) {
             Default::default()
         } else {
@@ -903,6 +926,20 @@ fn show_menu(hwnd: HWND) {
             }
         }
         ID_QUIT => quit(),
+        id if (ID_SPEECH..ID_SPEECH + SPEECH_CHOICES.len()).contains(&id) => {
+            let code = SPEECH_CHOICES[id - ID_SPEECH];
+            info!(
+                "language spoken: {}",
+                if code.is_empty() { "detected" } else { code }
+            );
+            let state = State {
+                speech_language: code.to_string(),
+                ..State::load()
+            };
+            if let Err(e) = state.save() {
+                warn!("could not save the spoken language: {e:#}");
+            }
+        }
         id if id >= ID_MODEL && id - ID_MODEL < choices.len() => {
             let choice = &choices[id - ID_MODEL];
             let state = State {

@@ -28,6 +28,7 @@ Usage:
                                         tray app can wait for your own click)
   wayfinder-cli bench <questions.toml>  ask a list of questions and count the right answers
   wayfinder-cli uia                     list the foreground window's accessibility elements
+  wayfinder-cli windows                 list the open windows a task can switch to, front first
   wayfinder-cli snap <file.png>         save a screenshot of the foreground window
   wayfinder-cli mics                    list the microphones (for `microphone` in the settings)
   wayfinder-cli lessons                 list what Wayfinder learned from your clicks and corrections
@@ -143,6 +144,12 @@ fn run(raw: Vec<String>) -> Result<()> {
     };
     match args.command.as_str() {
         "uia" => cmd_uia(&target(&args)?),
+        "windows" => {
+            for w in wayfinder::uia::open_windows(30) {
+                println!("{:>10}  {}  \"{}\"", w.hwnd, w.app, w.title);
+            }
+            Ok(())
+        }
         "snap" => {
             let file = args.positional.first().context("snap needs a file name")?;
             cmd_snap(file, &target(&args)?)

@@ -50,6 +50,8 @@ pub struct Strings {
     pub open_in_vm: &'static str,
     pub app_not_found: &'static str,
     pub app_not_front: &'static str,
+    /// A window a task switched to did not come to the front; `{window}` is its app.
+    pub window_not_front: &'static str,
     pub private_on_cloud: &'static str,
     // The journal's digest.
     pub requests: &'static str,
@@ -117,6 +119,7 @@ pub static EN: Strings = Strings {
     open_in_vm: "I cannot open apps inside a VM yet.",
     app_not_found: "There is no app called “{app}” in the Start menu.",
     app_not_front: "{app} opened but did not come to the front.",
+    window_not_front: "The {window} window did not come to the front.",
     private_on_cloud: "This window is private and Claude never sees it, so I stopped here.",
     requests: "requests",
     request_one: "request",
@@ -183,6 +186,7 @@ pub static ES: Strings = Strings {
     open_in_vm: "Todavía no puedo abrir apps dentro de una VM.",
     app_not_found: "No hay ninguna app llamada «{app}» en el menú Inicio.",
     app_not_front: "{app} se abrió pero no pasó al frente.",
+    window_not_front: "La ventana de {window} no pasó al frente.",
     private_on_cloud: "Esta ventana es privada y Claude nunca la ve, así que me detuve aquí.",
     requests: "peticiones",
     request_one: "petición",

@@ -24,9 +24,10 @@ use log::info;
 use crate::act;
 use crate::brain::{Brain, Language, Step};
 use crate::overlay::{Mark, Overlay, Status};
+use crate::screen;
 use crate::strings::Strings;
 use crate::teach::{MAX_ELEMENTS, MIN_ELEMENTS};
-use crate::uia::{self, ForegroundWindow, Rect, UiElement};
+use crate::uia::{ForegroundWindow, Rect, UiElement};
 use crate::voice::Flags;
 
 /// How long the ring shows what is about to be used before it is used.
@@ -145,7 +146,7 @@ fn steps_until_the_end(
                 Ending::Stopped(say.pause_too_long.into())
             });
         }
-        let snapshot = uia::snapshot(window.clone(), MAX_ELEMENTS)?;
+        let snapshot = screen::snapshot(&window, MAX_ELEMENTS)?;
         if snapshot.elements.len() < MIN_ELEMENTS {
             return Ok(Ending::Stopped(say.no_controls.into()));
         }
@@ -219,7 +220,7 @@ fn steps_until_the_end(
         std::thread::sleep(SETTLE);
 
         // A dialog of the same app came up: go on in it. Another app is not followed.
-        if let Ok(front) = uia::foreground_window()
+        if let Some(front) = screen::front(&window)
             && front.hwnd != window.hwnd
             && front.app.eq_ignore_ascii_case(&window.app)
         {
@@ -229,10 +230,10 @@ fn steps_until_the_end(
             info!("following the app's window \"{}\"", front.title);
             window = front;
         }
-        if !uia::is_window(window.hwnd) {
-            return Ok(Ending::Stopped(say.window_closed.into()));
+        match screen::current(&window) {
+            Some(now) => window = now,
+            None => return Ok(Ending::Stopped(say.window_closed.into())),
         }
-        window.rect = uia::window_rect(window.hwnd).unwrap_or(window.rect);
     }
     Ok(Ending::Stopped(
         say.too_many_steps
@@ -485,22 +486,11 @@ fn carry_out(planned: &Planned, window: &ForegroundWindow) -> Result<()> {
             element,
             text,
         } => {
-            let control = act::find(window.hwnd, element)?;
-            let used = if action == "type" {
-                act::set_text(window.hwnd, &control, text)?
-            } else {
-                act::activate(window.hwnd, &control)?
-            };
-            info!("{used:?} on {} \"{}\"", element.kind, element.name);
+            let text = (action == "type").then_some(text.as_str());
+            let used = screen::use_element(window, element, text)?;
+            info!("{used} on {} \"{}\"", element.kind, element.name);
         }
-        Planned::Press { key, vk } => {
-            if uia::foreground_window().map(|w| w.hwnd).ok() != Some(window.hwnd) {
-                anyhow::bail!("bring the window to the front so I can press {key} in it");
-            }
-            act::press(windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(
-                *vk,
-            ))?;
-        }
+        Planned::Press { key, vk } => screen::press(window, key, *vk)?,
         Planned::Finished(_) => {}
     }
     Ok(())

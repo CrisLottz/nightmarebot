@@ -31,7 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, PWSTR};
 
 /// A rectangle in physical screen pixels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct Rect {
     pub left: i32,
     pub top: i32,
@@ -82,6 +82,24 @@ pub struct ForegroundWindow {
     /// belongs to `ApplicationFrameHost.exe` (`CalculatorApp.exe` for the Calculator).
     pub app: String,
     pub rect: Rect,
+    /// For a window inside a VM: the guest agent that reads it, and the VM's window on this PC.
+    /// Its `hwnd` is then the guest's, and `rect` is on this PC's screen.
+    pub vm: Option<Box<crate::guest::Vm>>,
+}
+
+impl ForegroundWindow {
+    /// The (title, process) pairs that settings such as `blocked_windows` and `[journal] private`
+    /// match: the window's own, and the VM window's for a window inside a VM.
+    pub fn names(&self) -> Vec<(&str, &str)> {
+        let mut names = vec![
+            (self.title.as_str(), self.process.as_str()),
+            (self.title.as_str(), self.app.as_str()),
+        ];
+        if let Some(vm) = &self.vm {
+            names.push((vm.host_title.as_str(), vm.host_process.as_str()));
+        }
+        names
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -154,6 +172,14 @@ pub fn find_window(needle: &str) -> Result<ForegroundWindow> {
     }
 }
 
+/// A top-level window of this PC by its handle.
+pub fn window(hwnd: isize) -> Result<ForegroundWindow> {
+    if !is_window(hwnd) {
+        anyhow::bail!("the window is gone");
+    }
+    describe(HWND(hwnd as *mut _))
+}
+
 fn describe(hwnd: HWND) -> Result<ForegroundWindow> {
     unsafe {
         let mut buf = [0u16; 512];
@@ -187,6 +213,7 @@ fn describe(hwnd: HWND) -> Result<ForegroundWindow> {
             process,
             app,
             rect: rect.into(),
+            vm: None,
         })
     }
 }
@@ -686,6 +713,7 @@ mod tests {
                     right: 1100,
                     bottom: 600,
                 },
+                vm: None,
             },
             elements: vec![UiElement {
                 id: 1,

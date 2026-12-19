@@ -10,10 +10,10 @@ use anyhow::Result;
 use log::info;
 
 use crate::brain::{self, Brain, Language, Target};
-use crate::capture;
 use crate::config::Config;
 use crate::lessons::{Lessons, Recall};
 use crate::overlay::Mark;
+use crate::screen;
 use crate::uia::{self, Rect, UiElement};
 
 /// Fewer elements, shorter prompt, faster answer; 80 covers a busy window.
@@ -79,7 +79,7 @@ pub fn find(
     let started = Instant::now();
     let window_rect = window.rect;
     let title = window.title.clone();
-    let mut snapshot = uia::snapshot(window.clone(), MAX_ELEMENTS)?;
+    let mut snapshot = screen::snapshot(&window, MAX_ELEMENTS)?;
     if !q.exclude.is_empty() {
         snapshot
             .elements
@@ -158,9 +158,8 @@ pub fn find(
     let answer = match answer {
         Some(a) => a,
         None => {
-            let shot = capture::capture_window(&window)?.fit(config.screenshot_max_side);
-            let a =
-                brain.point_with_screenshot(q.request, q.lang, &title, &shot.to_png()?, &notes)?;
+            let png = screen::picture(&window, config.screenshot_max_side)?;
+            let a = brain.point_with_screenshot(q.request, q.lang, &title, &png, &notes)?;
             info!(
                 "screenshot answer in {} ms: {:?}",
                 a.took.as_millis(),

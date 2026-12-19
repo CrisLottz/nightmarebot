@@ -1,0 +1,95 @@
+//! One way to read and use a window, whether it is on this PC or inside a VM.
+//!
+//! "Teach me" and "do it" call these; a window of this PC goes to UI Automation directly (`uia`,
+//! `act`, `capture`), and a window inside a VM goes to the guest agent there (`guest`), with its
+//! rectangles already on this PC's screen.
+
+use anyhow::Result;
+use windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY;
+
+use crate::uia::{self, ForegroundWindow, UiSnapshot};
+use crate::{act, capture, guest};
+
+/// The window's controls.
+pub fn snapshot(window: &ForegroundWindow, max: usize) -> Result<UiSnapshot> {
+    match &window.vm {
+        Some(vm) => guest::snapshot(window, vm, max),
+        None => uia::snapshot(window.clone(), max),
+    }
+}
+
+/// A picture of the window, as PNG, no side longer than `max_side`.
+pub fn picture(window: &ForegroundWindow, max_side: u32) -> Result<Vec<u8>> {
+    match &window.vm {
+        Some(vm) => guest::picture(window, vm, max_side),
+        None => capture::capture_window(window)?.fit(max_side).to_png(),
+    }
+}
+
+/// Uses a control the way a click would, or types `text` into it; says how, for the log.
+pub fn use_element(
+    window: &ForegroundWindow,
+    element: &uia::UiElement,
+    text: Option<&str>,
+) -> Result<String> {
+    if let Some(vm) = &window.vm {
+        return guest::use_element(window, vm, element, text);
+    }
+    let control = act::find(window.hwnd, element)?;
+    let used = match text {
+        Some(text) => act::set_text(window.hwnd, &control, text)?,
+        None => act::activate(window.hwnd, &control)?,
+    };
+    Ok(format!("{used:?}"))
+}
+
+/// Presses a key in the window, which must be in front.
+pub fn press(window: &ForegroundWindow, key: &str, vk: u16) -> Result<()> {
+    if let Some(vm) = &window.vm {
+        return guest::press(window, vm, key);
+    }
+    if uia::foreground_window().map(|w| w.hwnd).ok() != Some(window.hwnd) {
+        anyhow::bail!("bring the window to the front so I can press {key} in it");
+    }
+    act::press(VIRTUAL_KEY(vk))
+}
+
+/// The front window now, in the same place: this PC's, or the VM's for a window inside it.
+pub fn front(window: &ForegroundWindow) -> Option<ForegroundWindow> {
+    match &window.vm {
+        Some(vm) => guest::front_again(vm).ok(),
+        None => uia::foreground_window().ok(),
+    }
+}
+
+/// The window as it is now (where it is), or `None` when it is gone.
+pub fn current(window: &ForegroundWindow) -> Option<ForegroundWindow> {
+    match &window.vm {
+        Some(vm) => guest::current(window, vm),
+        None => {
+            if !uia::is_window(window.hwnd) {
+                return None;
+            }
+            let mut now = window.clone();
+            now.rect = uia::window_rect(window.hwnd).unwrap_or(window.rect);
+            Some(now)
+        }
+    }
+}
+
+/// The control under a point of this PC's screen, inside `vm` when given: (name, kind, is a
+/// control, its top-level window).
+pub fn element_at(vm: Option<&guest::Vm>, x: i32, y: i32) -> Result<(String, String, bool, isize)> {
+    match vm {
+        Some(vm) => guest::element_at(vm, x, y),
+        None => {
+            let (element, root) = uia::element_at(x, y)?;
+            Ok((
+                element.name,
+                uia::kind_name(element.control_type).to_string(),
+                uia::is_control(element.control_type),
+                root,
+            ))
+        }
+    }
+}

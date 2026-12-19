@@ -8,7 +8,7 @@ Everything runs on your own computer: the speech recognition, the model that rea
 
 *Asked "¿dónde saco la raíz cuadrada?" and then "how do I switch to the scientific calculator?": a ring and a label on what to use, and the answer under the window, about 2 seconds each, all on the local GPU.*
 
-**Status: work in progress.** *Teach me*, *Do it* and the wake word work: call it by name or press the hotkey, ask out loud, and it points at what to use or does it for you. Hyper-V guests come next.
+**Status: work in progress.** *Teach me*, *Do it*, the wake word and Hyper-V VMs work: call it by name or press the hotkey, ask out loud, and it points at what to use or does it for you, on this PC or inside a VM. Spoken replies come next.
 
 ## Using it
 
@@ -114,6 +114,25 @@ Your recordings and the model trained on them stay in `%LOCALAPPDATA%\wayfinder\
 
 **License of the built-in model.** Besides the synthetic voices, the built-in model learned what is *not* the name from openWakeWord's 11 hours of real conversation and music features, which are CC BY-NC-SA 4.0. So `wake/wayfinder.json` is CC BY-NC-SA 4.0 too: free for personal and non-commercial use. The code stays MIT. `train/wake.py --no-real` trains without those features, with many more false wakes.
 
+## Windows inside a VM
+
+A Hyper-V VM's window (Virtual Machine Connection) is only a picture of the VM's screen: the accessibility tree sees its toolbar, not the apps inside. So Wayfinder has a small agent that runs inside the VM, `wayfinder-guest.exe`, and reads the VM's windows for it:
+
+- **Over a Hyper-V socket, not the network.** The agent connects to its own host over the VM bus. Nothing inside the VM listens, nothing on the network can reach either end, and no address or firewall rule is involved.
+- **It only answers.** Wayfinder asks for the VM's front window, its controls, a picture of a window, or to use a control or press a key, and the agent does just that; it never types into a password field. Wayfinder cannot ask it for files or to run programs, and the VM cannot ask Wayfinder for anything.
+- **The same safety gate.** It stays on the host, where your mouse and keyboard are: in a VM too, your input pauses "do it", Esc stops it, and a risky step waits for your own click. `blocked_windows` and the journal's `private` list match both the VM's window on the host and the window inside the VM.
+- **Where things are.** The agent speaks in the VM's screen pixels; Wayfinder maps them onto the part of the window that shows the VM's screen, so the ring lands on the control. Show the VM's screen whole (full screen, or fitted to the window): with scroll bars, the marks are off.
+
+Reading a window's controls through the agent adds little to UI Automation's own time: 73 controls in 0.1 s, measured with both ends on one PC.
+
+To set it up:
+
+1. On the host, once, in an administrator terminal: `wayfinder-cli vm register`. Hyper-V wants a service listed in the host's registry before VMs connect to it. Then turn it on in the settings: `[vm] enabled = true`.
+2. In the VM (Windows 10 or 11), copy `wayfinder-guest.exe` in and run `wayfinder-guest.exe --install`. It copies itself to `%LOCALAPPDATA%\wayfinder\guest\`, starts at sign-in for that user and starts now; no administrator is needed in the VM. `--uninstall` removes it.
+3. `wayfinder-cli vm status` on the host shows the agent in each VM and its front window.
+
+Then bring the VM's window to the front and ask, or say "do it", as usual.
+
 ## How it learns
 
 Wayfinder gets better at the apps you use without retraining anything: it keeps short lessons on your computer, in `%LOCALAPPDATA%\wayfinder\lessons.json`, plain JSON you can read, edit or delete.
@@ -170,6 +189,7 @@ Both are click-through, always-on-top layered windows that never take the focus.
 | Wayfinder | Rust; UI Automation, screen capture, the model servers' lifecycle | CPU, a few MB |
 | Screen model | [Holo3.1-4B](https://huggingface.co/Hcompany) (Apache 2.0), a 4B vision model trained to use computers, in [llama.cpp](https://github.com/ggml-org/llama.cpp) `llama-server` | GPU (Vulkan, so AMD and NVIDIA alike), about 4 GB of VRAM |
 | Wake word | openWakeWord's melspectrogram and speech-embedding models (in tract), then a small network per name | CPU, about 4 ms every 80 ms |
+| Guest agent | `wayfinder-guest.exe` inside a Hyper-V VM: UI Automation there, over a Hyper-V socket | the VM's CPU, only when asked |
 | Speech | Whisper large-v3-turbo in [whisper.cpp](https://github.com/ggml-org/whisper.cpp) `whisper-server`, language detected per request; its encoder looks at 15 s of audio instead of 30, which halves the time per request (0.6 s for a short question) | GPU, about 1.6 GB of VRAM |
 
 The model servers are started on first use as hidden child processes inside a Windows job object, so they can never outlive Wayfinder, and they are stopped after 30 idle minutes (configurable) to give the memory back.
@@ -211,10 +231,11 @@ cargo build --release
 .\target\release\wayfinder-cli.exe mics                                      # microphone names for the settings
 .\target\release\wayfinder-cli.exe lessons                                   # what it learned
 .\target\release\wayfinder-cli.exe wake listen                               # the wake word's scores, live
+.\target\release\wayfinder-cli.exe vm status                                 # the agent in each Hyper-V VM
 .\target\release\wayfinder-cli.exe bench bench\windows-apps.toml --screenshot
 ```
 
-`listen` takes a WAV file instead of the microphone when `WAYFINDER_FAKE_MIC` names one (several separated by `;`, one per request, with `--times N`), which makes the voice pipeline testable without speaking. `WAYFINDER_DATA_DIR` moves the logs, lessons and journal elsewhere for a test. `wayfinder.exe --quit` closes the running app, and `wayfinder.exe --config <path>` starts it with another settings file.
+`listen` takes a WAV file instead of the microphone when `WAYFINDER_FAKE_MIC` names one (several separated by `;`, one per request, with `--times N`), which makes the voice pipeline testable without speaking. `WAYFINDER_DATA_DIR` moves the logs, lessons and journal elsewhere for a test. `WAYFINDER_VM_LOOPBACK=1`, with `wayfinder-guest.exe --loopback` running, sends every window through the guest agent on the same PC, to test the VM path without a VM. `wayfinder.exe --quit` closes the running app, and `wayfinder.exe --config <path>` starts it with another settings file.
 
 `blocked_windows` in the config lists windows Wayfinder must never read (password managers, banking, a work PC you are not allowed to automate): it refuses to look at them.
 
@@ -224,7 +245,7 @@ cargo build --release
    - **Lessons and session log** — learns from your clicks and corrections; a digest of each session for your notes. *Done.*
 2. **Do it** — clicks and typing through UI Automation, behind a safety gate: your input pauses it, Esc stops it, risky steps are left to your own click. *Done.* Next: tasks in windows without accessible controls (from a screenshot).
 3. **Wake word** — a tiny on-device model that only knows "Wayfinder", so nothing else you say is ever processed; your own voice and names trained locally. *Done.*
-4. **Hyper-V guests** — a small agent inside a Hyper-V VM, reached over a Hyper-V socket, so Wayfinder can work inside the VM too.
+4. **Hyper-V guests** — a small agent inside a Hyper-V VM, reached over a Hyper-V socket, so Wayfinder can work inside the VM too. *Done.*
 5. **Spoken replies** and a heavier model for harder tasks.
 
 ## Development

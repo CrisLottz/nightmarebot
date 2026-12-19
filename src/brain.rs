@@ -455,6 +455,7 @@ mod tests {
                     right: 800,
                     bottom: 600,
                 },
+                vm: None,
             },
             elements: vec![
                 UiElement {

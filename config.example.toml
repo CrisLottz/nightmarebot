@@ -71,6 +71,13 @@ extra_args = []
 enabled = false
 words = ["wayfinder"]
 
+# Hyper-V VMs. A VM's window shows a picture of its screen, with no controls Wayfinder can read; with
+# this on and wayfinder-guest.exe running inside the VM, Wayfinder reads and uses the VM's windows
+# through it (over a Hyper-V socket, not the network). Once, as administrator, on this PC:
+# wayfinder-cli vm register. See the README.
+[vm]
+enabled = false
+
 # The session log. Every request goes to %LOCALAPPDATA%\wayfinder\journal\; with `dir` set, a digest
 # of each session is also added to a monthly Markdown note there (an Obsidian vault folder, say).
 [journal]

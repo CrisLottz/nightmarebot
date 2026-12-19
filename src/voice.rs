@@ -32,8 +32,9 @@ use crate::servers::Servers;
 use crate::speech;
 use crate::strings;
 use crate::teach::{self, Question, Sight};
-use crate::uia::{self, ForegroundWindow, Rect, UiElement};
+use crate::uia::{ForegroundWindow, Rect, UiElement};
 use crate::wake;
+use crate::{guest, screen};
 
 /// Silence after speech that ends the request.
 const END_SILENCE: Duration = Duration::from_millis(900);
@@ -141,6 +142,8 @@ struct Last {
     lang: Language,
     app: String,
     hwnd: isize,
+    /// The VM the window is in, if any.
+    vm: Option<Box<guest::Vm>>,
     private: bool,
     element: UiElement,
     reply: String,
@@ -177,6 +180,8 @@ pub struct Assistant {
     /// Shared with the wake-word listener, when there is one: a request started by a name reads
     /// the sound after it from there.
     pub wake: Option<Arc<wake::Shared>>,
+    /// The guest agents in this PC's VMs, when `[vm]` is on.
+    pub vms: Option<Arc<guest::Hub>>,
     overlay: Option<Overlay>,
     last: Option<Last>,
 }
@@ -204,6 +209,7 @@ impl Assistant {
             journal,
             gate: Arc::new(NoGate),
             wake: None,
+            vms: None,
             overlay,
             last: None,
         }
@@ -250,11 +256,20 @@ impl Assistant {
         mode: Mode,
     ) -> Result<Outcome> {
         let anchor = Some(window.rect);
-        let (title, process) = (window.title.clone(), window.app.clone());
         let started = Stamp::now();
-        let result = self.ask_inner(window, flags, phase, mode);
+        let host_private = self.is_private(&window);
+        let (result, private, process) = match self.see(window) {
+            Ok(window) => {
+                let (private, process) = (self.is_private(&window), window.app.clone());
+                (self.ask_inner(window, flags, phase, mode), private, process)
+            }
+            Err(e) => {
+                drop(TapGuard::take(self.wake.as_ref()));
+                (Err(e), host_private, String::new())
+            }
+        };
         phase(Phase::Idle);
-        self.write_journal(&result, &title, &process, started);
+        self.write_journal(&result, private, &process, started);
         self.finish(result, flags, anchor)
     }
 
@@ -266,11 +281,12 @@ impl Assistant {
         flags: &Flags,
     ) -> Result<Outcome> {
         let anchor = Some(window.rect);
-        let result = if self.blocked(&window) {
-            Ok(Outcome::Blocked)
-        } else {
-            self.start_servers()
-                .and_then(|_| self.point(request, guess_language(request), window, flags, None))
+        let result = match self.see(window) {
+            Ok(window) if self.blocked(&window) => Ok(Outcome::Blocked),
+            Ok(window) => self
+                .start_servers()
+                .and_then(|_| self.point(request, guess_language(request), window, flags, None)),
+            Err(e) => Err(e),
         };
         self.finish(result, flags, anchor)
     }
@@ -283,11 +299,12 @@ impl Assistant {
         flags: &Flags,
     ) -> Result<Outcome> {
         let anchor = Some(window.rect);
-        let result = if self.blocked(&window) {
-            Ok(Outcome::Blocked)
-        } else {
-            self.start_servers()
-                .and_then(|_| self.do_task(task, guess_language(task), window, flags, &|_| {}))
+        let result = match self.see(window) {
+            Ok(window) if self.blocked(&window) => Ok(Outcome::Blocked),
+            Ok(window) => self
+                .start_servers()
+                .and_then(|_| self.do_task(task, guess_language(task), window, flags, &|_| {})),
+            Err(e) => Err(e),
         };
         self.finish(result, flags, anchor)
     }
@@ -311,11 +328,10 @@ impl Assistant {
         result
     }
 
-    fn write_journal(&mut self, result: &Result<Outcome>, title: &str, process: &str, at: Stamp) {
+    fn write_journal(&mut self, result: &Result<Outcome>, private: bool, process: &str, at: Stamp) {
         if !self.resident {
             return;
         }
-        let private = self.journal.is_private(title, process);
         let (ended, request, target, took, correction) = match result {
             Ok(Outcome::Blocked) => return,
             Ok(Outcome::Answered {
@@ -529,7 +545,7 @@ impl Assistant {
             }
         }
         let app = window.app.clone();
-        let private = self.journal.is_private(&window.title, &window.app);
+        let private = self.is_private(&window);
         let job = Task {
             request: task,
             lang,
@@ -540,9 +556,7 @@ impl Assistant {
         };
         let brain = Brain::new(self.servers.llama.base_url(), &self.config.name);
         let config = &self.config;
-        let blocked = |w: &ForegroundWindow| {
-            config.is_blocked(&w.title, &w.process) || config.is_blocked(&w.title, &w.app)
-        };
+        let blocked = |w: &ForegroundWindow| w.names().iter().any(|(t, p)| config.is_blocked(t, p));
         let report = agent::run(
             &brain,
             &job,
@@ -564,7 +578,7 @@ impl Assistant {
             report.steps.len(),
             report.took.as_secs_f32()
         );
-        let anchor = uia::window_rect(job.window.hwnd).or(anchor);
+        let anchor = screen::current(&job.window).map(|w| w.rect).or(anchor);
         match &ending {
             Ending::Done(reply) => self.show(Status::Answer, reply, anchor),
             Ending::Stopped(why) => self.show(Status::Error, why, anchor),
@@ -644,7 +658,8 @@ impl Assistant {
         if self.config.learn && !correction {
             question.lessons = Some(&self.lessons);
         }
-        let (hwnd, process, title) = (window.hwnd, window.app.clone(), window.title.clone());
+        let (hwnd, process, vm) = (window.hwnd, window.app.clone(), window.vm.clone());
+        let private = self.is_private(&window);
         // The model may still be loading: wait for it only if memory does not know the answer.
         let (llama, overlay) = (&mut self.servers.llama, self.overlay.as_ref());
         let mut waited = Duration::ZERO;
@@ -684,7 +699,8 @@ impl Assistant {
             lang,
             app: process.clone(),
             hwnd,
-            private: self.journal.is_private(&title, &process),
+            vm,
+            private,
             element,
             reply: found.answer.reply.clone(),
             label: found.answer.label.clone(),
@@ -741,13 +757,11 @@ impl Assistant {
                 how,
             )
         } else {
-            let Ok((element, root)) = uia::element_at(x, y) else {
+            let Ok((name, kind, control, root)) = screen::element_at(last.vm.as_deref(), x, y)
+            else {
                 return;
             };
-            if root != last.hwnd
-                || element.name.trim().is_empty()
-                || !uia::is_control(element.control_type)
-            {
+            if root != last.hwnd || name.trim().is_empty() || !control {
                 return;
             }
             // After a correction, the user's own click is the answer; otherwise it may be
@@ -757,13 +771,7 @@ impl Assistant {
             } else {
                 How::Observed
             };
-            (
-                element.name.clone(),
-                uia::kind_name(element.control_type).to_string(),
-                String::new(),
-                String::new(),
-                how,
-            )
+            (name, kind, String::new(), String::new(), how)
         };
         let lesson = self
             .lessons
@@ -804,8 +812,41 @@ impl Assistant {
     }
 
     fn blocked(&self, window: &ForegroundWindow) -> bool {
-        self.config.is_blocked(&window.title, &window.process)
-            || self.config.is_blocked(&window.title, &window.app)
+        window
+            .names()
+            .iter()
+            .any(|(t, p)| self.config.is_blocked(t, p))
+    }
+
+    /// Whether the journal keeps only "work (detail left out)" for this window.
+    fn is_private(&self, window: &ForegroundWindow) -> bool {
+        window
+            .names()
+            .iter()
+            .any(|(t, p)| self.journal.is_private(t, p))
+    }
+
+    /// A VM's window is read through the Wayfinder agent inside the VM (see `guest`): the window
+    /// to work on is then the VM's front window.
+    fn see(&self, window: ForegroundWindow) -> Result<ForegroundWindow> {
+        if !self.config.vm.enabled || !guest::is_vm_window(&window) {
+            return Ok(window);
+        }
+        match self
+            .vms
+            .as_ref()
+            .and_then(|hub| hub.for_title(&window.title))
+        {
+            Some(link) => {
+                let inside = guest::front(&link, &window)?;
+                info!(
+                    "in the VM {}: {} at {:?}",
+                    link.computer, inside.app, inside.rect
+                );
+                Ok(inside)
+            }
+            None => anyhow::bail!("{}", strings::interface(&self.config.ui_language).no_guest),
+        }
     }
 
     /// Starts both servers without waiting for them; checks the paths first when they are not

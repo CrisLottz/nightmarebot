@@ -142,8 +142,9 @@ const MIC_ERROR_EVERY: Duration = Duration::from_secs(60);
 /// When a microphone error was last logged, and how many came since.
 static MIC_ERRORS: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
 
-/// The microphone's stream errors, at most one line a minute. Some USB microphones report an
-/// underrun on every buffer while recording fine, and the log would hold nothing else.
+/// The microphone's stream errors, at most one line a minute. A Bluetooth headset behind a cheap
+/// dongle can report a lost buffer about eleven times a second, and the log would hold nothing
+/// else; one line a minute with the count still says how bad it is.
 fn on_error(e: cpal::Error) {
     let mut last = MIC_ERRORS.lock().unwrap_or_else(|p| p.into_inner());
     let now = Instant::now();

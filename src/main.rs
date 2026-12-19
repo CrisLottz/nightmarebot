@@ -1,13 +1,15 @@
 //! NightmareBot: a local voice agent for the Windows desktop.
 //!
-//! This first part is the pipeline behind "Teach me", driven from the command line:
-//! foreground window → accessibility tree (or a screenshot) → the local model → where to point.
-//! The overlay, the hotkey and the voice come next.
+//! "Teach me", driven from the command line: foreground window → accessibility tree (or a
+//! screenshot) → the local model → a ring and a label on screen around what to use.
+//! The hotkey and the voice come next.
 
 mod brain;
 mod capture;
 mod config;
+mod overlay;
 mod servers;
+mod text;
 mod uia;
 
 use std::path::PathBuf;
@@ -19,8 +21,9 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 
-use crate::brain::{Brain, Target, guess_language};
+use crate::brain::{Brain, Language, Target, guess_language};
 use crate::config::Config;
+use crate::overlay::{Mark, Overlay, Status};
 use crate::servers::Servers;
 use crate::uia::Rect;
 
@@ -41,6 +44,9 @@ Usage:
 Options:
   --delay S        seconds to wait first, so you can bring the window you want to the front (default 3)
   --window <text>  use the visible window whose title contains <text> instead of the foreground one
+  --no-overlay     answer in the terminal only, without drawing on screen
+  --visible-to-capture
+                   let screenshots and screen recordings see the overlay (for recording demos)
   --config <path>  config file (default %APPDATA%\\nightmarebot\\config.toml)
 ";
 
@@ -64,6 +70,8 @@ struct Args {
     delay: Duration,
     window: Option<String>,
     config: Option<PathBuf>,
+    overlay: bool,
+    visible_to_capture: bool,
 }
 
 fn parse_args(raw: Vec<String>) -> Result<Args> {
@@ -73,6 +81,8 @@ fn parse_args(raw: Vec<String>) -> Result<Args> {
         delay: Duration::from_secs(3),
         window: None,
         config: None,
+        overlay: true,
+        visible_to_capture: false,
     };
     let mut iter = raw.into_iter();
     while let Some(arg) = iter.next() {
@@ -85,6 +95,8 @@ fn parse_args(raw: Vec<String>) -> Result<Args> {
             "--window" => {
                 args.window = Some(iter.next().context("--window needs part of a title")?)
             }
+            "--no-overlay" => args.overlay = false,
+            "--visible-to-capture" => args.visible_to_capture = true,
             "-h" | "--help" => args.command = "help".into(),
             _ if args.command.is_empty() => args.command = arg,
             _ => args.positional.push(arg),
@@ -198,7 +210,6 @@ fn cmd_ask(config: &Config, request: &str, args: &Args) -> Result<()> {
     let brain = Brain::new(llama_url);
 
     let window = target(args)?;
-    let started = Instant::now();
     if config.is_blocked(&window.title, &window.process) {
         bail!(
             "\"{}\" ({}) is in blocked_windows: NightmareBot leaves it alone",
@@ -206,10 +217,74 @@ fn cmd_ask(config: &Config, request: &str, args: &Args) -> Result<()> {
             window.process
         );
     }
+    let lang = guess_language(request);
+    let anchor = Some(window.rect);
+    let overlay = if args.overlay {
+        Some(Overlay::start(overlay::Options {
+            point_seconds: config.point_seconds,
+            visible_to_capture: args.visible_to_capture,
+        })?)
+    } else {
+        None
+    };
+    if let Some(o) = &overlay {
+        // The request is shown back while the model works: with voice, it confirms what was heard.
+        let thinking = if lang == Language::Spanish {
+            "Pensando"
+        } else {
+            "Thinking"
+        };
+        o.status(Status::Thinking, &format!("{thinking}: {request}"), anchor);
+    }
+
+    let started = Instant::now();
+    match find(&brain, config, request, lang, window) {
+        Ok(found) => {
+            if let Some(o) = &overlay {
+                if let Some(mark) = found.mark {
+                    o.point(mark, &found.answer.label);
+                }
+                o.status(Status::Answer, &found.answer.reply, anchor);
+            }
+            println!(
+                "\n{}\n  label: {}\n  where: {}\n  total: {} ms",
+                found.answer.reply,
+                found.answer.label,
+                found.place,
+                started.elapsed().as_millis()
+            );
+            if let Some(o) = overlay {
+                o.finish();
+            }
+            Ok(())
+        }
+        Err(e) => {
+            if let Some(o) = overlay {
+                o.status(Status::Error, &format!("{e:#}"), anchor);
+                o.finish();
+            }
+            Err(e)
+        }
+    }
+}
+
+struct Found {
+    answer: brain::Answer,
+    mark: Option<Mark>,
+    /// Where, in words, for the terminal.
+    place: String,
+}
+
+/// The accessibility list first; a screenshot when the list is too short or nothing in it fits.
+fn find(
+    brain: &Brain,
+    config: &Config,
+    request: &str,
+    lang: Language,
+    window: uia::ForegroundWindow,
+) -> Result<Found> {
     let window_rect = window.rect;
     let title = window.title.clone();
-    let lang = guess_language(request);
-
     let snapshot = uia::snapshot(window, MAX_ELEMENTS)?;
     info!(
         "{} elements read in {} ms",
@@ -243,24 +318,28 @@ fn cmd_ask(config: &Config, request: &str, args: &Args) -> Result<()> {
         }
     };
 
-    let place = match answer.target {
+    let (mark, place) = match answer.target {
         Target::Element(id) => {
             let e = snapshot.element(id).expect("checked by the brain");
-            format!("element {id}, {} \"{}\" at {:?}", e.kind, e.name, e.rect)
+            (
+                Some(Mark::Area(e.rect)),
+                format!("element {id}, {} \"{}\" at {:?}", e.kind, e.name, e.rect),
+            )
         }
         Target::Point { x, y } => {
             let (px, py) = to_screen(&window_rect, x, y);
-            format!("point ({px}, {py}) on screen")
+            (
+                Some(Mark::Spot { x: px, y: py }),
+                format!("point ({px}, {py}) on screen"),
+            )
         }
-        Target::Nothing => "nothing on screen".into(),
+        Target::Nothing => (None, "nothing on screen".into()),
     };
-    println!(
-        "\n{}\n  label: {}\n  where: {place}\n  total: {} ms",
-        answer.reply,
-        answer.label,
-        started.elapsed().as_millis()
-    );
-    Ok(())
+    Ok(Found {
+        answer,
+        mark,
+        place,
+    })
 }
 
 /// A point in thousandths of a window's screenshot, in screen pixels.

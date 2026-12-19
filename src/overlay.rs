@@ -1,0 +1,905 @@
+//! What NightmareBot draws on screen:
+//!
+//! - a **ring** around what it points at, pulsing for a moment so the eye finds it, with a short
+//!   label next to it;
+//! - a **status pill** under the window it is working on: "Listening…", "Thinking…", the answer.
+//!
+//! Both are layered windows: transparent per pixel, always on top, never focused and click-through
+//! (`WS_EX_TRANSPARENT`), so they never get in the way of the mouse. They are also excluded from
+//! screen capture (`WDA_EXCLUDEFROMCAPTURE`): NightmareBot's own screenshots, screen recordings
+//! and screen sharing see the screen without them, so the model never reads its own ring back as
+//! part of an app.
+//!
+//! The windows live on their own thread with its own message loop. Other threads send commands
+//! through a channel and wake that thread with a thread message.
+
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use tiny_skia::{FillRule, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
+use windows::Win32::Foundation::{
+    COLORREF, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SIZE,
+    WPARAM,
+};
+use windows::Win32::Graphics::Gdi::{
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC,
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, ReleaseDC,
+    SelectObject,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HTTRANSPARENT,
+    HWND_TOPMOST, KillTimer, MSG, PostThreadMessageW, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowDisplayAffinity, SetWindowPos,
+    ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_NCHITTEST,
+    WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
+};
+use windows::core::w;
+
+use crate::text::{Fonts, Pen, Weight};
+use crate::uia::Rect;
+
+const ACCENT: [u8; 4] = [255, 61, 127, 255];
+const RING_SHADOW: [u8; 4] = [0, 0, 0, 110];
+const RING_TINT: [u8; 4] = [255, 61, 127, 26];
+const PANEL: [u8; 4] = [18, 18, 24, 236];
+const PANEL_EDGE: [u8; 4] = [255, 255, 255, 34];
+const TEXT: [u8; 4] = [255, 255, 255, 245];
+
+/// How long the ring pulses after it appears, and the length of one pulse.
+const PULSE_SECONDS: f32 = 1.8;
+const PULSE_PERIOD: f32 = 0.6;
+const FRAME_MS: u32 = 33;
+
+/// What the ring goes around.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Mark {
+    /// An element's rectangle, from the accessibility tree.
+    Area(Rect),
+    /// A point, from the model looking at a screenshot.
+    Spot { x: i32, y: i32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    #[allow(dead_code)] // the voice pipeline
+    Listening,
+    #[allow(dead_code)] // the voice pipeline
+    Loading,
+    Thinking,
+    Answer,
+    Error,
+}
+
+impl Status {
+    fn color(self) -> [u8; 4] {
+        match self {
+            Status::Listening | Status::Error => [255, 77, 77, 255],
+            Status::Loading => [138, 160, 255, 255],
+            Status::Thinking => [255, 176, 32, 255],
+            Status::Answer => ACCENT,
+        }
+    }
+    fn animated(self) -> bool {
+        matches!(self, Status::Listening | Status::Loading | Status::Thinking)
+    }
+}
+
+pub struct Options {
+    /// How long the ring stays on screen.
+    pub point_seconds: f32,
+    /// Lets screenshots and screen recordings see the overlay: only for recording demos.
+    pub visible_to_capture: bool,
+}
+
+enum Command {
+    Point {
+        mark: Mark,
+        label: String,
+    },
+    Status {
+        status: Status,
+        text: String,
+        anchor: Option<Rect>,
+    },
+    #[allow(dead_code)] // sent by `hide`, which the resident app uses
+    Hide,
+    QuitWhenIdle,
+    Quit,
+}
+
+pub struct Overlay {
+    tx: Sender<Command>,
+    thread_id: u32,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Overlay {
+    pub fn start(options: Options) -> Result<Self> {
+        let (tx, rx) = channel();
+        let (ready_tx, ready_rx) = channel();
+        let thread =
+            std::thread::Builder::new()
+                .name("overlay".into())
+                .spawn(move || match Ui::new(&options) {
+                    Ok(mut ui) => {
+                        let _ = ready_tx.send(Ok(unsafe { GetCurrentThreadId() }));
+                        ui.run(&rx);
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                    }
+                })?;
+        let thread_id = ready_rx
+            .recv()
+            .context("the overlay thread did not start")??;
+        Ok(Self {
+            tx,
+            thread_id,
+            thread: Some(thread),
+        })
+    }
+
+    /// Draws the ring around `mark`, with `label` next to it. It replaces any ring already shown.
+    pub fn point(&self, mark: Mark, label: &str) {
+        self.send(Command::Point {
+            mark,
+            label: label.to_string(),
+        });
+    }
+
+    /// Shows the status pill under `anchor` (the window being worked on), or at the bottom of the
+    /// screen. Listening, Loading and Thinking stay until replaced; Answer and Error hide by
+    /// themselves after a time that grows with the text.
+    pub fn status(&self, status: Status, text: &str, anchor: Option<Rect>) {
+        self.send(Command::Status {
+            status,
+            text: text.to_string(),
+            anchor,
+        });
+    }
+
+    /// Takes everything off the screen.
+    #[allow(dead_code)] // the resident app: Esc
+    pub fn hide(&self) {
+        self.send(Command::Hide);
+    }
+
+    /// Waits until nothing is left on screen, then closes the overlay.
+    pub fn finish(mut self) {
+        self.send(Command::QuitWhenIdle);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+
+    fn send(&self, command: Command) {
+        if self.tx.send(command).is_ok() {
+            unsafe {
+                let _ = PostThreadMessageW(self.thread_id, WM_APP, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+impl Drop for Overlay {
+    fn drop(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            self.send(Command::Quit);
+            let _ = thread.join();
+        }
+    }
+}
+
+struct PointState {
+    mark: Mark,
+    label: String,
+    since: Instant,
+    until: Instant,
+    settled: bool,
+}
+
+struct PillState {
+    status: Status,
+    text: String,
+    anchor: Option<Rect>,
+    since: Instant,
+    until: Option<Instant>,
+}
+
+struct Ui {
+    fonts: Fonts,
+    point_seconds: f32,
+    ring: Layer,
+    pill: Layer,
+    point: Option<PointState>,
+    pill_state: Option<PillState>,
+    timer: usize,
+    quit_when_idle: bool,
+}
+
+struct Layer {
+    hwnd: HWND,
+    visible: bool,
+}
+
+impl Layer {
+    fn present(&mut self, pixmap: &Pixmap, left: i32, top: i32) {
+        if let Err(e) = present(self.hwnd, pixmap, left, top) {
+            log::warn!("overlay: {e:#}");
+            return;
+        }
+        if !self.visible {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                );
+            }
+            self.visible = true;
+        }
+    }
+
+    fn hide(&mut self) {
+        if self.visible {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+            self.visible = false;
+        }
+    }
+}
+
+impl Ui {
+    fn new(options: &Options) -> Result<Self> {
+        unsafe {
+            let instance = GetModuleHandleW(None)?;
+            let class = w!("NightmareBotOverlay");
+            let wc = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(wndproc),
+                hInstance: instance.into(),
+                lpszClassName: class,
+                ..Default::default()
+            };
+            if RegisterClassExW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+                bail!("could not register the overlay window class");
+            }
+            let make = || -> Result<Layer> {
+                let hwnd = CreateWindowExW(
+                    WS_EX_LAYERED
+                        | WS_EX_TRANSPARENT
+                        | WS_EX_TOPMOST
+                        | WS_EX_TOOLWINDOW
+                        | WS_EX_NOACTIVATE,
+                    class,
+                    w!("NightmareBot"),
+                    WS_POPUP,
+                    0,
+                    0,
+                    1,
+                    1,
+                    None,
+                    None,
+                    Some(instance.into()),
+                    None,
+                )?;
+                if !options.visible_to_capture
+                    && let Err(e) = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
+                {
+                    log::warn!("the overlay could not be hidden from screen capture: {e}");
+                }
+                Ok(Layer {
+                    hwnd,
+                    visible: false,
+                })
+            };
+            Ok(Self {
+                fonts: Fonts::load(),
+                point_seconds: options.point_seconds.max(1.0),
+                ring: make()?,
+                pill: make()?,
+                point: None,
+                pill_state: None,
+                timer: 0,
+                quit_when_idle: false,
+            })
+        }
+    }
+
+    fn run(&mut self, rx: &Receiver<Command>) {
+        let mut msg = MSG::default();
+        loop {
+            if unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 <= 0 {
+                return;
+            }
+            if msg.hwnd.is_invalid() {
+                match msg.message {
+                    WM_APP => {
+                        while let Ok(command) = rx.try_recv() {
+                            if !self.apply(command) {
+                                return;
+                            }
+                        }
+                    }
+                    WM_TIMER => self.tick(),
+                    _ => {}
+                }
+                if self.quit_when_idle && self.point.is_none() && self.pill_state.is_none() {
+                    return;
+                }
+            }
+            unsafe {
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    fn apply(&mut self, command: Command) -> bool {
+        let now = Instant::now();
+        match command {
+            Command::Point { mark, label } => {
+                self.point = Some(PointState {
+                    mark,
+                    label,
+                    since: now,
+                    until: now + Duration::from_secs_f32(self.point_seconds),
+                    settled: false,
+                });
+                self.draw_point();
+            }
+            Command::Status {
+                status,
+                text,
+                anchor,
+            } => {
+                let until = (!status.animated()).then(|| now + reading_time(&text));
+                self.pill_state = Some(PillState {
+                    status,
+                    text,
+                    anchor,
+                    since: now,
+                    until,
+                });
+                self.draw_pill();
+            }
+            Command::Hide => {
+                self.point = None;
+                self.pill_state = None;
+                self.ring.hide();
+                self.pill.hide();
+            }
+            Command::QuitWhenIdle => self.quit_when_idle = true,
+            Command::Quit => return false,
+        }
+        self.update_timer();
+        true
+    }
+
+    fn tick(&mut self) {
+        let now = Instant::now();
+        if let Some(point) = &mut self.point {
+            if now >= point.until {
+                self.point = None;
+                self.ring.hide();
+            } else if !point.settled {
+                // Pulse frames, then one last frame at rest.
+                point.settled = point.since.elapsed().as_secs_f32() >= PULSE_SECONDS;
+                self.draw_point();
+            }
+        }
+        if let Some(pill) = &self.pill_state {
+            if pill.until.is_some_and(|until| now >= until) {
+                self.pill_state = None;
+                self.pill.hide();
+            } else if pill.status.animated() {
+                self.draw_pill();
+            }
+        }
+        self.update_timer();
+    }
+
+    /// Frames run only while something is on screen.
+    fn update_timer(&mut self) {
+        let busy = self.point.is_some() || self.pill_state.is_some();
+        unsafe {
+            if busy && self.timer == 0 {
+                self.timer = SetTimer(None, 0, FRAME_MS, None);
+            } else if !busy && self.timer != 0 {
+                let _ = KillTimer(None, self.timer);
+                self.timer = 0;
+            }
+        }
+    }
+
+    fn draw_point(&mut self) {
+        let Some(point) = &self.point else { return };
+        let target = point.mark;
+        let around = match target {
+            Mark::Area(r) => r,
+            Mark::Spot { x, y } => Rect {
+                left: x - 1,
+                top: y - 1,
+                right: x + 1,
+                bottom: y + 1,
+            },
+        };
+        let monitor = monitor_for(&around);
+        let s = monitor.scale;
+        let target = match target {
+            Mark::Area(r) => r,
+            Mark::Spot { x, y } => {
+                let r = (14.0 * s) as i32;
+                Rect {
+                    left: x - r,
+                    top: y - r,
+                    right: x + r,
+                    bottom: y + r,
+                }
+            }
+        };
+        let pad = (6.0 * s) as i32;
+        let ring = Rect {
+            left: target.left - pad,
+            top: target.top - pad,
+            right: target.right + pad,
+            bottom: target.bottom + pad,
+        };
+        let radius = match point.mark {
+            Mark::Area(_) => 8.0 * s,
+            Mark::Spot { .. } => ring.width() as f32 / 2.0,
+        };
+
+        let label_px = 16.0 * s;
+        let lines = self
+            .fonts
+            .wrap(&point.label, Weight::Semibold, label_px, 300.0 * s, 2);
+        let line_h = self.fonts.line_height(Weight::Semibold, label_px);
+        let (pad_x, pad_y) = (12.0 * s, 6.0 * s);
+        let text_w = lines
+            .iter()
+            .map(|l| self.fonts.width(l, Weight::Semibold, label_px))
+            .fold(0.0, f32::max);
+        let has_label = !lines.is_empty() && self.fonts.has_text();
+        let label_size = (
+            (text_w + 2.0 * pad_x).ceil() as i32,
+            (lines.len() as f32 * line_h + 2.0 * pad_y).ceil() as i32,
+        );
+        let label = place_label(&ring, label_size, &monitor.work, (8.0 * s) as i32);
+
+        let grow = 16.0 * s;
+        let margin = (grow + 6.0 * s).ceil() as i32;
+        let mut bounds = Rect {
+            left: ring.left - margin,
+            top: ring.top - margin,
+            right: ring.right + margin,
+            bottom: ring.bottom + margin,
+        };
+        if has_label {
+            bounds = union(&bounds, &label);
+        }
+        let Some(mut pixmap) = Pixmap::new(bounds.width() as u32, bounds.height() as u32) else {
+            return;
+        };
+        let (ox, oy) = (bounds.left as f32, bounds.top as f32);
+        let (rx, ry, rw, rh) = (
+            ring.left as f32 - ox,
+            ring.top as f32 - oy,
+            ring.width() as f32,
+            ring.height() as f32,
+        );
+
+        let t = point.since.elapsed().as_secs_f32();
+        if t < PULSE_SECONDS {
+            let phase = (t / PULSE_PERIOD).fract();
+            let g = phase * grow;
+            let alpha = ((1.0 - phase) * 235.0) as u8;
+            if let Some(path) = rounded(rx - g, ry - g, rw + 2.0 * g, rh + 2.0 * g, radius + g) {
+                stroke(
+                    &mut pixmap,
+                    &path,
+                    [ACCENT[0], ACCENT[1], ACCENT[2], alpha],
+                    3.0 * s,
+                );
+            }
+        }
+        if let Some(path) = rounded(rx, ry, rw, rh, radius) {
+            fill(&mut pixmap, &path, RING_TINT);
+            stroke(&mut pixmap, &path, RING_SHADOW, 7.0 * s);
+            stroke(&mut pixmap, &path, ACCENT, 3.0 * s);
+        }
+
+        if has_label {
+            let (lx, ly) = (label.left as f32 - ox, label.top as f32 - oy);
+            if let Some(path) =
+                rounded(lx, ly, label.width() as f32, label.height() as f32, 7.0 * s)
+            {
+                fill(&mut pixmap, &path, PANEL);
+                stroke(&mut pixmap, &path, ACCENT, 1.5 * s);
+            }
+            let ascent = self.fonts.ascent(Weight::Semibold, label_px);
+            for (i, line) in lines.iter().enumerate() {
+                let baseline = ly + pad_y + ascent + i as f32 * line_h;
+                let pen = Pen {
+                    weight: Weight::Semibold,
+                    px: label_px,
+                    rgba: TEXT,
+                };
+                self.fonts
+                    .draw(&mut pixmap, line, &pen, lx + pad_x, baseline);
+            }
+        }
+        self.ring.present(&pixmap, bounds.left, bounds.top);
+    }
+
+    fn draw_pill(&mut self) {
+        let Some(pill) = &self.pill_state else { return };
+        let monitor = monitor_for(&pill.anchor.unwrap_or(Rect {
+            left: 0,
+            top: 0,
+            right: 1,
+            bottom: 1,
+        }));
+        let s = monitor.scale;
+        let px = 15.0 * s;
+        let line_h = self.fonts.line_height(Weight::Regular, px);
+        let lines = self
+            .fonts
+            .wrap(&pill.text, Weight::Regular, px, 520.0 * s, 4);
+        let text_w = lines
+            .iter()
+            .map(|l| self.fonts.width(l, Weight::Regular, px))
+            .fold(0.0, f32::max);
+        let (pad_x, pad_y, dot, gap) = (16.0 * s, 10.0 * s, 10.0 * s, 10.0 * s);
+        let text_h = (lines.len().max(1) as f32 * line_h).max(dot);
+        let size = (
+            (pad_x + dot + gap + text_w + pad_x).ceil() as i32,
+            (text_h + 2.0 * pad_y).ceil() as i32,
+        );
+        let place = place_pill(size, pill.anchor.as_ref(), &monitor.work, (10.0 * s) as i32);
+        let Some(mut pixmap) = Pixmap::new(size.0 as u32, size.1 as u32) else {
+            return;
+        };
+        let (w, h) = (size.0 as f32, size.1 as f32);
+        if let Some(path) = rounded(0.5, 0.5, w - 1.0, h - 1.0, (h / 2.0).min(20.0 * s)) {
+            fill(&mut pixmap, &path, PANEL);
+            stroke(&mut pixmap, &path, PANEL_EDGE, 1.0 * s);
+        }
+        let mut color = pill.status.color();
+        if pill.status.animated() {
+            let t = pill.since.elapsed().as_secs_f32();
+            let wave = 0.5 + 0.5 * (t * std::f32::consts::TAU / 1.1).sin();
+            color[3] = (255.0 * (0.35 + 0.65 * wave)) as u8;
+        }
+        let dot_cy = pad_y + line_h / 2.0;
+        if let Some(path) = PathBuilder::from_circle(pad_x + dot / 2.0, dot_cy, dot / 2.0) {
+            fill(&mut pixmap, &path, color);
+        }
+        let ascent = self.fonts.ascent(Weight::Regular, px);
+        for (i, line) in lines.iter().enumerate() {
+            let baseline = pad_y + ascent + i as f32 * line_h;
+            let pen = Pen {
+                weight: Weight::Regular,
+                px,
+                rgba: TEXT,
+            };
+            self.fonts
+                .draw(&mut pixmap, line, &pen, pad_x + dot + gap, baseline);
+        }
+        self.pill.present(&pixmap, place.left, place.top);
+    }
+}
+
+impl Drop for Ui {
+    fn drop(&mut self) {
+        unsafe {
+            if self.timer != 0 {
+                let _ = KillTimer(None, self.timer);
+            }
+            let _ = DestroyWindow(self.ring.hwnd);
+            let _ = DestroyWindow(self.pill.hwnd);
+        }
+    }
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_NCHITTEST {
+        return LRESULT(HTTRANSPARENT as isize);
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// How long an answer stays on screen: enough to read it.
+fn reading_time(text: &str) -> Duration {
+    Duration::from_secs_f32((2.5 + text.chars().count() as f32 * 0.06).clamp(4.0, 15.0))
+}
+
+struct Monitor {
+    work: Rect,
+    scale: f32,
+}
+
+/// The work area (the screen minus the taskbar) and the scale of the monitor showing `rect`.
+fn monitor_for(rect: &Rect) -> Monitor {
+    unsafe {
+        let r = RECT {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+        };
+        let monitor = MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let _ = GetMonitorInfoW(monitor, &mut info);
+        let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+        Monitor {
+            work: info.rcWork.into(),
+            scale: dpi_x.max(96) as f32 / 96.0,
+        }
+    }
+}
+
+fn union(a: &Rect, b: &Rect) -> Rect {
+    Rect {
+        left: a.left.min(b.left),
+        top: a.top.min(b.top),
+        right: a.right.max(b.right),
+        bottom: a.bottom.max(b.bottom),
+    }
+}
+
+/// The label goes under the ring, aligned to its left edge; above it when there is no room
+/// below; inside its top edge when there is room for neither. It always stays on the monitor.
+pub fn place_label(ring: &Rect, (w, h): (i32, i32), work: &Rect, gap: i32) -> Rect {
+    let edge = 4;
+    let x = ring.left.min(work.right - w - edge).max(work.left + edge);
+    let below = ring.bottom + gap;
+    let above = ring.top - gap - h;
+    let y = if below + h <= work.bottom - edge {
+        below
+    } else if above >= work.top + edge {
+        above
+    } else {
+        (ring.top + gap).clamp(
+            work.top + edge,
+            (work.bottom - h - edge).max(work.top + edge),
+        )
+    };
+    Rect {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    }
+}
+
+/// The pill goes centred under the window it is about; inside the window's bottom edge when the
+/// window reaches the bottom of the screen; at the bottom of the screen when there is no window.
+pub fn place_pill((w, h): (i32, i32), anchor: Option<&Rect>, work: &Rect, gap: i32) -> Rect {
+    let edge = 4;
+    let (cx, y) = match anchor {
+        Some(a) if !a.is_empty() => {
+            let below = a.bottom + gap;
+            let y = if below + h <= work.bottom - edge {
+                below
+            } else {
+                a.bottom - gap - h
+            };
+            ((a.left + a.right) / 2, y)
+        }
+        _ => ((work.left + work.right) / 2, work.bottom - h - 3 * gap),
+    };
+    let x = (cx - w / 2)
+        .min(work.right - w - edge)
+        .max(work.left + edge);
+    let y = y.min(work.bottom - h - edge).max(work.top + edge);
+    Rect {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    }
+}
+
+fn rounded(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+    let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
+    let k = 0.552_284_8 * r; // control-point distance for a quarter circle
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + r, y);
+    pb.line_to(x + w - r, y);
+    pb.cubic_to(x + w - r + k, y, x + w, y + r - k, x + w, y + r);
+    pb.line_to(x + w, y + h - r);
+    pb.cubic_to(x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h);
+    pb.line_to(x + r, y + h);
+    pb.cubic_to(x + r - k, y + h, x, y + h - r + k, x, y + h - r);
+    pb.line_to(x, y + r);
+    pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
+    pb.close();
+    pb.finish()
+}
+
+fn paint(rgba: [u8; 4]) -> Paint<'static> {
+    let mut paint = Paint::default();
+    paint.set_color_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]);
+    paint.anti_alias = true;
+    paint
+}
+
+fn fill(pixmap: &mut Pixmap, path: &Path, rgba: [u8; 4]) {
+    pixmap.fill_path(
+        path,
+        &paint(rgba),
+        FillRule::Winding,
+        Transform::identity(),
+        None,
+    );
+}
+
+fn stroke(pixmap: &mut Pixmap, path: &Path, rgba: [u8; 4], width: f32) {
+    let stroke = Stroke {
+        width,
+        ..Default::default()
+    };
+    pixmap.stroke_path(path, &paint(rgba), &stroke, Transform::identity(), None);
+}
+
+/// Puts a premultiplied RGBA pixmap on a layered window at (left, top).
+fn present(hwnd: HWND, pixmap: &Pixmap, left: i32, top: i32) -> Result<()> {
+    let (w, h) = (pixmap.width() as i32, pixmap.height() as i32);
+    unsafe {
+        let screen = GetDC(None);
+        let memory = CreateCompatibleDC(Some(screen));
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h, // rows top to bottom
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let result = (|| -> Result<()> {
+            let bitmap = CreateDIBSection(Some(memory), &info, DIB_RGB_COLORS, &mut bits, None, 0)
+                .context("CreateDIBSection")?;
+            let previous = SelectObject(memory, bitmap.into());
+            // Windows wants premultiplied BGRA; tiny-skia gives premultiplied RGBA.
+            let dst = std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize);
+            for (d, s) in dst
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(pixmap.data().as_chunks::<4>().0)
+            {
+                *d = [s[2], s[1], s[0], s[3]];
+            }
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let updated = UpdateLayeredWindow(
+                hwnd,
+                Some(screen),
+                Some(&POINT { x: left, y: top }),
+                Some(&SIZE { cx: w, cy: h }),
+                Some(memory),
+                Some(&POINT { x: 0, y: 0 }),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+            SelectObject(memory, previous);
+            let _ = DeleteObject(bitmap.into());
+            updated.context("UpdateLayeredWindow")
+        })();
+        let _ = DeleteDC(memory);
+        ReleaseDC(None, screen);
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WORK: Rect = Rect {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1040,
+    };
+
+    #[test]
+    fn the_label_goes_under_the_ring_or_above_it_near_the_bottom() {
+        let ring = Rect {
+            left: 100,
+            top: 100,
+            right: 200,
+            bottom: 140,
+        };
+        assert_eq!(
+            place_label(&ring, (120, 30), &WORK, 8),
+            Rect {
+                left: 100,
+                top: 148,
+                right: 220,
+                bottom: 178
+            }
+        );
+        let low = Rect {
+            left: 100,
+            top: 990,
+            right: 200,
+            bottom: 1030,
+        };
+        assert_eq!(place_label(&low, (120, 30), &WORK, 8).bottom, 982);
+    }
+
+    #[test]
+    fn the_label_stays_on_the_monitor_at_the_right_edge() {
+        let ring = Rect {
+            left: 1880,
+            top: 100,
+            right: 1915,
+            bottom: 130,
+        };
+        let label = place_label(&ring, (200, 30), &WORK, 8);
+        assert_eq!(label.right, 1916);
+    }
+
+    #[test]
+    fn the_pill_goes_under_the_window_or_inside_it_at_the_bottom() {
+        let window = Rect {
+            left: 200,
+            top: 100,
+            right: 800,
+            bottom: 700,
+        };
+        let pill = place_pill((300, 40), Some(&window), &WORK, 10);
+        assert_eq!(
+            pill,
+            Rect {
+                left: 350,
+                top: 710,
+                right: 650,
+                bottom: 750
+            }
+        );
+        let tall = Rect {
+            left: 200,
+            top: 0,
+            right: 800,
+            bottom: 1040,
+        };
+        assert_eq!(place_pill((300, 40), Some(&tall), &WORK, 10).bottom, 1030);
+        let none = place_pill((300, 40), None, &WORK, 10);
+        assert_eq!((none.left, none.bottom), (810, 1010));
+    }
+
+    #[test]
+    fn answers_stay_long_enough_to_read() {
+        assert_eq!(reading_time("Ok"), Duration::from_secs(4));
+        assert_eq!(reading_time(&"x".repeat(1000)), Duration::from_secs(15));
+    }
+}

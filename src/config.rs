@@ -20,6 +20,8 @@ pub struct Config {
     pub idle_unload_minutes: u64,
     /// Longest side, in pixels, of the screenshot sent to the model. Fewer pixels, faster answers.
     pub screenshot_max_side: u32,
+    /// Seconds the ring stays around what NightmareBot points at.
+    pub point_seconds: f32,
     /// Windows NightmareBot must never read or touch: case-insensitive substrings of the window
     /// title or of the process name (`notepad.exe`).
     pub blocked_windows: Vec<String>,
@@ -55,6 +57,7 @@ impl Default for Config {
             whisper: WhisperConfig::default(),
             idle_unload_minutes: 30,
             screenshot_max_side: 1280,
+            point_seconds: 10.0,
             blocked_windows: Vec::new(),
         }
     }

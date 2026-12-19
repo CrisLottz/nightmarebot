@@ -71,6 +71,18 @@ pub fn scroll(
     Ok(act::scroll(window.hwnd, control.as_ref(), down)?.to_string())
 }
 
+/// Drags `from` onto `to`, both in `window`, with the real mouse: the window is brought to the
+/// front first, since the pointer acts on what is on top. Not inside a VM yet.
+pub fn drag(window: &ForegroundWindow, from: &UiElement, to: &UiElement) -> Result<()> {
+    if window.vm.is_some() {
+        anyhow::bail!("dragging inside a VM is not done yet");
+    }
+    if !act::bring_to_front(window.hwnd) {
+        anyhow::bail!("the window did not come to the front to drag in it");
+    }
+    act::drag(window.hwnd, from.rect.center(), to.rect.center())
+}
+
 /// The front window now, in the same place: this PC's, or the VM's for a window inside it.
 pub fn front(window: &ForegroundWindow) -> Option<ForegroundWindow> {
     match &window.vm {

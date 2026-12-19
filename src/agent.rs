@@ -217,6 +217,16 @@ fn steps_until_the_end(
                 );
             }
         }
+        // A drag cannot be left to a click: one that could delete or send is not done at all.
+        if let Planned::Drag { from, to } = &planned
+            && (is_risky_drag(&from.name) || is_risky_drag(&to.name))
+        {
+            let what = if is_risky_drag(&to.name) { to } else { from };
+            info!("risky drag refused: {line}");
+            return Ok(Ending::Stopped(
+                say.drag_risky.replace("{name}", &what.name),
+            ));
+        }
         let by_user = if let Some((rect, key)) = risky(&planned) {
             let what = match key {
                 Some(_) => say.your_turn_key.replace("{key}", &step.text),
@@ -338,6 +348,11 @@ enum Planned {
     Switch {
         to: OpenWindow,
     },
+    /// Drag `from` onto `to`, in the same window.
+    Drag {
+        from: UiElement,
+        to: UiElement,
+    },
     Finished(Ending),
 }
 
@@ -350,6 +365,7 @@ impl Planned {
                 element: Some(element),
                 ..
             } => Some(element.rect),
+            Planned::Drag { from, .. } => Some(from.rect),
             _ => None,
         }
     }
@@ -390,6 +406,10 @@ impl Planned {
             Planned::Open { app } => format!("open app \"{app}\""),
             // By its app only: a window's title may say what is in it.
             Planned::Switch { to } => format!("switch to the {} window", app_label(&to.0.app)),
+            Planned::Drag { from, to } => format!(
+                "drag {} \"{}\" onto {} \"{}\"",
+                from.kind, from.name, to.kind, to.name
+            ),
             Planned::Finished(_) => String::new(),
         }
     }
@@ -438,6 +458,13 @@ impl Planned {
                 name: app_label(&to.0.app),
                 by_user,
             },
+            Planned::Drag { from, .. } => DoneStep {
+                line,
+                action: "drag".into(),
+                kind: from.kind,
+                name: from.name,
+                by_user,
+            },
             Planned::Finished(_) => unreachable!("a finished step is never done"),
         }
     }
@@ -455,21 +482,10 @@ fn plan(
         "stop" => Ok(Planned::Finished(Ending::Stopped(step.reply.clone()))),
         "click" | "type" => {
             // Several elements may share a name: the first interactive one, else the first.
-            let named: Vec<&UiElement> = step
+            let element = step
                 .name
                 .as_deref()
-                .map(|name| {
-                    elements
-                        .iter()
-                        .filter(|e| crate::brain::step_name(e) == name)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let element = named
-                .iter()
-                .find(|e| e.kind != "text")
-                .or(named.first())
-                .copied()
+                .and_then(|name| named(elements, name))
                 .ok_or_else(|| format!("the model chose an element that is not there: {step:?}"))?;
             if step.action == "type" && step.text.is_empty() {
                 return Err("the model wanted to type nothing".into());
@@ -524,6 +540,31 @@ fn plan(
                 to: OpenWindow(to.clone()),
             })
         }
+        "drag" => {
+            let from = step
+                .name
+                .as_deref()
+                .and_then(|name| named(elements, name))
+                .ok_or_else(|| format!("the model chose an element that is not there: {step:?}"))?;
+            let to = named(elements, step.text.trim())
+                .or_else(|| {
+                    // Not as listed: the one element whose name holds what the model wrote.
+                    let wanted = step.text.trim().to_lowercase();
+                    let like: Vec<&UiElement> = elements
+                        .iter()
+                        .filter(|e| !wanted.is_empty() && e.name.to_lowercase().contains(&wanted))
+                        .collect();
+                    (like.len() == 1).then(|| like[0])
+                })
+                .ok_or_else(|| format!("there is nothing named \"{}\" to drag onto", step.text))?;
+            if from.id == to.id {
+                return Err("the model wanted to drag an element onto itself".into());
+            }
+            Ok(Planned::Drag {
+                from: from.clone(),
+                to: to.clone(),
+            })
+        }
         "open" => {
             if step.text.trim().is_empty() {
                 return Err("the model wanted to open an app without naming it".into());
@@ -534,6 +575,18 @@ fn plan(
         }
         other => Err(format!("unknown action \"{other}\"")),
     }
+}
+
+/// The element listed as `name` (see `brain::step_name`): the first interactive one of that name.
+fn named<'a>(elements: &'a [UiElement], name: &str) -> Option<&'a UiElement> {
+    let all: Vec<&UiElement> = elements
+        .iter()
+        .filter(|e| crate::brain::step_name(e) == name)
+        .collect();
+    all.iter()
+        .find(|e| e.kind != "text")
+        .or(all.first())
+        .copied()
 }
 
 /// Whether a step is left to the user, and what confirms it: a click on the control, or the key.
@@ -822,6 +875,22 @@ const RISKY_PHRASES: &[&str] = &[
     "cerrar sesion",
 ];
 
+/// Where a drop deletes, besides what `is_risky_name` catches: opening the trash is harmless,
+/// dropping a file on it is not.
+const RISKY_DROPS: &[&str] = &["recycle bin", "trash", "papelera", "bin", "basura"];
+
+/// Whether dragging with this control could delete or send something.
+fn is_risky_drag(name: &str) -> bool {
+    let plain = crate::apps::plain(name);
+    is_risky_name(name)
+        || RISKY_DROPS.iter().any(|d| {
+            plain == *d
+                || plain.starts_with(&format!("{d} "))
+                || plain.ends_with(&format!(" {d}"))
+                || plain.contains(&format!(" {d} "))
+        })
+}
+
 pub fn is_risky_name(name: &str) -> bool {
     let plain: String = name
         .to_lowercase()
@@ -860,6 +929,7 @@ fn carry_out(planned: &Planned, window: &ForegroundWindow) -> Result<()> {
             let how = screen::scroll(window, element.as_ref(), *down)?;
             info!("scrolled with {how}");
         }
+        Planned::Drag { from, to } => screen::drag(window, from, to)?,
         Planned::Open { .. } | Planned::Switch { .. } | Planned::Finished(_) => {}
     }
     Ok(())
@@ -1033,6 +1103,43 @@ mod tests {
             rect: Rect::default(),
             vm: None,
         }
+    }
+
+    #[test]
+    fn a_drag_names_what_to_drag_and_where() {
+        let list = vec![
+            element(1, "list item", "Report.pdf"),
+            element(2, "list item", "Archive"),
+            element(3, "button", "Recycle Bin"),
+        ];
+        let drag = |name: &str, text: &str| {
+            let step = Step {
+                action: "drag".into(),
+                name: Some(name.into()),
+                text: text.into(),
+                reply: "r".into(),
+            };
+            plan(&step, &list, &[])
+        };
+        match drag("Report.pdf", "Archive") {
+            Ok(Planned::Drag { from, to }) => assert_eq!((from.id, to.id), (1, 2)),
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            matches!(drag("Report.pdf", "archive"), Ok(Planned::Drag { to, .. }) if to.id == 2),
+            "the destination need not be written exactly"
+        );
+        assert!(drag("Report.pdf", "Folder").is_err(), "nothing like it");
+        assert!(drag("Report.pdf", "Report.pdf").is_err(), "onto itself");
+        assert!(drag("Budget.xlsx", "Archive").is_err(), "not on the list");
+        assert!(is_risky_drag("Recycle Bin"), "a drag there is refused");
+        assert!(is_risky_drag("Papelera de reciclaje"));
+        assert!(!is_risky_drag("Archive"));
+        assert!(!is_risky_drag("Cabinet"), "whole words only");
+        assert!(
+            !is_risky_name("Recycle Bin"),
+            "opening it stays a plain click"
+        );
     }
 
     #[test]

@@ -400,7 +400,7 @@ impl Brain {
         }
         let names = serde_json::to_string(&names)?;
         let schema = format!(
-            r#"{{"type":"object","properties":{{"reply":{{"type":"string"}},"action":{{"enum":["click","type","press","scroll","open","switch","done","stop"]}},"name":{{"anyOf":[{{"enum":{names}}},{{"type":"null"}}]}},"text":{{"type":"string"}}}},"required":["reply","action","name","text"]}}"#
+            r#"{{"type":"object","properties":{{"reply":{{"type":"string"}},"action":{{"enum":["click","type","press","scroll","drag","open","switch","done","stop"]}},"name":{{"anyOf":[{{"enum":{names}}},{{"type":"null"}}]}},"text":{{"type":"string"}}}},"required":["reply","action","name","text"]}}"#
         );
         let content = self.chat_raw(
             &self.do_system,
@@ -587,13 +587,16 @@ pub fn step_prompt(
          Backspace, Delete, F1 to F12, or a shortcut such as ctrl+t, ctrl+shift+n, alt+left); \
          \"scroll\" moves the content a page \"down\" or \"up\" (in `text`), inside the element \
          named in `name` or, with null, the window's main area, when what the task needs may be \
-         further down or up (use it rather than a scroll bar's buttons); \"switch\" goes to the \
+         further down or up (use it rather than a scroll bar's buttons); \"drag\" drags the \
+         element named in `name` onto the element named in `text`, both exactly as listed and in \
+         this window (a file onto a folder, a card into another column, a slider's thumb), only \
+         when the task asks to move something by dragging or no other step can do it; \"switch\" goes to the \
          other open window named in `name` exactly as listed, when the task needs a window that \
          is already open, and the next steps happen in it; \"open\" starts the app named in `text` as the Start menu calls it (\"File Explorer\", \
          \"Settings\", \"Notepad\"), when the task needs an app that is not open yet, and the next \
          steps happen in its window; \"done\" when the list shows the task is finished; \"stop\" \
-         when it cannot be done. `name` is the element's name for \"click\" and \"type\" (and may \
-         be one for \"scroll\"), the window for \"switch\", otherwise null. \
+         when it cannot be done. `name` is the element's name for \"click\", \"type\" and \"drag\" \
+         (and may be one for \"scroll\"), the window for \"switch\", otherwise null. \
          {BEHIND_A_MENU_LIST} Write `reply` first, in {}: for a step, a few words on what you do \
          now; for \"done\" or \"stop\", the result or the reason.",
         lang.name()

@@ -1,14 +1,57 @@
 # Wayfinder
 
-A local voice agent for the Windows desktop. Call it by name ("Wayfinder…", or any name you give it) or with a hotkey, ask in English or Spanish, and it shows you on screen where things are, tells you what the window says — or does the task for you.
+A local voice agent for the Windows desktop. Call it by name ("Wayfinder…", or any name you give it) or with a hotkey, ask in English or Spanish, and it does the task for you in the window — or, when you ask, tells you what the window says or shows you on screen where things are.
 
-Everything runs on your own computer: the speech recognition, the model that reads your screen and the wake word. Nothing is sent to the cloud, and it costs nothing to run.
+By default everything runs on your own computer: the speech recognition, the model that reads your screen and the wake word. Nothing is sent to the cloud, and it costs nothing to run. A [Claude model](#claude-optional-and-paid) is an optional, paid choice.
 
 ![Wayfinder pointing at the square root button in Windows Calculator, then at the navigation menu](docs/media/teach-me.gif)
 
 *Asked "¿dónde saco la raíz cuadrada?" and then "how do I switch to the scientific calculator?": a ring and a label on what to use, and the answer under the window, about 2 seconds each, all on the local GPU.*
 
-**Status: work in progress.** *Teach me*, *Do it*, the wake word, Hyper-V VMs and spoken answers work: call it by name or press the hotkey, ask out loud, and it points at what to use (and says it) or does it for you, on this PC or inside a VM.
+**Status: work in progress.** *Do it*, *Teach me*, the wake word, Hyper-V VMs and spoken answers work: call it by name or press the hotkey, ask out loud, and it does it for you, answers about what the window shows, or points at what to use when you ask to be taught, on this PC or inside a VM.
+
+## At a glance
+
+### What it does
+
+- **Does tasks in a window**, one step at a time: clicks, typing, shortcuts, scrolling, dragging, opening an app from the Start menu and switching to a window you have open. "Abre el bloc de notas y escribe hola", "where is the history?" and "switch to scientific mode" are all done for you. See [Do it](#do-it).
+- **Answers about what a window shows**: what an error means, a sum, a summary, a translation. It can also answer about another window you name, or about everything you have open. See [Answers in words](#answers-in-words).
+- **Teaches when you ask** ("explain to me how…", "enséñame…"): a ring on what to use, with the steps; "show me around" gives a numbered tour of the window. See [What it draws](#what-it-draws).
+- **Keeps the thread**: follow-ups for five minutes, corrections ("no, I meant…"), preferences you tell it to remember, and lessons from your clicks. See [Follow-ups](#follow-ups), [Preferences](#preferences) and [How it learns](#how-it-learns).
+- **Works inside Hyper-V VMs** through a small agent in the VM. See [Windows inside a VM](#windows-inside-a-vm).
+- **Stays in your hands**: your mouse or keyboard pauses a task, Esc stops anything, risky steps (send, delete, pay…) wait for your own click, and windows you block are never read.
+
+### What it does not do (yet)
+
+- **Hear you while it works or talks, unless you ask.** During a task, tap Shift to be heard; a spoken answer is cut short only by a new request or Esc, not by talking over it.
+- **Risky steps by itself.** Sending, deleting, paying, closing without saving, confirming: it points and waits for your click, every time. From the terminal those tasks stop there.
+- **Tasks in windows without accessible controls**: canvases, games, remote desktops, some old apps. There it can point and answer from a screenshot, but not act yet.
+- **Anything outside the windows**: no files, commands, web searches or messages of its own; it acts only through what a window offers, like you would. It never presses the Windows key and never types into a password field.
+- **Long tasks**: at most 12 steps (`max_steps`). With the local 4B model a task of more than a few steps often goes wrong; Claude is much steadier.
+- **Inside a VM**: no opening apps and no dragging; scrolling only with Page Down / Page Up.
+- **Dragging between windows**: only within one window.
+- **Remembering past conversations**: only the last four exchanges, for five minutes. Preferences and lessons are what lasts.
+- **Other systems**: Windows 10 or 11 only, and the local models need a GPU with about 8 GB of VRAM.
+
+### How you talk to it
+
+| You | Wayfinder |
+| --- | --- |
+| Say "Wayfinder, …", or press **Ctrl+Alt+Space**, and ask | Listens until you stop talking, then does it, answers or points (below) |
+| Ask for something: "abre el bloc de notas", "where is the history?", "¿cómo cambio el fondo?" | Shows what it heard for 2 s, then does it step by step |
+| Ask about the window: "what does this error mean?", "is there a dark mode?", "resume este correo" | Answers in words, under the window and out loud |
+| Ask to be taught: "explain to me how…", "show me where…", "walk me through…", "enséñame…", "dime dónde…" | A ring on what to use, with the steps |
+| "Show me around", "explícame esta ventana" | A tour: up to five numbered rings |
+| "What do I have open?", or a question naming another window | Answers from those windows |
+| "And the other one?", "ciérralo", within five minutes | Goes on from the last exchanges |
+| "No, I meant…" right after an answer | Asks again without what it got wrong, and learns from your click |
+| "Remember that…", "forget what I told you" | Keeps or drops a preference |
+| "Do it" / "hazlo" after an answer, or **Ctrl+Alt+Shift+Space** | Does what it just showed you, or does the task whatever it sounds like |
+| **Tap Shift** during a task | Listens: "stop" / "para" ends it, anything else is added to the task |
+| Move the mouse or press a key during a task | Pauses; the hotkey goes on |
+| **Esc** | Stops whatever it is doing, at once |
+| It reaches a risky step | Points at it and waits up to a minute for your own click |
+| You click the ring after an answer | Learns that it was right |
 
 ## Using it
 
@@ -16,9 +59,9 @@ Everything runs on your own computer: the speech recognition, the model that rea
 
 1. Press **Ctrl+Alt+Space** (`hotkey` in the settings) and ask: "where do I change the theme?", "¿dónde veo el historial?". Or, with the [wake word](#the-wake-word) on, just say it: "Wayfinder, where do I change the theme?".
 2. It stops listening a moment after you stop talking (or press the hotkey again), writes down what you said and finds it.
-3. A ring goes around what to use, with the answer under the window. **Esc** cancels at any time.
+3. It does it for you: what it heard is shown for 2 s, then a ring shows what each step is about to use. If you asked to be taught ("explain to me how…", "enséñame…"), a ring goes around what to use instead, with the answer under the window. **Esc** cancels at any time.
 
-A question about what the window shows gets an answer in words instead of a ring: "what does this error mean?", "summarize this email", "how many files are selected?", "¿cuánto suma esta columna?", "léeme el asunto". See [Answers in words](#answers-in-words).
+A question about what the window shows gets an answer in words instead: "what does this error mean?", "summarize this email", "how many files are selected?", "¿cuánto suma esta columna?", "léeme el asunto". See [Answers in words](#answers-in-words).
 
 The microphone is opened when you press the hotkey and closed as soon as you stop talking, so the Windows microphone indicator shows exactly when Wayfinder hears you (with the wake word on, it stays open: see below). The models load on the first request (about 20 s) and stay loaded; after that a spoken request takes about 3 s from the end of your sentence to the ring.
 
@@ -56,7 +99,7 @@ Para calcular la raíz cuadrada, haz clic en el botón 'Raíz cuadrada'.
 
 ## Answers in words
 
-A request that starts like a question about the window ("what…", "why…", "explain…", "summarize…", "read me…", "how much / how many…", "¿qué significa…?", "resume…", "léeme…", "¿cuánto…?", "dime…") is answered in words, under the window and out loud, instead of pointing. Questions about where or how to do something ("where…", "how do I…", "what do I click…", "¿dónde…?", "¿cómo…?", "¿qué hago para…?") are still pointed at.
+A request that starts like a question about the window ("what…", "why…", "explain…", "summarize…", "read me…", "how much / how many…", "¿qué significa…?", "resume…", "léeme…", "¿cuánto…?", "dime…") is answered in words, under the window and out loud, instead of pointing. Questions about where or how to do something ("where…", "how do I…", "what do I click…", "¿dónde…?", "¿cómo…?", "¿qué hago para…?") are done for you, or pointed at when you ask to be taught ("explain to me how…", "enséñame…") or **Do what I ask** is off.
 
 - **What the model sees**: a picture of the window and the text of up to 200 of its controls (8,000 characters at most), so it can quote a figure or an error code exactly. When the window comes out black in a capture, the text alone.
 - **What it says**: only what the window shows or what follows plainly from it (a sum, a meaning, a summary), in at most three short sentences unless you ask for something to be read word for word. When the window does not show the answer, it says so.
@@ -358,7 +401,7 @@ cargo build --release
 
 1. **Teach me** — overlay that points with a ring and a label, hotkey, voice questions; questions about what the window shows are answered in words, also about another open window or the whole screen; follow-ups go on from the last few exchanges; a tour of a window with numbered rings. *Done.*
    - **Lessons and session log** — learns from your clicks and corrections; a digest of each session for your notes. *Done.*
-2. **Do it** — clicks, typing, shortcuts, scrolling, dragging, opening apps and switching to open windows through UI Automation, behind a safety gate: your input pauses it, Esc stops it, risky steps are left to your own click; a command is carried out without "do it" when it asks for something to be done. *Done.* Next: tasks in windows without accessible controls (from a screenshot).
+2. **Do it** — clicks, typing, shortcuts, scrolling, dragging, opening apps and switching to open windows through UI Automation, behind a safety gate: your input pauses it, Esc stops it, risky steps are left to your own click; a request is carried out unless you ask to be taught, and a tap of Shift during a task stops it or adds to it. *Done.* Next: tasks in windows without accessible controls (from a screenshot).
 3. **Wake word** — a tiny on-device model that only knows "Wayfinder", so nothing else you say is ever processed; your own voice and names trained locally. *Done.*
 4. **Hyper-V guests** — a small agent inside a Hyper-V VM, reached over a Hyper-V socket, so Wayfinder can work inside the VM too. *Done.*
 5. **Spoken answers** — Windows' voices or Kokoro, local. *Done.* A heavier model is a settings entry (see [How well it points](#how-well-it-points)).

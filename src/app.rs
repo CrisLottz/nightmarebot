@@ -590,6 +590,10 @@ unsafe extern "system" fn gate_mouse_hook(code: i32, wparam: WPARAM, lparam: LPA
                 ORIGIN_Y.store(info.pt.y, Ordering::Relaxed);
             }
         } else {
+            // Shift held through a click or the wheel was not a tap.
+            if button || matches!(message, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) {
+                SHIFT_ALONE.store(false, Ordering::Relaxed);
+            }
             match GATE.load(Ordering::Relaxed) {
                 GATE_RUN => {
                     let moved = message == WM_MOUSEMOVE && {

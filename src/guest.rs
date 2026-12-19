@@ -1031,9 +1031,9 @@ pub fn handle(request: Request) -> Result<Reply> {
             if uia::foreground_window().map(|w| w.hwnd).ok() != Some(window as isize) {
                 bail!("bring the window to the front so I can press {key} in it");
             }
-            let vk = act::key_named(&key)
+            let shortcut = act::shortcut(&key)
                 .with_context(|| format!("\"{key}\" is not a key Wayfinder presses"))?;
-            act::press(vk)?;
+            act::press_shortcut(&shortcut)?;
             Reply::Done { used: "Key".into() }
         }
         Request::Where { window } => Reply::Where {

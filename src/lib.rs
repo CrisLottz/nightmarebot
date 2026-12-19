@@ -9,6 +9,7 @@
 pub mod act;
 pub mod agent;
 pub mod app;
+pub mod apps;
 pub mod audio;
 pub mod autostart;
 pub mod brain;

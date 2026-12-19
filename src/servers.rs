@@ -99,6 +99,33 @@ impl Server {
         Self::new("whisper-server", c.server.clone(), args, c.port)
     }
 
+    /// The Kokoro voice's server, when the settings use it (see `tts`).
+    pub fn kokoro(config: &Config) -> Option<Self> {
+        let c = &config.voice;
+        if !c.uses_kokoro() {
+            return None;
+        }
+        let script = match crate::tts::kokoro_script() {
+            Ok(path) => path,
+            Err(e) => {
+                log::warn!("no Kokoro voice: {e:#}");
+                return None;
+            }
+        };
+        let args = vec![
+            // Isolated: nothing next to the script or in the user's site-packages is imported.
+            "-I".into(),
+            script.display().to_string(),
+            "--models".into(),
+            c.kokoro_models.display().to_string(),
+            "--port".into(),
+            c.port.to_string(),
+            "--threads".into(),
+            c.threads.max(1).to_string(),
+        ];
+        Some(Self::new("kokoro", c.python.clone(), args, c.port))
+    }
+
     fn new(name: &'static str, exe: PathBuf, args: Vec<String>, port: u16) -> Self {
         Self {
             name,
@@ -249,6 +276,8 @@ fn healthy(base: &str, path: &str) -> bool {
 pub struct Servers {
     pub llama: Server,
     pub whisper: Server,
+    /// The Kokoro voice, when spoken answers use it.
+    pub kokoro: Option<Server>,
     last_used: Instant,
     idle_limit: Option<Duration>,
 }
@@ -258,6 +287,7 @@ impl Servers {
         Self {
             llama: Server::llama(config, model),
             whisper: Server::whisper(config),
+            kokoro: Server::kokoro(config),
             last_used: Instant::now(),
             idle_limit: idle_limit(config),
         }
@@ -276,18 +306,35 @@ impl Servers {
             self.whisper.stop();
             self.whisper = whisper;
         }
+        let kokoro = Server::kokoro(config);
+        let same = match (&self.kokoro, &kokoro) {
+            (Some(a), Some(b)) => a.same_as(b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            if let Some(old) = &mut self.kokoro {
+                old.stop();
+            }
+            self.kokoro = kokoro;
+        }
         self.idle_limit = idle_limit(config);
     }
 
     /// Whether either model is in memory, or loading.
     pub fn any_running(&mut self) -> bool {
-        self.llama.is_running() || self.whisper.is_running()
+        self.llama.is_running()
+            || self.whisper.is_running()
+            || self.kokoro.as_mut().is_some_and(|k| k.is_running())
     }
 
-    /// Stops both servers now.
+    /// Stops every server now.
     pub fn unload(&mut self) {
         self.llama.stop();
         self.whisper.stop();
+        if let Some(k) = &mut self.kokoro {
+            k.stop();
+        }
     }
 
     /// Marks a request: the idle clock starts again.
@@ -304,14 +351,13 @@ impl Servers {
         if self.last_used.elapsed() < limit {
             return false;
         }
-        let was_running = self.llama.is_running() || self.whisper.is_running();
+        let was_running = self.any_running();
         if was_running {
             info!(
                 "unloading the models after {} min without use",
                 limit.as_secs() / 60
             );
-            self.llama.stop();
-            self.whisper.stop();
+            self.unload();
         }
         was_running
     }

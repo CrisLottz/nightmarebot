@@ -8,7 +8,7 @@ Everything runs on your own computer: the speech recognition, the model that rea
 
 *Asked "¿dónde saco la raíz cuadrada?" and then "how do I switch to the scientific calculator?": a ring and a label on what to use, and the answer under the window, about 2 seconds each, all on the local GPU.*
 
-**Status: work in progress.** *Teach me*, *Do it*, the wake word and Hyper-V VMs work: call it by name or press the hotkey, ask out loud, and it points at what to use or does it for you, on this PC or inside a VM. Spoken replies come next.
+**Status: work in progress.** *Teach me*, *Do it*, the wake word, Hyper-V VMs and spoken answers work: call it by name or press the hotkey, ask out loud, and it points at what to use (and says it) or does it for you, on this PC or inside a VM.
 
 ## Using it
 
@@ -26,6 +26,7 @@ The icon's menu:
 - **Free the memory now**: unloads both models at once, before a game for instance. They also unload by themselves after 30 idle minutes (`idle_unload_minutes`).
 - **Open settings**, **Open logs**, **Open what it learned**, **Start with Windows** (a value under your user's `Run` key; no admin rights).
 - **Listen for "Wayfinder"**: the wake word, on and off (when the settings enable it).
+- **Say the answers out loud**: [spoken answers](#spoken-answers), on and off (when the settings enable them).
 
 To have it **do** the task instead, press **Ctrl+Alt+Shift+Space** (`do_hotkey`), or start the request with "do it…" / "hazlo…" ("hazlo: cambia a modo científico"). Just "do it" after an answer does what it just showed you. See [Do it](#do-it).
 
@@ -133,6 +134,22 @@ To set it up:
 
 Then bring the VM's window to the front and ask, or say "do it", as usual.
 
+## Spoken answers
+
+With `[voice] speak = true` it also says the answer, in the language you asked in, and how a task ended. A new request, or Esc, cuts it short. Two voices:
+
+| `engine` | What | Setup | A short answer |
+| --- | --- | --- | --- |
+| `windows` | The voices installed in Windows (Settings → Time & language → Speech), through WinRT | none; a language with no voice installed stays silent | about 0.2 s |
+| `kokoro` | [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) (Apache 2.0), a small neural voice that sounds far more natural, in English and Spanish among others | a Python with `kokoro-onnx`, and its two model files | about 2 s on 2 CPU threads |
+
+Kokoro runs in a small local server (`tts/kokoro_server.py`, built into Wayfinder and written next to its data) that starts and stops with the model servers, listens on 127.0.0.1 only, runs at low priority and never logs what it says. With `onnxruntime-directml` in that Python it uses the GPU instead; on an 8 GB card that already holds the screen and speech models, the CPU leaves them their room. The answer is on screen first: the voice follows while you look.
+
+```powershell
+.\target\release\wayfinder-cli.exe voices                         # the voices Windows has
+.\target\release\wayfinder-cli.exe say "¿dónde veo el historial?"  # try the voice in the settings
+```
+
 ## How it learns
 
 Wayfinder gets better at the apps you use without retraining anything: it keeps short lessons on your computer, in `%LOCALAPPDATA%\wayfinder\lessons.json`, plain JSON you can read, edit or delete.
@@ -190,6 +207,7 @@ Both are click-through, always-on-top layered windows that never take the focus.
 | Screen model | [Holo3.1-4B](https://huggingface.co/Hcompany) (Apache 2.0), a 4B vision model trained to use computers, in [llama.cpp](https://github.com/ggml-org/llama.cpp) `llama-server` | GPU (Vulkan, so AMD and NVIDIA alike), about 4 GB of VRAM |
 | Wake word | openWakeWord's melspectrogram and speech-embedding models (in tract), then a small network per name | CPU, about 4 ms every 80 ms |
 | Guest agent | `wayfinder-guest.exe` inside a Hyper-V VM: UI Automation there, over a Hyper-V socket | the VM's CPU, only when asked |
+| Voice | Windows' own voices, or [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) through kokoro-onnx (optional) | CPU, a moment per answer |
 | Speech | Whisper large-v3-turbo in [whisper.cpp](https://github.com/ggml-org/whisper.cpp) `whisper-server`, language detected per request; its encoder looks at 15 s of audio instead of 30, which halves the time per request (0.6 s for a short question) | GPU, about 1.6 GB of VRAM |
 
 The model servers are started on first use as hidden child processes inside a Windows job object, so they can never outlive Wayfinder, and they are stopped after 30 idle minutes (configurable) to give the memory back.
@@ -204,6 +222,8 @@ The model servers are started on first use as hidden child processes inside a Wi
 | Qwen3.5-4B, Huihui's abliterated build (a general model with the same base as Holo) | 13/15, 2.3 s | 5/15, 5.9 s |
 
 Two things show. The accessibility list is far more reliable than pixels at this size. And on the list a general 4B model does as well as one trained for computer use, so it is worth trying the models you have with `bench` and your own questions.
+
+**A heavier model** is one more `[[models]]` entry, picked in the icon's menu when a task needs it. One that does not fit in the GPU next to Whisper can keep part of its layers in RAM with `extra_args = ["-ngl", "24"]` (slower, but it runs); `bench` says whether it points better than the 4B on your windows.
 
 ## Try it
 
@@ -246,7 +266,7 @@ cargo build --release
 2. **Do it** — clicks and typing through UI Automation, behind a safety gate: your input pauses it, Esc stops it, risky steps are left to your own click. *Done.* Next: tasks in windows without accessible controls (from a screenshot).
 3. **Wake word** — a tiny on-device model that only knows "Wayfinder", so nothing else you say is ever processed; your own voice and names trained locally. *Done.*
 4. **Hyper-V guests** — a small agent inside a Hyper-V VM, reached over a Hyper-V socket, so Wayfinder can work inside the VM too. *Done.*
-5. **Spoken replies** and a heavier model for harder tasks.
+5. **Spoken answers** — Windows' voices or Kokoro, local. *Done.* A heavier model is a settings entry (see [How well it points](#how-well-it-points)).
 
 ## Development
 

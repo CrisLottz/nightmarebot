@@ -1,0 +1,129 @@
+"""Kokoro-82M as a tiny local speech server for Wayfinder's spoken replies.
+
+Wayfinder starts it (with the Python named in its settings, which needs kokoro-onnx) and stops
+it with the model servers. It listens on 127.0.0.1 only.
+
+    python kokoro_server.py --models <folder> [--port 8233] [--threads 2]
+
+The folder holds kokoro-v1.0.onnx and voices-v1.0.bin (from the kokoro-onnx releases).
+
+    GET  /health   200 once the model is loaded
+    POST /speak    {"text": "...", "voice": "af_heart", "lang": "en-us", "speed": 1.0}
+                   -> audio/wav, 16-bit mono
+"""
+
+import argparse
+import io
+import json
+import os
+import sys
+import time
+import wave
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+
+def below_normal_priority():
+    """Speech is short work: it should never slow down what the user is doing."""
+    if os.name == "nt":
+        import ctypes
+
+        BELOW_NORMAL_PRIORITY_CLASS = 0x4000
+        ctypes.windll.kernel32.SetPriorityClass(
+            ctypes.windll.kernel32.GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS
+        )
+
+
+def load(models: Path, threads: int):
+    import onnxruntime as ort
+    from kokoro_onnx import Kokoro
+
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = threads
+    options.inter_op_num_threads = 1
+    # The GPU when onnxruntime-directml is installed, else the CPU.
+    providers = [
+        p
+        for p in ("DmlExecutionProvider", "CPUExecutionProvider")
+        if p in ort.get_available_providers()
+    ]
+    session = ort.InferenceSession(str(models / "kokoro-v1.0.onnx"), options, providers=providers)
+    return Kokoro.from_session(session, str(models / "voices-v1.0.bin"))
+
+
+def to_wav(samples, rate: int) -> bytes:
+    import numpy as np
+
+    pcm = (np.clip(samples, -1.0, 1.0) * 32767).astype("<i2").tobytes()
+    out = io.BytesIO()
+    with wave.open(out, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(pcm)
+    return out.getvalue()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--models", required=True, type=Path)
+    parser.add_argument("--port", type=int, default=8233)
+    parser.add_argument("--threads", type=int, default=2)
+    args = parser.parse_args()
+
+    below_normal_priority()
+    started = time.time()
+    kokoro = load(args.models, args.threads)
+    voices = set(kokoro.get_voices())
+    print(
+        f"kokoro loaded in {time.time() - started:.1f} s, {len(voices)} voices",
+        flush=True,
+    )
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass  # what is said is not logged
+
+        def reply(self, code: int, body: bytes, kind: str = "text/plain"):
+            self.send_response(code)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path == "/health":
+                self.reply(200, b"ok")
+            else:
+                self.reply(404, b"not found")
+
+        def do_POST(self):
+            if self.path != "/speak":
+                return self.reply(404, b"not found")
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                ask = json.loads(self.rfile.read(min(length, 1 << 16)))
+                text = str(ask.get("text", "")).strip()[:2000]
+                voice = str(ask.get("voice", "af_heart"))
+                if voice not in voices:
+                    return self.reply(400, f"no voice {voice!r}".encode())
+                lang = str(ask.get("lang", "en-us"))
+                speed = float(ask.get("speed", 1.0))
+                if not text:
+                    return self.reply(400, b"nothing to say")
+                samples, rate = kokoro.create(text, voice=voice, speed=speed, lang=lang)
+                self.reply(200, to_wav(samples, rate), "audio/wav")
+            except Exception as e:  # noqa: BLE001 - the caller gets the reason
+                self.reply(500, str(e).encode())
+
+    server = HTTPServer(("127.0.0.1", args.port), Handler)
+    print(f"listening on 127.0.0.1:{args.port}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -52,7 +52,7 @@ use crate::overlay::{self, Overlay, Remote};
 use crate::strings::{self, Strings};
 use crate::uia::{self, ForegroundWindow, Rect};
 use crate::voice::{Assistant, CLICK_WINDOW, Flags, Mode, Outcome, Phase};
-use crate::{autostart, guest, icon, wake};
+use crate::{autostart, guest, icon, tts, wake};
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_PHASE: u32 = WM_APP + 2;
@@ -90,6 +90,7 @@ const ID_AUTOSTART: usize = 4;
 const ID_QUIT: usize = 5;
 const ID_LESSONS: usize = 6;
 const ID_WAKE: usize = 7;
+const ID_SPEAK: usize = 8;
 const ID_MODEL: usize = 100;
 
 /// The hidden window, as a raw handle the worker and the hook can post to.
@@ -633,6 +634,7 @@ fn on_escape() {
     if phase() == Phase::Idle {
         return;
     }
+    tts::stop();
     info!("Esc: request cancelled");
     with_app(|app| {
         app.flags.cancel.store(true, Ordering::Relaxed);
@@ -809,6 +811,14 @@ fn show_menu(hwnd: HWND) {
                 &format!("{} {}", ui.listen_for, names.join(" / ")),
             );
         }
+        if config.voice.speak {
+            let check = if State::load().speak_off {
+                Default::default()
+            } else {
+                MF_CHECKED
+            };
+            item(menu, MF_STRING | check, ID_SPEAK, ui.speak_answers);
+        }
         let check = if autostart_on {
             MF_CHECKED
         } else {
@@ -879,6 +889,17 @@ fn show_menu(hwnd: HWND) {
             };
             if let Err(e) = state.save() {
                 warn!("could not save the wake word's state: {e:#}");
+            }
+        }
+        ID_SPEAK => {
+            let state = State::load();
+            let speak_off = !state.speak_off;
+            if speak_off {
+                tts::stop();
+            }
+            info!("spoken answers {}", if speak_off { "off" } else { "on" });
+            if let Err(e) = (State { speak_off, ..state }).save() {
+                warn!("could not save the voice's state: {e:#}");
             }
         }
         ID_QUIT => quit(),

@@ -4,7 +4,11 @@ A local voice agent for the Windows desktop. Call it by name ("NightmareBot…")
 
 Everything runs on your own computer: the speech recognition, the model that reads your screen and the wake word. Nothing is sent to the cloud, and it costs nothing to run.
 
-**Status: early work in progress.** The first stage, *Teach me* (it points at things on screen and never clicks), works from the command line; the on-screen overlay, the hotkey and the voice come next.
+![NightmareBot pointing at the square root button in Windows Calculator, then at the navigation menu](docs/media/teach-me.gif)
+
+*Asked "¿dónde saco la raíz cuadrada?" and then "how do I switch to the scientific calculator?": a ring and a label on what to use, and the answer under the window, about 2 seconds each, all on the local GPU.*
+
+**Status: early work in progress.** The first stage, *Teach me* (it points at things on screen and never clicks), works from the command line; the hotkey and the voice come next.
 
 ## How it finds things
 
@@ -23,6 +27,13 @@ Para calcular la raíz cuadrada, haz clic en el botón 'Raíz cuadrada'.
   label: Raíz cuadrada
   where: element 18, button "Square root" at Rect { left: 181, top: 509, right: 262, bottom: 579 }
 ```
+
+## What it draws
+
+- A **ring** around what to use, pulsing for a moment so the eye finds it, with a short label.
+- A **status pill** under the window: what you asked while it thinks, then the answer.
+
+Both are click-through, always-on-top layered windows that never take the focus. They are also excluded from screen capture: NightmareBot's own screenshots never contain its ring, and neither do your screen recordings or screen shares. (`--visible-to-capture` turns that off, which is how the demo above was recorded.)
 
 ## What runs
 

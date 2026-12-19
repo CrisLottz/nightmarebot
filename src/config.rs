@@ -4,6 +4,7 @@
 //! user's machine. Every field has a default, so a config only needs the lines that differ.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -430,6 +431,52 @@ pub struct State {
     /// The language the user speaks, picked in the menu: `es`, `en`, or empty to let Whisper
     /// detect it on each request.
     pub speech_language: String,
+    /// How fast a task's steps go, picked in the menu.
+    pub pace: Pace,
+}
+
+/// How fast a task's steps go: how long Wayfinder's cursor takes to reach what is about to be
+/// used, how long it waits there before using it, and how long the window gets to react.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Pace {
+    /// Slow enough to follow every step and stop it in time.
+    Deliberate,
+    #[default]
+    Balanced,
+    /// As fast as the windows keep up.
+    Fast,
+}
+
+impl Pace {
+    pub const ALL: [Pace; 3] = [Pace::Deliberate, Pace::Balanced, Pace::Fast];
+
+    /// How long the cursor takes to reach the next target.
+    pub fn glide(self) -> Duration {
+        Duration::from_millis(match self {
+            Pace::Deliberate => 900,
+            Pace::Balanced => 300,
+            Pace::Fast => 0,
+        })
+    }
+
+    /// How long the ring and the cursor show the target before it is used (after the glide).
+    pub fn preview(self) -> Duration {
+        Duration::from_millis(match self {
+            Pace::Deliberate => 900,
+            Pace::Balanced => 250,
+            Pace::Fast => 80,
+        })
+    }
+
+    /// Time for the window to react before it is read again.
+    pub fn settle(self) -> Duration {
+        Duration::from_millis(match self {
+            Pace::Deliberate => 900,
+            Pace::Balanced => 600,
+            Pace::Fast => 400,
+        })
+    }
 }
 
 impl State {
@@ -503,6 +550,29 @@ pub fn parse_hotkey(text: &str) -> Result<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_speed_of_the_steps_is_kept_and_defaults_to_balanced() {
+        let old: State = serde_json::from_str(r#"{"model":"Holo3.1-4B"}"#).unwrap();
+        assert_eq!(
+            old.pace,
+            Pace::Balanced,
+            "a state saved before the menu had it"
+        );
+        let fast: State = serde_json::from_str(r#"{"pace":"fast"}"#).unwrap();
+        assert_eq!(fast.pace, Pace::Fast);
+        assert!(
+            serde_json::to_string(&fast)
+                .unwrap()
+                .contains(r#""pace":"fast""#)
+        );
+        assert!(Pace::Deliberate.glide() > Pace::Balanced.glide());
+        assert!(Pace::Fast.preview() < Pace::Balanced.preview());
+        assert!(
+            Pace::Fast.settle() >= Duration::from_millis(300),
+            "windows need time to react"
+        );
+    }
 
     #[test]
     fn hotkeys_parse() {

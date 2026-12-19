@@ -27,7 +27,7 @@ The icon's menu:
 - **Model**: switch between the models listed in the settings (for example a computer-use model, a general one, or [Claude](#claude-optional-and-paid)). The new one loads on the next request.
 - **Language you speak**: Spanish, English, or detect it on each request. Pick yours if you speak one language: when Whisper guesses wrong (a request that starts with an English name, such as the wake word, tips it towards English), it translates the request instead of writing it down.
 - **Free the memory now**: unloads both models at once, before a game for instance. They also unload by themselves after 30 idle minutes (`idle_unload_minutes`).
-- **Open settings**, **Open logs**, **Open what it learned**, **Open my preferences**, **Forget my preferences** (see [Preferences](#preferences)), **Clear the drawings** (see [What it draws](#what-it-draws)), **Start with Windows** (a value under your user's `Run` key; no admin rights).
+- **Open settings**, **Open logs**, **Open what it learned**, **Open my preferences**, **Forget my preferences** (see [Preferences](#preferences)), **Clear the drawings** (see [What it draws](#what-it-draws)), **Speed of the steps** (see [Do it](#do-it)), **Start with Windows** (a value under your user's `Run` key; no admin rights).
 - **Listen for "Wayfinder"**: the wake word, on and off (when the settings enable it).
 - **Say the answers out loud**: [spoken answers](#spoken-answers), on and off (when the settings enable them).
 - **Do what I ask without saying "do it"**: on by default. A request that asks for something to be done ("open File Explorer and create a folder called Test", "abre el bloc de notas") is carried out; a question ("where…", "¿cómo…?", "show me…", "enséñame…") is answered by pointing. Off, only the ways below make it act.
@@ -97,6 +97,10 @@ Wayfinder can carry a task out in the window, one step at a time: it reads the w
 - **Shortcuts**: Ctrl, Alt and Shift with a letter, a digit or a named key (`ctrl+t`, `ctrl+shift+n`, `alt+left`), and F1 to F12. The Windows key is never pressed: Win+R alone would run any command.
 - **Opening an app**: when the task needs another app than the window in front ("open File Explorer and…"), it starts it as a click in the Start menu would, by its name there (any app in `Get-StartApps`, in the language of Windows, plus everyday names such as "file manager" or "configuración"), and goes on in its window. Not inside a VM yet.
 - **Windows that are already open**: the model is told the app and title of up to 8 other open windows, front first (those Alt+Tab shows; `wayfinder-cli windows` lists them). It can switch to one ("copy the total into the email I have open", "ve a la ventana del bloc de notas") and go on there. It names the window from that list only, as the schema allows nothing else. Bringing a window to the front sends no input: Wayfinder asks Windows for it, then asks again joined to the input of the window in front, then makes the switch Alt+Tab makes. VM windows, blocked windows and, for Claude, private windows are never on the list. A step that switched is kept as "switch to the Notepad window", by its app only, since a title may say what is in it.
+- **Speed of the steps**, in the icon's menu. Before each step that uses a control, Wayfinder's own cursor (an arrow in the overlay's color, drawn only: the real pointer never moves) glides from where your pointer is to it, and the ring shows it.
+  - **Deliberate**: the cursor takes 0.9 s, waits 0.9 s, and the window gets 0.9 s to react. Slow enough to follow every step and stop it in time with Esc.
+  - **Balanced** (the default): 0.3 s, 0.25 s and 0.6 s.
+  - **Fast**: no glide, 0.08 s, and 0.4 s for the window, the least most windows need.
 - **Scrolling**: a page down or up, in a list or the window's main area, with UI Automation's scroll pattern, so the mouse does not move; without one, Page Down / Page Up. A click on a scroll bar's own buttons ("Page down", "Line down") is done as a scroll of that list. A task that only asks to scroll ("scroll down", "baja la lista") ends after one page. Inside a VM, Page Down / Page Up.
 - **Commands said without "do it"**: what was heard is shown for 2 s first ("I'll do it: «…» · Esc cancels"), so a misheard request can be stopped before anything happens. A transcript where Whisper repeated itself at the end is cut where the loop starts.
 
@@ -268,7 +272,9 @@ The digest keeps only the names of controls (buttons, tabs, menus); a list item,
 
 The rings, labels and answers are pink unless `accent = "#RRGGBB"` in the settings says otherwise.
 
-Both are click-through, always-on-top layered windows that never take the focus. They are also excluded from screen capture: Wayfinder's own screenshots never contain its ring, and neither do your screen recordings or screen shares. (`--visible-to-capture` turns that off, which is how the demo above was recorded.)
+- **Wayfinder's cursor** while it carries a task out: an arrow that glides to what the next step uses (see [Do it](#do-it)) and fades out 2.5 s after the last step.
+
+All of them are click-through, always-on-top layered windows that never take the focus. They are also excluded from screen capture: Wayfinder's own screenshots never contain its ring, and neither do your screen recordings or screen shares. (`--visible-to-capture` turns that off, which is how the demo above was recorded.)
 
 ## What runs
 

@@ -69,6 +69,18 @@ La suma de los artículos de la lista es de 20.50.
   where: words
 ```
 
+## Follow-ups
+
+Wayfinder keeps the last four exchanges for five minutes after the last one, so a request can go on from the one before:
+
+- "How much is the first item?" → "And the last one?" → "Translate that into Spanish."
+- "Abre el bloc de notas" → "Y ahora ciérralo".
+- "¿Dónde está el historial?" → "¿Y ese qué hace?"
+
+A request is taken for a follow-up when it starts with "and…" / "y…" / "also…" / "también…", points back ("it", "that", "the other one", "eso", "la segunda"), or starts with a Spanish verb with a pronoun joined to it ("ciérralo", "tradúcelo"). Only then are the exchanges before it added to the question, so a request that stands alone is asked exactly as before. A follow-up of an answer in words, within two minutes, is answered in words too.
+
+The conversation lives in memory only and is never written anywhere, since a reply may repeat what was on screen. A Claude model is never told about an exchange in a private window. In a test with three questions in a row, Claude Haiku 5.5 got all three; the local 4B model got two, and translated the window's error message instead of its own last answer.
+
 ## Do it
 
 Wayfinder can carry a task out in the window, one step at a time: it reads the window's controls, the model picks the next step (click a control, type into a field, press a key or a shortcut, open an app, or say it is done), the ring shows what it is about to use for a moment, and it uses it.
@@ -304,7 +316,7 @@ cargo build --release
 
 ## Roadmap
 
-1. **Teach me** — overlay that points with a ring and a label, hotkey, voice questions; questions about what the window shows are answered in words. *Done.*
+1. **Teach me** — overlay that points with a ring and a label, hotkey, voice questions; questions about what the window shows are answered in words; follow-ups go on from the last few exchanges. *Done.*
    - **Lessons and session log** — learns from your clicks and corrections; a digest of each session for your notes. *Done.*
 2. **Do it** — clicks, typing, shortcuts and opening apps through UI Automation, behind a safety gate: your input pauses it, Esc stops it, risky steps are left to your own click; a command is carried out without "do it" when it asks for something to be done. *Done.* Next: tasks in windows without accessible controls (from a screenshot).
 3. **Wake word** — a tiny on-device model that only knows "Wayfinder", so nothing else you say is ever processed; your own voice and names trained locally. *Done.*

@@ -248,7 +248,7 @@ pub fn is_command(text: &str) -> bool {
     if QUESTION_STARTS.iter().any(|q| starts(q)) || text.contains('?') {
         return false;
     }
-    COMMAND_VERBS.iter().any(|v| starts(v))
+    COMMAND_VERBS.iter().any(|v| starts_with_verb(&plain, v))
 }
 
 /// The request in plain words, without the fillers it may start with.
@@ -275,6 +275,21 @@ fn starts_with_words(plain: &str, phrase: &str) -> bool {
     plain
         .strip_prefix(phrase)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+}
+
+/// Pronouns a Spanish command joins to its verb: "ciérralo", "tradúcela", "ábrelos".
+const CLITICS: &[&str] = &["lo", "la", "los", "las", "le", "les"];
+
+/// `starts_with_words`, or the verb with a pronoun joined to it: "cierralo" starts with "cierra".
+fn starts_with_verb(plain: &str, verb: &str) -> bool {
+    if starts_with_words(plain, verb) {
+        return true;
+    }
+    let first = plain.split(' ').next().unwrap_or_default();
+    !verb.contains(' ')
+        && first
+            .strip_prefix(verb)
+            .is_some_and(|rest| CLITICS.contains(&rest))
 }
 
 /// A request that starts like this wants a reply in words about what the window shows, not a
@@ -353,7 +368,7 @@ pub fn wants_answer(text: &str) -> bool {
     if POINT_STARTS.iter().any(|p| starts_with_words(&plain, p)) {
         return false;
     }
-    ANSWER_STARTS.iter().any(|a| starts_with_words(&plain, a))
+    ANSWER_STARTS.iter().any(|a| starts_with_verb(&plain, a))
 }
 
 #[cfg(test)]
@@ -424,5 +439,15 @@ mod tests {
             assert_eq!(of(question), Intent::Point, "{question}");
         }
         assert_eq!(of("Abre el explorador de archivos"), Intent::Do);
+        assert_eq!(of("Y ahora ciérralo"), Intent::Do);
+        assert_eq!(of("Ábrelo"), Intent::Do);
+        assert_eq!(of("Tradúcelo al inglés"), Intent::Answer);
+        assert_eq!(of("Resúmelo"), Intent::Answer);
+        assert_eq!(of("Lee el asunto"), Intent::Answer);
+        assert_eq!(
+            of("Dame un resumen"),
+            Intent::Point,
+            "«dame» is not «da» + a pronoun"
+        );
     }
 }

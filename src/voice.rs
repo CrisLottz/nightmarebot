@@ -38,7 +38,7 @@ use crate::strings;
 use crate::teach::{self, Question, Sight};
 use crate::uia::{ForegroundWindow, Rect, UiElement};
 use crate::wake;
-use crate::{guest, screen, tts};
+use crate::{guest, screen, tts, uia};
 
 /// Silence after speech that ends the request.
 const END_SILENCE: Duration = Duration::from_millis(900);
@@ -55,6 +55,10 @@ pub const CLICK_WINDOW: Duration = Duration::from_secs(30);
 /// How many controls a question answered in words reads: more than pointing does, since it is
 /// their text that matters.
 const WORDS_ELEMENTS: usize = 200;
+/// The most windows read for a question about the whole screen, the one in front included.
+const SCREEN_WINDOWS: usize = 4;
+/// The most other open windows listed by title for it.
+const SCREEN_LISTED: usize = 8;
 /// The `place` of an answer given in words rather than by pointing.
 pub const WORDS: &str = "words";
 /// The `place` of a request that added a preference or forgot them (kept out of the journal).
@@ -377,6 +381,10 @@ impl Assistant {
                         self.preference(command, request, lang, anchor)
                     } else if intent::wants_clear(request) {
                         Ok(self.clear(request, lang))
+                    } else if let Some(named) = self.named_window(request, &window) {
+                        self.explain(request, lang, named, flags)
+                    } else if intent::wants_screen(request) {
+                        self.about_screen(request, lang, window, flags)
                     } else if intent::wants_tour(request) {
                         self.tour(request, lang, window, flags)
                     } else if self.wants_words(request) {
@@ -644,6 +652,13 @@ impl Assistant {
             };
             return self.point(&last.request, last.lang, window, flags, Some(fix));
         }
+        // "¿Qué dice el error en el bloc de notas?" while another window is in front.
+        if let Some(named) = self.named_window(&heard.text, &window) {
+            return self.explain(&heard.text, lang, named, flags);
+        }
+        if intent::wants_screen(&heard.text) {
+            return self.about_screen(&heard.text, lang, window, flags);
+        }
         if intent::wants_tour(&heard.text) {
             return self.tour(&heard.text, lang, window, flags);
         }
@@ -783,6 +798,102 @@ impl Assistant {
             reply: tour.reply,
             label: String::new(),
             place: TOUR.into(),
+            took: started.elapsed().saturating_sub(waited),
+            from_memory: false,
+            correction: false,
+        })
+    }
+
+    /// Another open window the request names by its app or the end of its title ("in Notepad",
+    /// "en el bloc de notas"): never a blocked one, nor a VM's window.
+    fn named_window(&self, text: &str, front: &ForegroundWindow) -> Option<ForegroundWindow> {
+        uia::open_windows(SCREEN_LISTED + SCREEN_WINDOWS)
+            .into_iter()
+            .filter(|w| w.hwnd != front.hwnd && !self.blocked(w) && !guest::is_vm_window(w))
+            .find(|w| intent::names_window(text, &window_labels(w)))
+    }
+
+    /// Answers a question about the whole screen ("¿qué tengo abierto?", "summarize my screen")
+    /// in words. Each window is read on its own, as for an answer in words (the one in front and
+    /// up to three more), and the rest are listed by title. Never a picture of the whole screen,
+    /// which would hold whatever is on top too: only the front window's own picture goes. Blocked
+    /// windows are left out altogether; for Claude, so are private ones.
+    fn about_screen(
+        &mut self,
+        request: &str,
+        lang: Language,
+        window: ForegroundWindow,
+        flags: &Flags,
+    ) -> Result<Outcome> {
+        let anchor = Some(window.rect);
+        let say = strings::for_language(lang);
+        let thinking = format!("{}: {request}", say.thinking);
+        self.show(Status::Thinking, &thinking, anchor);
+        let started = Instant::now();
+        let private = self.is_private(&window);
+        let (brain, local) = self.brain_for(private)?;
+        let mut read = Vec::new();
+        let mut listed = Vec::new();
+        let mut kept_out = 0;
+        let others = uia::open_windows(SCREEN_LISTED + SCREEN_WINDOWS)
+            .into_iter()
+            .filter(|w| w.hwnd != window.hwnd);
+        for (i, w) in std::iter::once(window.clone()).chain(others).enumerate() {
+            if i > 0 && (self.blocked(&w) || (!local && self.is_private(&w))) {
+                kept_out += 1;
+                continue;
+            }
+            let minimized = w.rect.left <= -32000;
+            let vm = i > 0 && guest::is_vm_window(&w);
+            if read.len() < SCREEN_WINDOWS && !minimized && !vm {
+                match screen::snapshot(&w, WORDS_ELEMENTS) {
+                    Ok(s) => {
+                        read.push(s);
+                        continue;
+                    }
+                    Err(e) => info!("a window could not be read for the screen: {e:#}"),
+                }
+            }
+            if listed.len() < SCREEN_LISTED {
+                listed.push(format!("{} \"{}\"", window_labels(&w)[0], w.title));
+            }
+        }
+        if kept_out > 0 {
+            info!("{kept_out} window(s) kept out of a question about the screen");
+        }
+        if read.is_empty() {
+            return self.explain(request, lang, window, flags);
+        }
+        let png = screen::picture(&window, self.config.screenshot_max_side).ok();
+        let loading = format!("{}: {request}", say.loading);
+        let Some(waited) = self.wait_for_local(local, &loading, &thinking, anchor, flags)? else {
+            return Ok(Outcome::Cancelled);
+        };
+        let mut notes = preferences::notes(&preferences::load());
+        notes.extend(self.conversation.notes(!local));
+        let words =
+            brain.answer_about_screen(request, lang, &read, &listed, png.as_deref(), &notes);
+        self.servers.touch();
+        let words = words?;
+        if flags.cancelled() {
+            return Ok(Outcome::Cancelled);
+        }
+        info!(
+            "answered about the screen ({} windows read, {} listed) in {} ms: {} characters",
+            read.len(),
+            listed.len(),
+            words.took.as_millis(),
+            words.reply.chars().count()
+        );
+        self.show(Status::Answer, &words.reply, anchor);
+        self.say(&words.reply, lang);
+        Ok(Outcome::Answered {
+            request: request.to_string(),
+            language: lang,
+            target: None,
+            reply: words.reply,
+            label: String::new(),
+            place: WORDS.into(),
             took: started.elapsed().saturating_sub(waited),
             from_memory: false,
             correction: false,
@@ -1490,4 +1601,57 @@ fn app_name(process: &str) -> String {
         .or_else(|| process.strip_suffix(".EXE"))
         .unwrap_or(process)
         .to_string()
+}
+
+/// What a window may be called in a request: its app ("notepad", "chrome") first, then the end
+/// of its title ("Bloc de notas", "Google Chrome").
+fn window_labels(window: &ForegroundWindow) -> Vec<String> {
+    let app = window.app.trim_end_matches(".exe").trim_end_matches(".EXE");
+    let mut labels = vec![app.to_string()];
+    // The end of the title after its last " - " or " — ".
+    let cut = [" - ", " — "]
+        .iter()
+        .filter_map(|sep| window.title.rfind(sep).map(|at| at + sep.len()))
+        .max();
+    if let Some(at) = cut {
+        labels.push(window.title[at..].trim().to_string());
+    }
+    labels
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn window(title: &str, app: &str) -> ForegroundWindow {
+        ForegroundWindow {
+            hwnd: 1,
+            title: title.into(),
+            process: app.into(),
+            app: app.into(),
+            rect: Rect {
+                left: 0,
+                top: 0,
+                right: 10,
+                bottom: 10,
+            },
+            vm: None,
+        }
+    }
+
+    #[test]
+    fn a_window_is_called_by_its_app_or_the_end_of_its_title() {
+        assert_eq!(
+            window_labels(&window("notes.txt - Bloc de notas", "Notepad.exe")),
+            vec!["Notepad", "Bloc de notas"]
+        );
+        assert_eq!(
+            window_labels(&window("Inbox — Mail - Google Chrome", "chrome.exe")),
+            vec!["chrome", "Google Chrome"]
+        );
+        assert_eq!(
+            window_labels(&window("Calculator", "CalculatorApp.exe")),
+            vec!["CalculatorApp"]
+        );
+    }
 }

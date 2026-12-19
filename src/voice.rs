@@ -31,6 +31,7 @@ use crate::intent;
 use crate::journal::{self, Ended, Entry, Journal};
 use crate::lessons::{self, How, Lessons};
 use crate::overlay::{Overlay, Status};
+use crate::preferences;
 use crate::servers::Servers;
 use crate::speech;
 use crate::strings;
@@ -56,6 +57,8 @@ pub const CLICK_WINDOW: Duration = Duration::from_secs(30);
 const WORDS_ELEMENTS: usize = 200;
 /// The `place` of an answer given in words rather than by pointing.
 pub const WORDS: &str = "words";
+/// The `place` of a request that added a preference or forgot them (kept out of the journal).
+pub const PREFERENCES: &str = "preferences";
 
 /// Set from other threads while a request runs.
 #[derive(Default)]
@@ -311,6 +314,7 @@ impl Assistant {
     /// Keeps an answered request in the conversation, for a follow-up.
     fn remember(&mut self, result: &Result<Outcome>, app: &str, private: bool) {
         let (request, reply, kind) = match result {
+            Ok(Outcome::Answered { place, .. }) if place == PREFERENCES => return,
             Ok(Outcome::Answered {
                 request,
                 reply,
@@ -362,7 +366,10 @@ impl Assistant {
                 let (app, private) = (window.app.clone(), self.is_private(&window));
                 let result = self.start_servers().and_then(|_| {
                     let lang = guess_language(request);
-                    if self.wants_words(request) {
+                    if let Some(command) = preferences::command(request) {
+                        let anchor = Some(window.rect);
+                        self.preference(command, request, lang, anchor)
+                    } else if self.wants_words(request) {
                         self.explain(request, lang, window, flags)
                     } else {
                         self.point(request, lang, window, flags, None)
@@ -425,6 +432,8 @@ impl Assistant {
         }
         let (ended, request, target, took, correction) = match result {
             Ok(Outcome::Blocked) => return,
+            // What the user asked to keep in mind is in its own file, not in the session log.
+            Ok(Outcome::Answered { place, .. }) if place == PREFERENCES => return,
             Ok(Outcome::Answered {
                 request,
                 took,
@@ -569,6 +578,10 @@ impl Assistant {
         let lang = spoken
             .or_else(|| Language::from_whisper(&heard.language))
             .unwrap_or_else(|| guess_language(&heard.text));
+        // "Recuerda que prefiero Outlook", "olvida lo que te dije".
+        if let Some(command) = preferences::command(&heard.text) {
+            return self.preference(command, &heard.text, lang, anchor);
+        }
 
         // "Do it": by its hotkey, by starting with "hazlo…" / "do it…", or, unless it was turned
         // off in the menu, by asking for something to be done ("abre el explorador…"); a question
@@ -621,6 +634,42 @@ impl Assistant {
         self.point(&heard.text, lang, window, flags, None)
     }
 
+    /// Keeps a preference, or forgets them all, and says so.
+    fn preference(
+        &mut self,
+        command: preferences::Command,
+        request: &str,
+        lang: Language,
+        anchor: Option<Rect>,
+    ) -> Result<Outcome> {
+        let say = strings::for_language(lang);
+        let reply = match &command {
+            preferences::Command::Remember(what) => {
+                preferences::remember(what)?;
+                info!("a preference was added");
+                say.remembered.replace("{what}", what)
+            }
+            preferences::Command::Forget => {
+                preferences::forget()?;
+                info!("the preferences were emptied");
+                say.forgot.to_string()
+            }
+        };
+        self.show(Status::Answer, &reply, anchor);
+        self.say(&reply, lang);
+        Ok(Outcome::Answered {
+            request: request.to_string(),
+            language: lang,
+            target: None,
+            reply,
+            label: String::new(),
+            place: PREFERENCES.into(),
+            took: Duration::ZERO,
+            from_memory: false,
+            correction: false,
+        })
+    }
+
     /// Whether a request is answered in words: a question about the window, or a follow-up of
     /// an answer in words a moment ago ("¿y la segunda?").
     fn wants_words(&mut self, request: &str) -> bool {
@@ -668,7 +717,8 @@ impl Assistant {
             }
             self.show(Status::Thinking, &thinking, anchor);
         }
-        let notes = self.conversation.notes(!local);
+        let mut notes = preferences::notes(&preferences::load());
+        notes.extend(self.conversation.notes(!local));
         let words = brain.answer_in_words(request, lang, &snapshot, png.as_deref(), &notes);
         self.servers.touch();
         let words = words?;
@@ -753,6 +803,7 @@ impl Assistant {
                 ));
             }
         }
+        notes.extend(preferences::notes(&preferences::load()));
         if conversation::follows_up(task) {
             notes.extend(self.conversation.notes(!local));
         }
@@ -882,6 +933,10 @@ impl Assistant {
                 wrong.join(", then ")
             ));
         }
+        // What the user asked to keep in mind, on every request.
+        question
+            .notes
+            .extend(preferences::notes(&preferences::load()));
         // A follow-up ("¿y ese?", "the other one") gets the exchanges before it.
         if conversation::follows_up(asked) {
             question.notes.extend(self.conversation.notes(!local));

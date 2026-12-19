@@ -51,7 +51,7 @@ use crate::config::{self, Config, State, data_dir};
 use crate::overlay::{self, Overlay, Remote};
 use crate::strings::{self, Strings};
 use crate::uia::{self, ForegroundWindow, Rect};
-use crate::voice::{Assistant, CLICK_WINDOW, Flags, Mode, Outcome, Phase, WORDS};
+use crate::voice::{Assistant, CLICK_WINDOW, Flags, Mode, Outcome, PREFERENCES, Phase, WORDS};
 use crate::{autostart, guest, icon, tts, wake};
 
 const WM_TRAY: u32 = WM_APP + 1;
@@ -92,6 +92,8 @@ const ID_LESSONS: usize = 6;
 const ID_WAKE: usize = 7;
 const ID_SPEAK: usize = 8;
 const ID_OBEY: usize = 9;
+const ID_PREFERENCES: usize = 10;
+const ID_FORGET: usize = 11;
 /// "Language you speak": detect it, Spanish, English.
 const ID_SPEECH: usize = 20;
 const SPEECH_CHOICES: [&str; 3] = ["", "es", "en"];
@@ -816,6 +818,8 @@ fn show_menu(hwnd: HWND) {
         item(menu, MF_STRING, ID_CONFIG, ui.open_config);
         item(menu, MF_STRING, ID_LOGS, ui.open_logs);
         item(menu, MF_STRING, ID_LESSONS, ui.open_lessons);
+        item(menu, MF_STRING, ID_PREFERENCES, ui.open_preferences);
+        item(menu, MF_STRING, ID_FORGET, ui.forget_preferences);
         if config.wake.enabled {
             let check = if listening {
                 MF_CHECKED
@@ -899,6 +903,14 @@ fn show_menu(hwnd: HWND) {
                 open(&path);
             }
         }
+        ID_PREFERENCES => match crate::preferences::ensure() {
+            Ok(path) => open(&path),
+            Err(e) => warn!("could not make the preferences file: {e:#}"),
+        },
+        ID_FORGET => match crate::preferences::forget() {
+            Ok(()) => info!("the preferences were emptied from the menu"),
+            Err(e) => warn!("could not empty the preferences: {e:#}"),
+        },
         ID_AUTOSTART => {
             if let Err(e) = autostart::set(!autostart_on) {
                 warn!("start with Windows: {e:#}");
@@ -1181,11 +1193,15 @@ fn ask(assistant: &mut Assistant, window: ForegroundWindow, flags: &Flags, mode:
             place,
             took,
             ..
-        }) if place == WORDS => {
-            info!(
-                "\"{request}\" → answered in words in {} ms",
-                took.as_millis()
-            )
+        }) if place == WORDS || place == PREFERENCES => {
+            if place == PREFERENCES {
+                info!("a request about the preferences (its words are not logged)")
+            } else {
+                info!(
+                    "\"{request}\" → answered in words in {} ms",
+                    took.as_millis()
+                )
+            }
         }
         Ok(Outcome::Answered {
             request,

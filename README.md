@@ -27,7 +27,7 @@ The icon's menu:
 - **Model**: switch between the models listed in the settings (for example a computer-use model, a general one, or [Claude](#claude-optional-and-paid)). The new one loads on the next request.
 - **Language you speak**: Spanish, English, or detect it on each request. Pick yours if you speak one language: when Whisper guesses wrong (a request that starts with an English name, such as the wake word, tips it towards English), it translates the request instead of writing it down.
 - **Free the memory now**: unloads both models at once, before a game for instance. They also unload by themselves after 30 idle minutes (`idle_unload_minutes`).
-- **Open settings**, **Open logs**, **Open what it learned**, **Start with Windows** (a value under your user's `Run` key; no admin rights).
+- **Open settings**, **Open logs**, **Open what it learned**, **Open my preferences**, **Forget my preferences** (see [Preferences](#preferences)), **Start with Windows** (a value under your user's `Run` key; no admin rights).
 - **Listen for "Wayfinder"**: the wake word, on and off (when the settings enable it).
 - **Say the answers out loud**: [spoken answers](#spoken-answers), on and off (when the settings enable them).
 - **Do what I ask without saying "do it"**: on by default. A request that asks for something to be done ("open File Explorer and create a folder called Test", "abre el bloc de notas") is carried out; a question ("where…", "¿cómo…?", "show me…", "enséñame…") is answered by pointing. Off, only the ways below make it act.
@@ -80,6 +80,15 @@ Wayfinder keeps the last four exchanges for five minutes after the last one, so 
 A request is taken for a follow-up when it starts with "and…" / "y…" / "also…" / "también…", points back ("it", "that", "the other one", "eso", "la segunda"), or starts with a Spanish verb with a pronoun joined to it ("ciérralo", "tradúcelo"). Only then are the exchanges before it added to the question, so a request that stands alone is asked exactly as before. A follow-up of an answer in words, within two minutes, is answered in words too.
 
 The conversation lives in memory only and is never written anywhere, since a reply may repeat what was on screen. A Claude model is never told about an exchange in a private window. In a test with three questions in a row, Claude Haiku 5.5 got all three; the local 4B model got two, and translated the window's error message instead of its own last answer.
+
+## Preferences
+
+Tell Wayfinder what to keep in mind on every request, and it does until you say otherwise:
+
+- "Remember that I prefer Outlook for email", "recuerda que prefiero Spotify a YouTube Music", "de ahora en adelante, abre los PDF con Edge", "from now on, answer briefly".
+- "Forget what I told you" / "olvida lo que te dije", or **Forget my preferences** in the menu, empties them (the old file stays as `preferences.md.bak`).
+
+They live in `%APPDATA%\wayfinder\preferences.md`, one per line, so you can also write or edit them by hand (**Open my preferences**). Each one is added to the question for pointing, answers in words and "do it" (the newest 20, each up to 200 characters). When a Claude model answers, they go to Claude too: never put a password there. What you asked to keep in mind is not written to the log or the session log.
 
 ## Do it
 

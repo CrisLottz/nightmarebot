@@ -1,0 +1,428 @@
+//! What a request asks for: to be done, to be shown where something is, or to be answered.
+//!
+//! - **Do**: "open File Explorer and create a folder", "abre el bloc de notas", "can you…".
+//! - **Answer**: "what does this error mean?", "resume este correo", "¿cuánto suma esto?",
+//!   "léeme el asunto": a reply in words about what the window shows.
+//! - **Point**: everything else, "where is…", "¿cómo cambio…?", "show me…": the ring on the
+//!   control to use. When unsure it is this, as pointing never changes anything.
+
+use crate::apps;
+
+/// What the user wants from a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Intent {
+    Do,
+    Answer,
+    Point,
+}
+
+/// What `text` asks for (see the module's notes).
+pub fn of(text: &str) -> Intent {
+    if is_command(text) {
+        Intent::Do
+    } else if wants_answer(text) {
+        Intent::Answer
+    } else {
+        Intent::Point
+    }
+}
+
+/// Words a spoken request may start with that say nothing yet: "please", "okay", "oye"…
+const FILLERS: &[&str] = &[
+    "please",
+    "okay",
+    "ok",
+    "so",
+    "hey",
+    "now",
+    "and",
+    "por favor",
+    "oye",
+    "bueno",
+    "ahora",
+    "y",
+    "a ver",
+    "porfa",
+];
+/// A request that starts like this asks to be shown or told, not to be done for the user.
+const QUESTION_STARTS: &[&str] = &[
+    "how",
+    "where",
+    "what",
+    "which",
+    "why",
+    "when",
+    "who",
+    "is",
+    "are",
+    "does",
+    "do i",
+    "can i",
+    "could i",
+    "should",
+    "show me",
+    "teach me",
+    "tell me",
+    "explain",
+    "help me find",
+    "como",
+    "donde",
+    "que",
+    "cual",
+    "cuales",
+    "por que",
+    "cuando",
+    "quien",
+    "ensename",
+    "muestrame",
+    "dime",
+    "explicame",
+    "puedo",
+    "se puede",
+    "hay",
+    "no",
+];
+/// Asking politely is still asking for it to be done: "can you open…", "¿puedes abrir…?".
+const POLITE_STARTS: &[&str] = &[
+    "can you",
+    "could you",
+    "would you",
+    "will you",
+    "i want you to",
+    "i need you to",
+    "puedes",
+    "podrias",
+    "me puedes",
+    "me podrias",
+    "quiero que",
+    "necesito que",
+];
+/// Verbs that open a request to do something, in English and Spanish (imperative, and the
+/// infinitive people often use when they speak to a computer).
+const COMMAND_VERBS: &[&str] = &[
+    "open",
+    "close",
+    "create",
+    "make",
+    "click",
+    "press",
+    "type",
+    "write",
+    "search",
+    "find",
+    "play",
+    "pause",
+    "switch",
+    "turn",
+    "change",
+    "set",
+    "select",
+    "choose",
+    "pick",
+    "delete",
+    "remove",
+    "save",
+    "rename",
+    "move",
+    "copy",
+    "paste",
+    "start",
+    "launch",
+    "run",
+    "enable",
+    "disable",
+    "add",
+    "go",
+    "navigate",
+    "minimize",
+    "maximize",
+    "scroll",
+    "download",
+    "send",
+    "sort",
+    "mute",
+    "unmute",
+    "refresh",
+    "reload",
+    "empty",
+    "clear",
+    "put",
+    "show",
+    "hide",
+    "check",
+    "uncheck",
+    "toggle",
+    "zoom",
+    "undo",
+    "redo",
+    "abre",
+    "abrir",
+    "cierra",
+    "cerrar",
+    "crea",
+    "crear",
+    "haz",
+    "hacer",
+    "dale",
+    "da",
+    "pulsa",
+    "presiona",
+    "aprieta",
+    "escribe",
+    "escribir",
+    "busca",
+    "buscar",
+    "pon",
+    "ponme",
+    "poner",
+    "reproduce",
+    "pausa",
+    "deten",
+    "para",
+    "cambia",
+    "cambiar",
+    "activa",
+    "activar",
+    "desactiva",
+    "desactivar",
+    "selecciona",
+    "elige",
+    "borra",
+    "borrar",
+    "elimina",
+    "eliminar",
+    "guarda",
+    "guardar",
+    "renombra",
+    "mueve",
+    "mover",
+    "copia",
+    "copiar",
+    "pega",
+    "pegar",
+    "inicia",
+    "iniciar",
+    "ejecuta",
+    "agrega",
+    "agregar",
+    "anade",
+    "quita",
+    "quitar",
+    "minimiza",
+    "maximiza",
+    "baja",
+    "sube",
+    "descarga",
+    "descargar",
+    "envia",
+    "enviar",
+    "manda",
+    "ve",
+    "entra",
+    "ordena",
+    "silencia",
+    "actualiza",
+    "recarga",
+    "vacia",
+    "limpia",
+    "muestra",
+    "oculta",
+    "marca",
+    "desmarca",
+    "apaga",
+    "enciende",
+    "deshaz",
+    "rehaz",
+    "llevame",
+];
+
+/// Whether a request asks for something to be done ("open File Explorer", "abre el explorador y
+/// crea una carpeta") rather than shown or explained ("where is…", "¿cómo cambio…?", "show me…").
+/// When unsure, it is not: pointing never changes anything.
+pub fn is_command(text: &str) -> bool {
+    let plain = without_fillers(text);
+    let starts = |phrase: &str| starts_with_words(&plain, phrase);
+    if POLITE_STARTS.iter().any(|p| starts(p)) {
+        return true;
+    }
+    if QUESTION_STARTS.iter().any(|q| starts(q)) || text.contains('?') {
+        return false;
+    }
+    COMMAND_VERBS.iter().any(|v| starts(v))
+}
+
+/// The request in plain words, without the fillers it may start with.
+fn without_fillers(text: &str) -> String {
+    let mut plain = apps::plain(text);
+    loop {
+        let before = plain.len();
+        for filler in FILLERS {
+            if let Some(rest) = plain.strip_prefix(filler)
+                && (rest.is_empty() || rest.starts_with(' '))
+            {
+                plain = rest.trim_start().to_string();
+            }
+        }
+        if plain.len() == before {
+            break;
+        }
+    }
+    plain
+}
+
+/// Whether `plain` starts with the words of `phrase` (whole words: "lee" is not "leer").
+fn starts_with_words(plain: &str, phrase: &str) -> bool {
+    plain
+        .strip_prefix(phrase)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+}
+
+/// A request that starts like this wants a reply in words about what the window shows, not a
+/// control pointed at. "How do I…", "where…", "which…" and "show me…" are pointed at instead.
+const ANSWER_STARTS: &[&str] = &[
+    "what is",
+    "whats",
+    "what s",
+    "what does",
+    "what do",
+    "what are",
+    "what was",
+    "what did",
+    "why",
+    "who",
+    "explain",
+    "summarize",
+    "summarise",
+    "read",
+    "translate",
+    "how much",
+    "how many",
+    "how long",
+    "tell me",
+    "is this",
+    "is it",
+    "are there",
+    "does this",
+    "que es",
+    "que significa",
+    "que dice",
+    "que hace",
+    "que son",
+    "que pasa",
+    "que paso",
+    "por que",
+    "quien",
+    "explicame",
+    "explica",
+    "resume",
+    "resumeme",
+    "leeme",
+    "lee",
+    "traduce",
+    "traduceme",
+    "cuanto",
+    "cuantos",
+    "cuantas",
+    "cuanta",
+    "dime",
+    "de que trata",
+];
+
+/// Questions that start like an answer but ask what to use, so they are pointed at: "what do I
+/// click to save?", "¿qué hago para…?".
+const POINT_STARTS: &[&str] = &[
+    "what do i",
+    "what should i",
+    "what can i",
+    "what button",
+    "what menu",
+    "que hago",
+    "que tengo que",
+    "que debo",
+    "que boton",
+    "que menu",
+    "dime donde",
+    "dime como",
+    "tell me where",
+    "tell me how",
+];
+
+/// Whether a request (not a command) wants an answer in words rather than a control pointed at.
+pub fn wants_answer(text: &str) -> bool {
+    let plain = without_fillers(text);
+    if POINT_STARTS.iter().any(|p| starts_with_words(&plain, p)) {
+        return false;
+    }
+    ANSWER_STARTS.iter().any(|a| starts_with_words(&plain, a))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commands_are_told_from_questions() {
+        for command in [
+            "Open the File Manager and create a new folder called Test.",
+            "Abre el explorador y crea una carpeta que se llame Test.",
+            "Please close this tab.",
+            "Por favor, cierra esta pestaña.",
+            "Okay, switch to dark mode.",
+            "Can you open Notepad?",
+            "¿Puedes abrir el bloc de notas?",
+            "Cambia el tema a oscuro.",
+            "Pon la canción siguiente",
+            "Show hidden files",
+        ] {
+            assert!(is_command(command), "{command}");
+        }
+        for question in [
+            "Show me how to change the background on the Windows desktop.",
+            "¿Dónde está la configuración?",
+            "Where is the history",
+            "How do I open settings?",
+            "Enséñame a cambiar el fondo",
+            "Muéstrame dónde se guarda",
+            "No, it's in the View menu.",
+            "Qué hace este botón",
+            "The weather today",
+            "",
+        ] {
+            assert!(!is_command(question), "{question}");
+        }
+    }
+
+    #[test]
+    fn questions_about_the_window_are_answered() {
+        for question in [
+            "What does this error mean?",
+            "Summarize this email.",
+            "Read me the subject",
+            "How many files are selected?",
+            "¿Qué significa este error?",
+            "Resume este correo",
+            "Por favor, léeme el asunto",
+            "¿Cuánto suma esta columna?",
+            "Explícame esta gráfica",
+            "Dime de qué trata la página",
+            "Qué hace este botón",
+        ] {
+            assert_eq!(of(question), Intent::Answer, "{question}");
+        }
+        for question in [
+            "Where is the history?",
+            "How do I change the background?",
+            "¿Dónde está la configuración?",
+            "¿Cómo cambio el fondo?",
+            "Show me how to add a column",
+            "Enséñame a guardar como PDF",
+            "Which button prints?",
+            "What do I click to save?",
+            "¿Qué hago para exportar?",
+            "Dime dónde está el historial",
+        ] {
+            assert_eq!(of(question), Intent::Point, "{question}");
+        }
+        assert_eq!(of("Abre el explorador de archivos"), Intent::Do);
+    }
+}

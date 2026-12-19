@@ -26,6 +26,7 @@ use crate::brain::{Brain, Language, guess_language};
 use crate::claude::Claude;
 use crate::clock::Stamp;
 use crate::config::{Config, ModelChoice, State};
+use crate::intent;
 use crate::journal::{self, Ended, Entry, Journal};
 use crate::lessons::{self, How, Lessons};
 use crate::overlay::{Overlay, Status};
@@ -49,6 +50,11 @@ const CORRECTION_WINDOW: Duration = Duration::from_secs(120);
 const AUTO_PREVIEW: Duration = Duration::from_secs(2);
 /// How long after an answer the user's click says whether it was right.
 pub const CLICK_WINDOW: Duration = Duration::from_secs(30);
+/// How many controls a question answered in words reads: more than pointing does, since it is
+/// their text that matters.
+const WORDS_ELEMENTS: usize = 200;
+/// The `place` of an answer given in words rather than by pointing.
+pub const WORDS: &str = "words";
 
 /// Set from other threads while a request runs.
 #[derive(Default)]
@@ -308,9 +314,14 @@ impl Assistant {
         let anchor = Some(window.rect);
         let result = match self.see(window) {
             Ok(window) if self.blocked(&window) => Ok(Outcome::Blocked),
-            Ok(window) => self
-                .start_servers()
-                .and_then(|_| self.point(request, guess_language(request), window, flags, None)),
+            Ok(window) => self.start_servers().and_then(|_| {
+                let lang = guess_language(request);
+                if intent::wants_answer(request) {
+                    self.explain(request, lang, window, flags)
+                } else {
+                    self.point(request, lang, window, flags, None)
+                }
+            }),
             Err(e) => Err(e),
         };
         self.finish(result, flags, anchor)
@@ -512,7 +523,7 @@ impl Assistant {
         let (task, auto) = match (agent::do_prefix(&heard.text), mode) {
             (Some(task), _) => (Some(task), false),
             (None, Mode::Do) => (Some(heard.text.clone()), false),
-            (None, Mode::Teach) if obey && agent::is_command(&heard.text) => {
+            (None, Mode::Teach) if obey && intent::is_command(&heard.text) => {
                 (Some(heard.text.clone()), true)
             }
             (None, Mode::Teach) => (None, false),
@@ -550,7 +561,83 @@ impl Assistant {
             };
             return self.point(&last.request, last.lang, window, flags, Some(fix));
         }
+        if intent::wants_answer(&heard.text) {
+            return self.explain(&heard.text, lang, window, flags);
+        }
         self.point(&heard.text, lang, window, flags, None)
+    }
+
+    /// Answers a question about `window` in words ("what does this error mean?", "resume este
+    /// correo"): from a picture of the window and the text of its controls, shown and said.
+    fn explain(
+        &mut self,
+        request: &str,
+        lang: Language,
+        window: ForegroundWindow,
+        flags: &Flags,
+    ) -> Result<Outcome> {
+        let anchor = Some(window.rect);
+        let say = strings::for_language(lang);
+        let thinking = format!("{}: {request}", say.thinking);
+        self.show(Status::Thinking, &thinking, anchor);
+        let started = Instant::now();
+        let private = self.is_private(&window);
+        let (brain, local) = self.brain_for(private)?;
+        let snapshot = screen::snapshot(&window, WORDS_ELEMENTS)?;
+        // Some windows draw nothing a capture can see (they come out black): the text alone then.
+        let png = match screen::picture(&window, self.config.screenshot_max_side) {
+            Ok(png) => Some(png),
+            Err(e) => {
+                info!("no picture of the window for the answer: {e:#}");
+                None
+            }
+        };
+        let mut waited = Duration::ZERO;
+        if local && !self.servers.llama.is_ready() {
+            let since = Instant::now();
+            self.show(
+                Status::Loading,
+                &format!("{}: {request}", say.loading),
+                anchor,
+            );
+            let ready = self.servers.llama.wait_ready(&flags.cancel)?;
+            waited = since.elapsed();
+            if !ready {
+                return Ok(Outcome::Cancelled);
+            }
+            self.show(Status::Thinking, &thinking, anchor);
+        }
+        let words = brain.answer_in_words(request, lang, &snapshot, png.as_deref(), &[]);
+        self.servers.touch();
+        let words = words?;
+        if flags.cancelled() {
+            return Ok(Outcome::Cancelled);
+        }
+        // The reply may repeat what the window shows (an email, a document): only its length is
+        // logged.
+        info!(
+            "answer in words in {} ms ({} characters, {})",
+            words.took.as_millis(),
+            words.reply.chars().count(),
+            if png.is_some() {
+                "picture and text"
+            } else {
+                "text only"
+            }
+        );
+        self.show(Status::Answer, &words.reply, anchor);
+        self.say(&words.reply, lang);
+        Ok(Outcome::Answered {
+            request: request.to_string(),
+            language: lang,
+            target: None,
+            reply: words.reply,
+            label: String::new(),
+            place: WORDS.into(),
+            took: started.elapsed().saturating_sub(waited),
+            from_memory: false,
+            correction: false,
+        })
     }
 
     /// Carries out `task` in `window`, step by step, behind the safety gate (see `agent`). `auto`:

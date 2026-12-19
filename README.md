@@ -1,6 +1,6 @@
 # Wayfinder
 
-A local voice agent for the Windows desktop. Call it by name ("Wayfinder…", or any name you give it) or with a hotkey, ask in English or Spanish, and it shows you on screen where things are — or does the task for you.
+A local voice agent for the Windows desktop. Call it by name ("Wayfinder…", or any name you give it) or with a hotkey, ask in English or Spanish, and it shows you on screen where things are, tells you what the window says — or does the task for you.
 
 Everything runs on your own computer: the speech recognition, the model that reads your screen and the wake word. Nothing is sent to the cloud, and it costs nothing to run.
 
@@ -17,6 +17,8 @@ Everything runs on your own computer: the speech recognition, the model that rea
 1. Press **Ctrl+Alt+Space** (`hotkey` in the settings) and ask: "where do I change the theme?", "¿dónde veo el historial?". Or, with the [wake word](#the-wake-word) on, just say it: "Wayfinder, where do I change the theme?".
 2. It stops listening a moment after you stop talking (or press the hotkey again), writes down what you said and finds it.
 3. A ring goes around what to use, with the answer under the window. **Esc** cancels at any time.
+
+A question about what the window shows gets an answer in words instead of a ring: "what does this error mean?", "summarize this email", "how many files are selected?", "¿cuánto suma esta columna?", "léeme el asunto". See [Answers in words](#answers-in-words).
 
 The microphone is opened when you press the hotkey and closed as soon as you stop talking, so the Windows microphone indicator shows exactly when Wayfinder hears you (with the wake word on, it stays open: see below). The models load on the first request (about 20 s) and stay loaded; after that a spoken request takes about 3 s from the end of your sentence to the ring.
 
@@ -50,6 +52,21 @@ accessibility answer in 2191 ms: Element(18)
 Para calcular la raíz cuadrada, haz clic en el botón 'Raíz cuadrada'.
   label: Raíz cuadrada
   where: element 18, button "Square root" at Rect { left: 181, top: 509, right: 262, bottom: 579 }
+```
+
+## Answers in words
+
+A request that starts like a question about the window ("what…", "why…", "explain…", "summarize…", "read me…", "how much / how many…", "¿qué significa…?", "resume…", "léeme…", "¿cuánto…?", "dime…") is answered in words, under the window and out loud, instead of pointing. Questions about where or how to do something ("where…", "how do I…", "what do I click…", "¿dónde…?", "¿cómo…?", "¿qué hago para…?") are still pointed at.
+
+- **What the model sees**: a picture of the window and the text of up to 200 of its controls (8,000 characters at most), so it can quote a figure or an error code exactly. When the window comes out black in a capture, the text alone.
+- **What it says**: only what the window shows or what follows plainly from it (a sum, a meaning, a summary), in at most three short sentences unless you ask for something to be read word for word. When the window does not show the answer, it says so.
+- **What is kept**: the answer may repeat what is on screen, an email or a document, so the log keeps only its length and how long it took, and the session log only the request.
+- **How long**: about 1.5–2 s with [Claude](#claude-optional-and-paid), 5–7 s with the local 4B model once it is loaded. A private window is always answered by the local model.
+
+```text
+> wayfinder-cli ask "¿Cuánto suman los artículos de la lista?" --window "Order demo"
+La suma de los artículos de la lista es de 20.50.
+  where: words
 ```
 
 ## Do it
@@ -170,7 +187,7 @@ monthly_limit_usd = 4.5
 ```
 
 - **The key** stays in the Windows Credential Manager: run `wayfinder-cli cloud key` and paste it when asked (it is not shown), or copy it from the Claude Console first and the command takes it from the clipboard and empties the clipboard. Never put it on the command line, where the shell's history keeps it; Wayfinder refuses it there and never writes it to the settings file. `ANTHROPIC_API_KEY` works too.
-- **What is sent**: your request, the window's title and its list of controls (names, kinds and the text in them) and, when that list is not enough, a screenshot of the window. The wake word, Whisper and the voice stay on your PC.
+- **What is sent**: your request, the window's title and its list of controls (names, kinds and the text in them) and, when that list is not enough or the question is [answered in words](#answers-in-words), a screenshot of the window. The wake word, Whisper and the voice stay on your PC.
 - **Private windows never go to Claude.** A window in `private` is answered by the first local model in the list, which loads only then; with no local model, Wayfinder says so and does nothing.
 - **What it costs**: Wayfinder adds up each answer from the token counts the API returns, in `%LOCALAPPDATA%\wayfinder\claude_spend.json`, and stops asking Claude for the month at `monthly_limit_usd`. With Claude Haiku 5.5 (US$0.10 / US$0.50 per million tokens in and out) a question is about US$0.0005: a few dollars a month of daily use. A prepaid balance with auto-reload turned off is the limit that cannot be passed. `wayfinder-cli cloud status` shows the month so far; `wayfinder-cli cloud test` asks one short question.
 - **How**: the official [Anthropic Rust SDK](https://platform.claude.com/docs/en/cli-sdks-libraries/sdks/rust), the same prompts as the local model, and structured outputs for the JSON answer. The schema is the same on every step of a task, so the API compiles it once.
@@ -287,7 +304,7 @@ cargo build --release
 
 ## Roadmap
 
-1. **Teach me** — overlay that points with a ring and a label, hotkey, voice questions. *Done.*
+1. **Teach me** — overlay that points with a ring and a label, hotkey, voice questions; questions about what the window shows are answered in words. *Done.*
    - **Lessons and session log** — learns from your clicks and corrections; a digest of each session for your notes. *Done.*
 2. **Do it** — clicks, typing, shortcuts and opening apps through UI Automation, behind a safety gate: your input pauses it, Esc stops it, risky steps are left to your own click; a command is carried out without "do it" when it asks for something to be done. *Done.* Next: tasks in windows without accessible controls (from a screenshot).
 3. **Wake word** — a tiny on-device model that only knows "Wayfinder", so nothing else you say is ever processed; your own voice and names trained locally. *Done.*

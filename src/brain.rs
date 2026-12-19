@@ -31,7 +31,9 @@ you point at.";
 
 const DO_SYSTEM: &str = "You are {name}, a desktop assistant that does tasks in a window for the \
 user, one small step at a time, using the window's controls. After each step you see the window \
-again. `reply` is a few words in the user's language.";
+again. A request worded as a question about where or how to do something (\"where is the \
+history?\", \"¿cómo cambio el fondo?\") asks you to do it: open what it names, or make the change, \
+then finish. `reply` is a few words in the user's language.";
 
 const WORDS_SYSTEM: &str = "You are {name}, a desktop assistant. The user asks about what a \
 window on their screen shows, and you answer in words, from the screenshot and the text of the \

@@ -1,10 +1,12 @@
-//! What a request asks for: to be done, to be shown where something is, or to be answered.
+//! What a request asks for: to be done, to be answered, or to be taught how.
 //!
-//! - **Do**: "open File Explorer and create a folder", "abre el bloc de notas", "can you…".
+//! - **Do**: "open File Explorer and create a folder", "abre el bloc de notas", "can you…", and
+//!   everything that is neither of the other two: "where is the history?", "¿cómo cambio el
+//!   fondo?". What the user wants is nearly always the thing done, not a lesson.
 //! - **Answer**: "what does this error mean?", "resume este correo", "¿cuánto suma esto?",
-//!   "léeme el asunto": a reply in words about what the window shows.
-//! - **Point**: everything else, "where is…", "¿cómo cambio…?", "show me…": the ring on the
-//!   control to use. When unsure it is this, as pointing never changes anything.
+//!   "léeme el asunto", "is there a dark mode?": a reply in words about what the window shows.
+//! - **Point**: only when asked to be taught: "explain to me how…", "break down how…", "show me
+//!   how…", "dime dónde…", "enséñame…": the ring on the control to use, and the steps.
 
 use crate::apps;
 
@@ -22,9 +24,49 @@ pub fn of(text: &str) -> Intent {
         Intent::Do
     } else if wants_answer(text) {
         Intent::Answer
-    } else {
+    } else if wants_teaching(text) {
         Intent::Point
+    } else {
+        Intent::Do
     }
+}
+
+/// Asks to be taught or shown how, rather than to have it done.
+const TEACH_STARTS: &[&str] = &[
+    "explain to me how",
+    "explain me how",
+    "explain how",
+    "explain to me where",
+    "explain where",
+    "break down how",
+    "break down for me how",
+    "break it down how",
+    "walk me through",
+    "teach me",
+    "show me how",
+    "show me where",
+    "tell me how",
+    "tell me where",
+    "guide me",
+    "how would i",
+    "explicame como",
+    "explicame donde",
+    "explicame paso a paso",
+    "ensename",
+    "enseñame",
+    "muestrame como",
+    "muestrame donde",
+    "dime como",
+    "dime donde",
+    "guiame",
+    "desglosame como",
+];
+
+/// Whether a request asks to be taught how ("explícame cómo…", "show me where…"): pointed at,
+/// with the steps, instead of done.
+pub fn wants_teaching(text: &str) -> bool {
+    let plain = without_fillers(text);
+    TEACH_STARTS.iter().any(|t| starts_with_words(&plain, t))
 }
 
 /// Words a spoken request may start with that say nothing yet: "please", "okay", "oye"…
@@ -74,6 +116,7 @@ const QUESTION_STARTS: &[&str] = &[
     "cuando",
     "quien",
     "ensename",
+    "enseñame",
     "muestrame",
     "dime",
     "explicame",
@@ -318,8 +361,20 @@ const ANSWER_STARTS: &[&str] = &[
     "is it",
     "are there",
     "does this",
+    "is there",
+    "does it",
+    "break down",
+    "break it down",
+    "give me a summary",
+    "give me summary",
     "que es",
     "que significa",
+    "hay",
+    "se puede",
+    "desglosa",
+    "desglosame",
+    "dame un resumen",
+    "dame resumen",
     "que dice",
     "que hace",
     "que son",
@@ -473,7 +528,11 @@ const POINT_STARTS: &[&str] = &[
 /// Whether a request (not a command) wants an answer in words rather than a control pointed at.
 pub fn wants_answer(text: &str) -> bool {
     let plain = without_fillers(text);
-    if POINT_STARTS.iter().any(|p| starts_with_words(&plain, p)) {
+    if POINT_STARTS
+        .iter()
+        .chain(TEACH_STARTS)
+        .any(|p| starts_with_words(&plain, p))
+    {
         return false;
     }
     ANSWER_STARTS.iter().any(|a| starts_with_verb(&plain, a))
@@ -532,19 +591,39 @@ mod tests {
         ] {
             assert_eq!(of(question), Intent::Answer, "{question}");
         }
+        // Done for the user unless they ask to be taught.
         for question in [
             "Where is the history?",
             "How do I change the background?",
             "¿Dónde está la configuración?",
             "¿Cómo cambio el fondo?",
-            "Show me how to add a column",
-            "Enséñame a guardar como PDF",
             "Which button prints?",
             "What do I click to save?",
             "¿Qué hago para exportar?",
+            "Show me the history",
+        ] {
+            assert_eq!(of(question), Intent::Do, "{question}");
+        }
+        for question in [
+            "Explain to me how to change the background",
+            "Break down for me how to export this",
+            "Show me how to add a column",
+            "Enséñame a guardar como PDF",
             "Dime dónde está el historial",
+            "Explícame cómo exportar a PDF",
+            "Tell me where the history is",
+            "Walk me through adding a column",
         ] {
             assert_eq!(of(question), Intent::Point, "{question}");
+            assert!(wants_teaching(question), "{question}");
+        }
+        for question in [
+            "Break down this report",
+            "Is there a dark mode?",
+            "¿Se puede exportar a PDF?",
+            "¿Hay errores en la lista?",
+        ] {
+            assert_eq!(of(question), Intent::Answer, "{question}");
         }
         assert_eq!(of("Abre el explorador de archivos"), Intent::Do);
         assert!(wants_tour("Explícame esta ventana"));
@@ -584,8 +663,9 @@ mod tests {
         assert_eq!(of("Lee el asunto"), Intent::Answer);
         assert_eq!(
             of("Dame un resumen"),
-            Intent::Point,
+            Intent::Answer,
             "«dame» is not «da» + a pronoun"
         );
+        assert!(!is_command("Dame un resumen"));
     }
 }

@@ -1,7 +1,7 @@
 //! Speech to text with `whisper-server`: one WAV in, the text and its language out.
 //!
 //! Whisper detects the language of each request, so Wayfinder answers in the language you
-//! spoke. The `vocabulary` setting goes in as Whisper's prompt, which nudges it towards those
+//! spoke, unless the menu's "Language you speak" fixes it. The `vocabulary` setting goes in as Whisper's prompt, which nudges it towards those
 //! spellings (app names, people, projects).
 
 use std::time::{Duration, Instant};
@@ -24,7 +24,15 @@ struct VerboseJson {
     language: String,
 }
 
-pub fn transcribe(base_url: &str, wav: &[u8], vocabulary: &[String]) -> Result<Heard> {
+/// `language` is a code such as `es`, or `None` to let Whisper detect it. A wrong guess is worse
+/// than a mistranscription: given Spanish speech and told it is English, Whisper translates it
+/// into English instead of writing it down.
+pub fn transcribe(
+    base_url: &str,
+    wav: &[u8],
+    vocabulary: &[String],
+    language: Option<&str>,
+) -> Result<Heard> {
     let started = Instant::now();
     let boundary = "wayfinder-7c1f0b2e9a";
     let mut body = Vec::with_capacity(wav.len() + 1024);
@@ -38,7 +46,7 @@ pub fn transcribe(base_url: &str, wav: &[u8], vocabulary: &[String]) -> Result<H
     };
     field("response_format", "verbose_json");
     field("temperature", "0.0");
-    field("language", "auto");
+    field("language", language.unwrap_or("auto"));
     if !vocabulary.is_empty() {
         field("prompt", &format!("{}.", vocabulary.join(", ")));
     }

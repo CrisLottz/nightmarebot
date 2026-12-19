@@ -59,6 +59,14 @@ impl Language {
         }
     }
 
+    /// The code Whisper takes for it.
+    pub fn code(self) -> &'static str {
+        match self {
+            Language::Spanish => "es",
+            Language::English => "en",
+        }
+    }
+
     /// From the language Whisper detected: a code (`es`) or a name (`spanish`). Anything that is
     /// neither Spanish nor English is `None`.
     pub fn from_whisper(language: &str) -> Option<Self> {

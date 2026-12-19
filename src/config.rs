@@ -421,6 +421,16 @@ pub struct State {
     pub wake_off: bool,
     /// Spoken answers were turned off in the menu.
     pub speak_off: bool,
+    /// The language the user speaks, picked in the menu: `es`, `en`, or empty to let Whisper
+    /// detect it on each request.
+    pub speech_language: String,
+}
+
+impl State {
+    /// The language picked in the menu, or `None` when Whisper detects it.
+    pub fn spoken_language(&self) -> Option<crate::brain::Language> {
+        crate::brain::Language::from_whisper(&self.speech_language)
+    }
 }
 
 impl State {

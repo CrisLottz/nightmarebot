@@ -473,10 +473,12 @@ impl Assistant {
         if !self.servers.whisper.wait_ready(&flags.cancel)? {
             return Ok(Outcome::Cancelled);
         }
+        let spoken = State::load().spoken_language();
         let mut heard = speech::transcribe(
             &self.servers.whisper.base_url(),
             &audio::wav(&audio),
             &self.config.whisper.vocabulary,
+            spoken.map(Language::code),
         )?;
         // "Wayfinder, where is…": the name is how it was called, not part of the request.
         heard.text = wake::strip_name(&heard.text, &self.config.wake.words).to_string();
@@ -492,8 +494,9 @@ impl Assistant {
         if speech::is_noise(&heard.text) {
             return Ok(Outcome::NothingHeard);
         }
-        let lang =
-            Language::from_whisper(&heard.language).unwrap_or_else(|| guess_language(&heard.text));
+        let lang = spoken
+            .or_else(|| Language::from_whisper(&heard.language))
+            .unwrap_or_else(|| guess_language(&heard.text));
 
         // "Do it": by its hotkey, or by starting with "hazlo…" / "do it…". Just "hazlo" does what
         // was shown last in this window.

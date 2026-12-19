@@ -464,7 +464,7 @@ fn cmd_cloud_status(config: &Config) -> Result<()> {
     }
     let spend = claude::Spend::load();
     println!(
-        "{}: US${:.4} of US${:.2} ({} answers, {} tokens in, {} out)",
+        "{}: US${:.5} of US${:.2} ({} answers, {} tokens in, {} out)",
         spend.month,
         spend.usd,
         config.claude.monthly_limit_usd,
@@ -502,7 +502,7 @@ fn cmd_cloud_test(config: &Config, name: Option<&str>) -> Result<()> {
     );
     let spend = claude::Spend::load();
     println!(
-        "{}: US${:.4} of US${:.2}",
+        "{}: US${:.5} of US${:.2}",
         spend.month, spend.usd, config.claude.monthly_limit_usd
     );
     Ok(())

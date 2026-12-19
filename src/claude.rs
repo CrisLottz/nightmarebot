@@ -152,7 +152,7 @@ impl Claude {
         let cost = self.cost(&message.usage);
         let total = self.record(cost, &message.usage);
         info!(
-            "{}: {} tokens in, {} out, US${cost:.5} ({}/month: US${total:.4}), {} ms",
+            "{}: {} tokens in, {} out, US${cost:.5} ({}/month: US${total:.5}), {} ms",
             self.model,
             message.usage.input_tokens,
             message.usage.output_tokens,

@@ -343,6 +343,67 @@ const ANSWER_STARTS: &[&str] = &[
     "de que trata",
 ];
 
+/// Requests for a tour of the window: its main parts numbered on screen, and what it is for.
+/// Written as `apps::plain` leaves them: without "the", "el" or "la".
+const TOUR_STARTS: &[&str] = &[
+    "explain this window",
+    "explain this screen",
+    "explain this app",
+    "explain window",
+    "show me around",
+    "give me a tour",
+    "what can i do here",
+    "what is this window for",
+    "what are all these buttons",
+    "what does each button do",
+    "explicame esta ventana",
+    "explicame esta pantalla",
+    "explicame esta app",
+    "explicame ventana",
+    "dame un tour",
+    "dame un recorrido",
+    "que puedo hacer aqui",
+    "para que sirve esta ventana",
+    "para que sirven estos botones",
+    "que hace cada boton",
+    "ensename esta ventana",
+    "ensename ventana",
+];
+
+/// Whether a request asks for a tour of the window (checked before an answer in words: "explain
+/// this window" is a tour, "explain this error" an answer).
+pub fn wants_tour(text: &str) -> bool {
+    let plain = without_fillers(text);
+    TOUR_STARTS.iter().any(|t| starts_with_words(&plain, t))
+}
+
+/// Requests that take the drawings off the screen.
+const CLEAR_STARTS: &[&str] = &[
+    "clear marks",
+    "clear screen",
+    "clear drawings",
+    "erase drawings",
+    "remove drawings",
+    "remove marks",
+    "hide marks",
+    "borra los dibujos",
+    "borra las marcas",
+    "quita los dibujos",
+    "quita las marcas",
+    "limpia pantalla",
+    "limpia los dibujos",
+    "limpia las marcas",
+];
+
+/// Whether a request asks to clear the drawings (checked before commands: "borra" is one).
+pub fn wants_clear(text: &str) -> bool {
+    let plain = without_fillers(text);
+    matches!(
+        plain.as_str(),
+        "clear" | "limpia" | "limpiar" | "borra todo"
+    ) || CLEAR_STARTS.iter().any(|c| starts_with_words(&plain, c))
+}
+
 /// Questions that start like an answer but ask what to use, so they are pointed at: "what do I
 /// click to save?", "¿qué hago para…?".
 const POINT_STARTS: &[&str] = &[
@@ -439,6 +500,14 @@ mod tests {
             assert_eq!(of(question), Intent::Point, "{question}");
         }
         assert_eq!(of("Abre el explorador de archivos"), Intent::Do);
+        assert!(wants_tour("Explícame esta ventana"));
+        assert!(wants_tour("Show me around"));
+        assert!(wants_tour("¿Qué puedo hacer aquí?"));
+        assert!(!wants_tour("Explícame este error"));
+        assert!(wants_clear("Borra los dibujos"));
+        assert!(wants_clear("Clear."));
+        assert!(wants_clear("Ok, limpia la pantalla"));
+        assert!(!wants_clear("Borra el archivo"));
         assert_eq!(of("Y ahora ciérralo"), Intent::Do);
         assert_eq!(of("Ábrelo"), Intent::Do);
         assert_eq!(of("Tradúcelo al inglés"), Intent::Answer);

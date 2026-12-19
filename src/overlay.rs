@@ -56,6 +56,10 @@ const TEXT: [u8; 4] = [255, 255, 255, 245];
 const PULSE_SECONDS: f32 = 1.8;
 const PULSE_PERIOD: f32 = 0.6;
 const FRAME_MS: u32 = 33;
+/// The most drawings on screen at once (a tour, or answers kept side by side).
+const MAX_MARKS: usize = 6;
+/// How long kept drawings stay, unless cleared first.
+const PINNED_SECONDS: f32 = 120.0;
 
 /// What the ring goes around.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -80,12 +84,12 @@ pub enum Status {
 }
 
 impl Status {
-    fn color(self) -> [u8; 4] {
+    fn color(self, accent: [u8; 4]) -> [u8; 4] {
         match self {
             Status::Listening | Status::Error => [255, 77, 77, 255],
             Status::Loading => [138, 160, 255, 255],
             Status::Thinking => [255, 176, 32, 255],
-            Status::Answer => ACCENT,
+            Status::Answer => accent,
             Status::Acting => [64, 200, 170, 255],
             Status::Confirm => [255, 120, 40, 255],
         }
@@ -103,13 +107,29 @@ pub struct Options {
     pub point_seconds: f32,
     /// Lets screenshots and screen recordings see the overlay: only for recording demos.
     pub visible_to_capture: bool,
+    /// The color of the rings, labels and answers (the `accent` setting), instead of the default.
+    pub accent: Option<[u8; 3]>,
+}
+
+/// A color written as `#RRGGBB` (or `RRGGBB`).
+pub fn parse_color(text: &str) -> Option<[u8; 3]> {
+    let hex = text.trim().trim_start_matches('#');
+    if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
+    Some([byte(0)?, byte(2)?, byte(4)?])
 }
 
 enum Command {
     Point {
         mark: Mark,
         label: String,
+        /// Added next to the drawings already shown, numbered, instead of replacing them.
+        keep: bool,
     },
+    /// Takes the drawings off the screen, leaving the status pill.
+    Clear,
     Status {
         status: Status,
         text: String,
@@ -152,12 +172,28 @@ impl Overlay {
         })
     }
 
-    /// Draws the ring around `mark`, with `label` next to it. It replaces any ring already shown.
+    /// Draws the ring around `mark`, with `label` next to it. It replaces any drawing shown.
     pub fn point(&self, mark: Mark, label: &str) {
         self.send(Command::Point {
             mark,
             label: label.to_string(),
+            keep: false,
         });
+    }
+
+    /// Adds a numbered ring around `mark`, next to the drawings already shown (up to six; the
+    /// oldest goes first). They stay two minutes, or until cleared.
+    pub fn mark(&self, mark: Mark, label: &str) {
+        self.send(Command::Point {
+            mark,
+            label: label.to_string(),
+            keep: true,
+        });
+    }
+
+    /// Takes every drawing off the screen ("clear the drawings").
+    pub fn clear_marks(&self) {
+        self.send(Command::Clear);
     }
 
     /// Shows the status pill under `anchor` (the window being worked on), or at the bottom of the
@@ -233,6 +269,10 @@ struct PointState {
     since: Instant,
     until: Instant,
     settled: bool,
+    /// Which of the ring layers draws it.
+    layer: usize,
+    /// Its number, for drawings kept side by side.
+    number: Option<usize>,
 }
 
 struct PillState {
@@ -246,9 +286,12 @@ struct PillState {
 struct Ui {
     fonts: Fonts,
     point_seconds: f32,
-    ring: Layer,
+    accent: [u8; 4],
+    rings: Vec<Layer>,
     pill: Layer,
-    point: Option<PointState>,
+    points: Vec<PointState>,
+    /// The number the next kept drawing gets.
+    next_number: usize,
     pill_state: Option<PillState>,
     timer: usize,
     quit_when_idle: bool,
@@ -336,12 +379,22 @@ impl Ui {
                     visible: false,
                 })
             };
+            let mut rings = Vec::with_capacity(MAX_MARKS);
+            for _ in 0..MAX_MARKS {
+                rings.push(make()?);
+            }
+            let accent = options
+                .accent
+                .map(|[r, g, b]| [r, g, b, 255])
+                .unwrap_or(ACCENT);
             Ok(Self {
                 fonts: Fonts::load(),
                 point_seconds: options.point_seconds.max(1.0),
-                ring: make()?,
+                accent,
+                rings,
                 pill: make()?,
-                point: None,
+                points: Vec::new(),
+                next_number: 1,
                 pill_state: None,
                 timer: 0,
                 quit_when_idle: false,
@@ -367,7 +420,7 @@ impl Ui {
                     WM_TIMER => self.tick(),
                     _ => {}
                 }
-                if self.quit_when_idle && self.point.is_none() && self.pill_state.is_none() {
+                if self.quit_when_idle && self.points.is_empty() && self.pill_state.is_none() {
                     return;
                 }
             }
@@ -380,16 +433,38 @@ impl Ui {
     fn apply(&mut self, command: Command) -> bool {
         let now = Instant::now();
         match command {
-            Command::Point { mark, label } => {
-                self.point = Some(PointState {
+            Command::Point { mark, label, keep } => {
+                if !keep {
+                    self.clear_points();
+                }
+                // A free layer, or the oldest drawing's.
+                let layer = match (0..MAX_MARKS).find(|l| self.points.iter().all(|p| p.layer != *l))
+                {
+                    Some(l) => l,
+                    None => {
+                        let oldest = self.points.remove(0);
+                        self.rings[oldest.layer].hide();
+                        oldest.layer
+                    }
+                };
+                let (number, seconds) = if keep {
+                    self.next_number += 1;
+                    (Some(self.next_number - 1), PINNED_SECONDS)
+                } else {
+                    (None, self.point_seconds)
+                };
+                self.points.push(PointState {
                     mark,
                     label,
                     since: now,
-                    until: now + Duration::from_secs_f32(self.point_seconds),
+                    until: now + Duration::from_secs_f32(seconds),
                     settled: false,
+                    layer,
+                    number,
                 });
-                self.draw_point();
+                self.draw_point(self.points.len() - 1);
             }
+            Command::Clear => self.clear_points(),
             Command::Status {
                 status,
                 text,
@@ -406,9 +481,8 @@ impl Ui {
                 self.draw_pill();
             }
             Command::Hide => {
-                self.point = None;
+                self.clear_points();
                 self.pill_state = None;
-                self.ring.hide();
                 self.pill.hide();
             }
             Command::QuitWhenIdle => self.quit_when_idle = true,
@@ -418,17 +492,32 @@ impl Ui {
         true
     }
 
+    fn clear_points(&mut self) {
+        for p in self.points.drain(..) {
+            self.rings[p.layer].hide();
+        }
+        self.next_number = 1;
+    }
+
     fn tick(&mut self) {
         let now = Instant::now();
-        if let Some(point) = &mut self.point {
+        let mut i = 0;
+        while i < self.points.len() {
+            let point = &mut self.points[i];
             if now >= point.until {
-                self.point = None;
-                self.ring.hide();
-            } else if !point.settled {
+                let gone = self.points.remove(i);
+                self.rings[gone.layer].hide();
+                continue;
+            }
+            if !point.settled {
                 // Pulse frames, then one last frame at rest.
                 point.settled = point.since.elapsed().as_secs_f32() >= PULSE_SECONDS;
-                self.draw_point();
+                self.draw_point(i);
             }
+            i += 1;
+        }
+        if self.points.is_empty() {
+            self.next_number = 1;
         }
         if let Some(pill) = &self.pill_state {
             if pill.until.is_some_and(|until| now >= until) {
@@ -443,7 +532,7 @@ impl Ui {
 
     /// Frames run only while something is on screen.
     fn update_timer(&mut self) {
-        let busy = self.point.is_some() || self.pill_state.is_some();
+        let busy = !self.points.is_empty() || self.pill_state.is_some();
         unsafe {
             if busy && self.timer == 0 {
                 self.timer = SetTimer(None, 0, FRAME_MS, None);
@@ -454,8 +543,11 @@ impl Ui {
         }
     }
 
-    fn draw_point(&mut self) {
-        let Some(point) = &self.point else { return };
+    fn draw_point(&mut self, index: usize) {
+        let Some(point) = self.points.get(index) else {
+            return;
+        };
+        let accent = self.accent;
         let target = point.mark;
         let around = match target {
             Mark::Area(r) => r,
@@ -540,15 +632,45 @@ impl Ui {
                 stroke(
                     &mut pixmap,
                     &path,
-                    [ACCENT[0], ACCENT[1], ACCENT[2], alpha],
+                    [accent[0], accent[1], accent[2], alpha],
                     3.0 * s,
                 );
             }
         }
         if let Some(path) = rounded(rx, ry, rw, rh, radius) {
-            fill(&mut pixmap, &path, RING_TINT);
+            fill(
+                &mut pixmap,
+                &path,
+                [accent[0], accent[1], accent[2], RING_TINT[3]],
+            );
             stroke(&mut pixmap, &path, RING_SHADOW, 7.0 * s);
-            stroke(&mut pixmap, &path, ACCENT, 3.0 * s);
+            stroke(&mut pixmap, &path, accent, 3.0 * s);
+        }
+        // Drawings kept side by side are numbered, on the ring's top-left corner.
+        if let Some(n) = point.number
+            && self.fonts.has_text()
+        {
+            let r = 11.0 * s;
+            if let Some(path) = rounded(rx - r, ry - r, 2.0 * r, 2.0 * r, r) {
+                fill(&mut pixmap, &path, accent);
+                stroke(&mut pixmap, &path, RING_SHADOW, 1.5 * s);
+            }
+            let text = n.to_string();
+            let px = 13.0 * s;
+            let w = self.fonts.width(&text, Weight::Semibold, px);
+            let ascent = self.fonts.ascent(Weight::Semibold, px);
+            let pen = Pen {
+                weight: Weight::Semibold,
+                px,
+                rgba: TEXT,
+            };
+            self.fonts.draw(
+                &mut pixmap,
+                &text,
+                &pen,
+                rx - w / 2.0,
+                ry + ascent / 2.0 - 1.0 * s,
+            );
         }
 
         if has_label {
@@ -557,7 +679,7 @@ impl Ui {
                 rounded(lx, ly, label.width() as f32, label.height() as f32, 7.0 * s)
             {
                 fill(&mut pixmap, &path, PANEL);
-                stroke(&mut pixmap, &path, ACCENT, 1.5 * s);
+                stroke(&mut pixmap, &path, accent, 1.5 * s);
             }
             let ascent = self.fonts.ascent(Weight::Semibold, label_px);
             for (i, line) in lines.iter().enumerate() {
@@ -571,7 +693,8 @@ impl Ui {
                     .draw(&mut pixmap, line, &pen, lx + pad_x, baseline);
             }
         }
-        self.ring.present(&pixmap, bounds.left, bounds.top);
+        let layer = point.layer;
+        self.rings[layer].present(&pixmap, bounds.left, bounds.top);
     }
 
     fn draw_pill(&mut self) {
@@ -607,7 +730,7 @@ impl Ui {
             fill(&mut pixmap, &path, PANEL);
             stroke(&mut pixmap, &path, PANEL_EDGE, 1.0 * s);
         }
-        let mut color = pill.status.color();
+        let mut color = pill.status.color(self.accent);
         if pill.status.animated() {
             let t = pill.since.elapsed().as_secs_f32();
             let wave = 0.5 + 0.5 * (t * std::f32::consts::TAU / 1.1).sin();
@@ -638,7 +761,9 @@ impl Drop for Ui {
             if self.timer != 0 {
                 let _ = KillTimer(None, self.timer);
             }
-            let _ = DestroyWindow(self.ring.hwnd);
+            for ring in &self.rings {
+                let _ = DestroyWindow(ring.hwnd);
+            }
             let _ = DestroyWindow(self.pill.hwnd);
         }
     }
@@ -852,6 +977,15 @@ fn present(hwnd: HWND, pixmap: &Pixmap, left: i32, top: i32) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn colors_are_read_as_hex() {
+        assert_eq!(parse_color("#FF3D7F"), Some([255, 61, 127]));
+        assert_eq!(parse_color("40c8aa"), Some([64, 200, 170]));
+        assert_eq!(parse_color(""), None);
+        assert_eq!(parse_color("#12345"), None);
+        assert_eq!(parse_color("#GG0000"), None);
+    }
 
     const WORK: Rect = Rect {
         left: 0,

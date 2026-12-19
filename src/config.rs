@@ -24,6 +24,8 @@ pub struct Config {
     pub screenshot_max_side: u32,
     /// Seconds the ring stays around what Wayfinder points at.
     pub point_seconds: f32,
+    /// The color of the rings, labels and answers, as `#RRGGBB`; empty for the default pink.
+    pub accent: String,
     /// Windows Wayfinder must never read or touch: case-insensitive substrings of the window
     /// title or of the process name (`notepad.exe`).
     pub blocked_windows: Vec<String>,
@@ -258,6 +260,7 @@ impl Default for Config {
             idle_unload_minutes: 30,
             screenshot_max_side: 1280,
             point_seconds: 10.0,
+            accent: String::new(),
             blocked_windows: Vec::new(),
             hotkey: "Ctrl+Alt+Space".into(),
             do_hotkey: "Ctrl+Alt+Shift+Space".into(),

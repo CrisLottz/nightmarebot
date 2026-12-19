@@ -378,6 +378,7 @@ fn assistant(config_path: PathBuf, args: &Args) -> Result<Assistant> {
         Some(Overlay::start(overlay::Options {
             point_seconds: config.point_seconds,
             visible_to_capture: args.visible_to_capture,
+            accent: overlay::parse_color(&config.accent),
         })?)
     } else {
         None

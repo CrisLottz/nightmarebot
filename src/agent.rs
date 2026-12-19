@@ -519,12 +519,11 @@ fn plan(
             let up = text
                 .split_whitespace()
                 .any(|w| matches!(w, "up" | "arriba" | "subir" | "sube"));
-            let element = step.name.as_deref().and_then(|name| {
-                elements
-                    .iter()
-                    .find(|e| crate::brain::step_name(e) == name)
-                    .cloned()
-            });
+            let element = step
+                .name
+                .as_deref()
+                .and_then(|name| named(elements, name))
+                .cloned();
             Ok(Planned::Scroll { down: !up, element })
         }
         "switch" => {
@@ -578,15 +577,40 @@ fn plan(
 }
 
 /// The element listed as `name` (see `brain::step_name`): the first interactive one of that name.
+/// A model not held to the list's names (Claude) may copy the whole line, `combobox "Search"`, or
+/// the name in quotes: the kind then picks among elements of that name.
 fn named<'a>(elements: &'a [UiElement], name: &str) -> Option<&'a UiElement> {
-    let all: Vec<&UiElement> = elements
-        .iter()
-        .filter(|e| crate::brain::step_name(e) == name)
-        .collect();
+    let of = |wanted: &str| -> Vec<&'a UiElement> {
+        elements
+            .iter()
+            .filter(|e| crate::brain::step_name(e) == wanted)
+            .collect()
+    };
+    let mut all = of(name);
+    let mut kind = None;
+    if all.is_empty()
+        && let Some((k, inner)) = as_listed(name)
+    {
+        all = of(inner);
+        kind = k;
+    }
     all.iter()
-        .find(|e| e.kind != "text")
+        .find(|e| kind.is_some_and(|k| e.kind == k))
+        .or_else(|| all.iter().find(|e| e.kind != "text"))
         .or(all.first())
         .copied()
+}
+
+/// `kind "name"` or `"name"`, as the list shows an element: its kind, if written, and its name.
+fn as_listed(text: &str) -> Option<(Option<&str>, &str)> {
+    let inner = text.trim().strip_suffix('"')?;
+    let at = inner.find('"')?;
+    let name = &inner[at + 1..];
+    if name.is_empty() {
+        return None;
+    }
+    let kind = inner[..at].trim();
+    Some(((!kind.is_empty()).then_some(kind), name))
 }
 
 /// Whether a step is left to the user, and what confirms it: a click on the control, or the key.
@@ -1103,6 +1127,39 @@ mod tests {
             rect: Rect::default(),
             vm: None,
         }
+    }
+
+    #[test]
+    fn a_name_copied_with_its_kind_is_still_found() {
+        let list = vec![
+            element(1, "text", "Buscar"),
+            element(2, "combobox", "Buscar"),
+            element(3, "button", "Buscar"),
+        ];
+        let id = |name: &str| named(&list, name).map(|e| e.id);
+        assert_eq!(id("Buscar"), Some(2), "the first interactive one");
+        assert_eq!(id("combobox \"Buscar\""), Some(2));
+        assert_eq!(
+            id("button \"Buscar\""),
+            Some(3),
+            "the kind picks among them"
+        );
+        assert_eq!(id("\"Buscar\""), Some(2));
+        assert_eq!(
+            id("list item \"Buscar\""),
+            Some(2),
+            "an unknown kind still finds the name"
+        );
+        assert_eq!(id("combobox \"Search\""), None);
+        let step = Step {
+            action: "click".into(),
+            name: Some("button \"Buscar\"".into()),
+            text: String::new(),
+            reply: "r".into(),
+        };
+        assert!(
+            matches!(plan(&step, &list, &[]), Ok(Planned::Use { element, .. }) if element.id == 3)
+        );
     }
 
     #[test]

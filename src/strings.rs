@@ -56,6 +56,7 @@ pub struct Strings {
     /// Deliberate, balanced, fast.
     pub paces: [&'static str; 3],
     pub obey: &'static str,
+    pub think_steps: &'static str,
     pub about_to: &'static str,
     pub esc_cancels: &'static str,
     pub open_in_vm: &'static str,
@@ -133,6 +134,7 @@ pub static EN: Strings = Strings {
     action_speed: "Speed of the steps",
     paces: ["Deliberate", "Balanced", "Fast"],
     obey: "Do what I ask without saying “do it”",
+    think_steps: "Think before each step (slower, surer)",
     about_to: "I'll do it",
     esc_cancels: "Esc cancels",
     open_in_vm: "I cannot open apps inside a VM yet.",
@@ -208,6 +210,7 @@ pub static ES: Strings = Strings {
     action_speed: "Velocidad de los pasos",
     paces: ["Pausada", "Equilibrada", "Rápida"],
     obey: "Hacer lo que pido sin decir «hazlo»",
+    think_steps: "Pensar antes de cada paso (más lento, más seguro)",
     about_to: "Lo hago",
     esc_cancels: "Esc cancela",
     open_in_vm: "Todavía no puedo abrir apps dentro de una VM.",

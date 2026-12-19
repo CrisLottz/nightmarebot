@@ -27,7 +27,7 @@ The icon's menu:
 - **Model**: switch between the models listed in the settings (for example a computer-use model, a general one, or [Claude](#claude-optional-and-paid)). The new one loads on the next request.
 - **Language you speak**: Spanish, English, or detect it on each request. Pick yours if you speak one language: when Whisper guesses wrong (a request that starts with an English name, such as the wake word, tips it towards English), it translates the request instead of writing it down.
 - **Free the memory now**: unloads both models at once, before a game for instance. They also unload by themselves after 30 idle minutes (`idle_unload_minutes`).
-- **Open settings**, **Open logs**, **Open what it learned**, **Open my preferences**, **Forget my preferences** (see [Preferences](#preferences)), **Clear the drawings** (see [What it draws](#what-it-draws)), **Speed of the steps** (see [Do it](#do-it)), **Start with Windows** (a value under your user's `Run` key; no admin rights).
+- **Open settings**, **Open logs**, **Open what it learned**, **Open my preferences**, **Forget my preferences** (see [Preferences](#preferences)), **Clear the drawings** (see [What it draws](#what-it-draws)), **Speed of the steps** (see [Do it](#do-it)), **Think before each step** (see [Choosing a tier](#choosing-a-tier)), **Start with Windows** (a value under your user's `Run` key; no admin rights).
 - **Listen for "Wayfinder"**: the wake word, on and off (when the settings enable it).
 - **Say the answers out loud**: [spoken answers](#spoken-answers), on and off (when the settings enable them).
 - **Do what I ask without saying "do it"**: on by default. A request that asks for something to be done ("open File Explorer and create a folder called Test", "abre el bloc de notas") is carried out; a question ("where…", "¿cómo…?", "show me…", "enséñame…") is answered by pointing. Off, only the ways below make it act.
@@ -223,7 +223,17 @@ monthly_limit_usd = 4.5
 - **What is sent**: your request, the window's title and its list of controls (names, kinds and the text in them) and, when that list is not enough or the question is [answered in words](#answers-in-words), a screenshot of the window. For "do it", also the app and title of up to 8 other open windows, never a private one. For a question about the whole screen, the title and controls of up to 4 windows and the titles of up to 8 more, never a blocked one nor, to Claude, a private one. The wake word, Whisper and the voice stay on your PC.
 - **Private windows never go to Claude.** A window in `private` is answered by the first local model in the list, which loads only then; with no local model, Wayfinder says so and does nothing.
 - **What it costs**: Wayfinder adds up each answer from the token counts the API returns, in `%LOCALAPPDATA%\wayfinder\claude_spend.json`, and stops asking Claude for the month at `monthly_limit_usd`. With Claude Haiku 5.5 (US$0.10 / US$0.50 per million tokens in and out) a question is about US$0.0005: a few dollars a month of daily use. A prepaid balance with auto-reload turned off is the limit that cannot be passed. `wayfinder-cli cloud status` shows the month so far; `wayfinder-cli cloud test` asks one short question.
-- **How**: the official [Anthropic Rust SDK](https://platform.claude.com/docs/en/cli-sdks-libraries/sdks/rust), the same prompts as the local model, and structured outputs for the JSON answer. The schema is the same on every step of a task, so the API compiles it once.
+- **How**: the official [Anthropic Rust SDK](https://platform.claude.com/docs/en/cli-sdks-libraries/sdks/rust), the same prompts as the local model, and structured outputs for the JSON answer. The schema is the same on every step of a task, so the API compiles it once. Each model is asked not to think in the way it accepts: Claude Haiku 5.5 with thinking off, Claude Sonnet 5.5 with thinking only between tool calls (it refuses "off"), and Claude Opus 5.5, which cannot turn it off, at low effort.
+
+### Choosing a tier
+
+| Tier | Model menu | A question | Good for |
+|---|---|---|---|
+| Local | Holo3.1-4B (or another GGUF) | free, about 5 s | private windows, offline, everyday pointing |
+| Quick | Claude Haiku 5.5 | about US$0.0001–0.0005, 1–2 s | most questions and short tasks |
+| Careful | Claude Sonnet 5.5 | about US$0.002–0.01, about 2 s | long tasks, crowded windows, harder reading |
+
+Add the careful tier with one more entry (`claude = "claude-sonnet-5-5"`, see `config.example.toml`). In a test question on the same window, Claude Haiku 5.5 answered in 1.2 s for US$0.0001 and Claude Sonnet 5.5 in 2.2 s for US$0.0022, both correctly. Two more switches in the menu trade speed for care: **Think before each step** (on by default when `do_thinking` allows it; off answers each step sooner and does worse on long tasks) and **Speed of the steps** (see [Do it](#do-it)).
 
 ## How it learns
 
@@ -351,7 +361,7 @@ cargo build --release
 3. **Wake word** — a tiny on-device model that only knows "Wayfinder", so nothing else you say is ever processed; your own voice and names trained locally. *Done.*
 4. **Hyper-V guests** — a small agent inside a Hyper-V VM, reached over a Hyper-V socket, so Wayfinder can work inside the VM too. *Done.*
 5. **Spoken answers** — Windows' voices or Kokoro, local. *Done.* A heavier model is a settings entry (see [How well it points](#how-well-it-points)).
-6. **Claude, optional** — a Claude model in the Model menu through the Anthropic API, with a monthly limit and private windows kept local. *Done.*
+6. **Claude, optional** — a Claude model in the Model menu through the Anthropic API, with a monthly limit and private windows kept local; a quick and a careful tier. *Done.*
 
 ## Development
 

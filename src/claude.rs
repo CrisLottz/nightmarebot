@@ -14,9 +14,10 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use anthropic::types::messages::{
-    Base64ImageSource, Base64ImageSourceMediaType, ContentBlockParam, ImageBlockParam,
+    Base64ImageSource, Base64ImageSourceMediaType, ContentBlockParam, EffortLevel, ImageBlockParam,
     JsonOutputFormat, MessageCreateParams, MessageParam, OutputConfig, StopReason,
-    ThinkingConfigAdaptive, ThinkingConfigDisabled, Usage,
+    ThinkingConfigAdaptive, ThinkingConfigBetweenTools, ThinkingConfigDisabled,
+    ThinkingConfigParam, Usage,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use log::info;
@@ -131,19 +132,27 @@ impl Claude {
                 other => bail!("a part of the question Claude does not take: {other:?}"),
             }
         }
-        let params = MessageCreateParams::new(
-            self.model.as_str(),
-            [MessageParam::user(content)],
-            if think { 4096 } else { 1024 },
-        )
-        .system(system)
-        .output_config(OutputConfig::new().format(JsonOutputFormat::new(for_claude(schema))));
         // Thinking off answers fastest; a task that asks for thinking gets the adaptive kind.
-        let params = if think {
-            params.thinking(ThinkingConfigAdaptive::new())
+        let quick = Quick::for_model(&self.model);
+        let (thinking, low_effort) = if think {
+            (ThinkingConfigAdaptive::new().into(), false)
         } else {
-            params.thinking(ThinkingConfigDisabled::new())
+            quick.thinking()
         };
+        let room = if think || quick == Quick::ThinkLittle {
+            4096
+        } else {
+            1024
+        };
+        let mut output = OutputConfig::new().format(JsonOutputFormat::new(for_claude(schema)));
+        if low_effort {
+            output = output.effort(EffortLevel::Low);
+        }
+        let params =
+            MessageCreateParams::new(self.model.as_str(), [MessageParam::user(content)], room)
+                .system(system)
+                .output_config(output)
+                .thinking(thinking);
         let started = Instant::now();
         let message = self
             .runtime
@@ -197,6 +206,38 @@ impl Claude {
             log::warn!("could not save what Claude cost: {e:#}");
         }
         spend.usd
+    }
+}
+
+/// How a model answers without thinking, which differs between models.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Quick {
+    /// `thinking: disabled` (Claude Haiku 5.5, Claude Sonnet 5).
+    Off,
+    /// `thinking: between_tools`: Claude Sonnet 5.5 refuses `disabled` and takes this instead.
+    BetweenTools,
+    /// Claude Opus 5.5 and Claude Fable cannot turn thinking off: adaptive at low effort.
+    ThinkLittle,
+}
+
+impl Quick {
+    fn for_model(model: &str) -> Self {
+        if model.starts_with("claude-sonnet-5-5") {
+            Quick::BetweenTools
+        } else if model.starts_with("claude-opus-5-5") || model.starts_with("claude-fable") {
+            Quick::ThinkLittle
+        } else {
+            Quick::Off
+        }
+    }
+
+    /// The thinking setting to send, and whether to ask for low effort.
+    fn thinking(self) -> (ThinkingConfigParam, bool) {
+        match self {
+            Quick::Off => (ThinkingConfigDisabled::new().into(), false),
+            Quick::BetweenTools => (ThinkingConfigBetweenTools::new().into(), false),
+            Quick::ThinkLittle => (ThinkingConfigAdaptive::new().into(), true),
+        }
     }
 }
 
@@ -392,6 +433,20 @@ pub fn read_hidden_line() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_model_is_asked_not_to_think_in_the_way_it_takes() {
+        assert_eq!(Quick::for_model("claude-haiku-5-5"), Quick::Off);
+        assert_eq!(Quick::for_model("claude-sonnet-5"), Quick::Off);
+        assert_eq!(Quick::for_model("claude-sonnet-5-5"), Quick::BetweenTools);
+        assert_eq!(Quick::for_model("claude-opus-5-5"), Quick::ThinkLittle);
+        assert_eq!(Quick::for_model("claude-fable-5-2"), Quick::ThinkLittle);
+        assert!(
+            Quick::ThinkLittle.thinking().1,
+            "low effort when it cannot stop thinking"
+        );
+        assert!(!Quick::BetweenTools.thinking().1);
+    }
     use serde_json::json;
 
     #[test]

@@ -433,6 +433,8 @@ pub struct State {
     pub speech_language: String,
     /// How fast a task's steps go, picked in the menu.
     pub pace: Pace,
+    /// "Think before each step" was turned off in the menu (it follows `do_thinking` otherwise).
+    pub quick_steps: bool,
 }
 
 /// How fast a task's steps go: how long Wayfinder's cursor takes to reach what is about to be

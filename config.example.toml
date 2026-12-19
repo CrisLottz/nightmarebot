@@ -72,6 +72,12 @@ extra_args = []
 # [[models]]
 # name = "Claude Haiku 5.5 (cloud)"
 # claude = "claude-haiku-5-5"
+#
+# The careful tier: better at long tasks and crowded windows, about twenty times the price of
+# Claude Haiku 5.5 (about US$0.01 a question).
+# [[models]]
+# name = "Claude Sonnet 5.5 (cloud)"
+# claude = "claude-sonnet-5-5"
 
 # What Claude may cost each month, counted by Wayfinder from the API's token counts; past it, it
 # stops asking Claude until the next month. A prepaid balance with auto-reload off is the hard limit.

@@ -1033,7 +1033,7 @@ impl Assistant {
             window,
             max_steps: self.config.max_steps,
             notes,
-            think: self.config.do_thinking,
+            think: self.config.do_thinking && !State::load().quick_steps,
             pace: State::load().pace,
         };
         let config = &self.config;

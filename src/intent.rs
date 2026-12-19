@@ -377,6 +377,53 @@ pub fn wants_tour(text: &str) -> bool {
     TOUR_STARTS.iter().any(|t| starts_with_words(&plain, t))
 }
 
+/// Words that ask about the whole screen rather than the window in front, written as
+/// `apps::plain` leaves them (without "the", "el" or "la").
+const SCREEN_PHRASES: &[&str] = &[
+    "my screen",
+    "on screen",
+    "whole screen",
+    "entire screen",
+    "all my windows",
+    "my open windows",
+    "windows i have open",
+    "what do i have open",
+    "what i have open",
+    "whats open",
+    "what is open",
+    "mi pantalla",
+    "en pantalla",
+    "toda pantalla",
+    "tengo abierto",
+    "tengo abierta",
+    "tengo abiertas",
+    "tengo abiertos",
+    "todas mis ventanas",
+    "mis ventanas",
+    "ventanas abiertas",
+];
+
+/// Whether a question is about the whole screen: "what do I have open?", "resume mi pantalla".
+pub fn wants_screen(text: &str) -> bool {
+    let plain = format!(" {} ", apps::plain(text));
+    SCREEN_PHRASES
+        .iter()
+        .any(|p| plain.contains(&format!(" {p} ")))
+}
+
+/// Whether a request names a window by one of `labels` (its app or the end of its title), as
+/// in "what does the error in Notepad say?" or "¿qué dice el correo en Outlook?".
+pub fn names_window(text: &str, labels: &[String]) -> bool {
+    let plain = format!(" {} ", apps::plain(text));
+    labels.iter().any(|label| {
+        let label = apps::plain(label);
+        label.chars().count() >= 4
+            && ["in", "en", "on", "from", "de", "del"]
+                .iter()
+                .any(|by| plain.contains(&format!(" {by} {label} ")))
+    })
+}
+
 /// Requests that take the drawings off the screen.
 const CLEAR_STARTS: &[&str] = &[
     "clear marks",
@@ -504,6 +551,28 @@ mod tests {
         assert!(wants_tour("Show me around"));
         assert!(wants_tour("¿Qué puedo hacer aquí?"));
         assert!(!wants_tour("Explícame este error"));
+        assert!(wants_screen("What do I have open?"));
+        assert!(wants_screen("Resume todo lo que tengo abierto"));
+        assert!(wants_screen("¿Qué hay en la pantalla?"));
+        assert!(wants_screen("Summarize my screen"));
+        assert!(
+            !wants_screen("Open the screen settings"),
+            "no phrase about the screen"
+        );
+        let notepad = ["Notepad".to_string(), "Bloc de notas".to_string()];
+        assert!(names_window(
+            "What does the error in Notepad say?",
+            &notepad
+        ));
+        assert!(names_window(
+            "¿Qué dice el error en el bloc de notas?",
+            &notepad
+        ));
+        assert!(!names_window("Take notes", &notepad));
+        assert!(
+            !names_window("What is in it?", &["it".to_string()]),
+            "too short a label"
+        );
         assert!(wants_clear("Borra los dibujos"));
         assert!(wants_clear("Clear."));
         assert!(wants_clear("Ok, limpia la pantalla"));

@@ -450,6 +450,45 @@ impl Brain {
         })
     }
 
+    /// Answers a question about the whole screen in words, from the windows read (front first),
+    /// the others listed by title, and a picture of the front window when there is one.
+    pub fn answer_about_screen(
+        &self,
+        request: &str,
+        lang: Language,
+        read: &[UiSnapshot],
+        listed: &[String],
+        png: Option<&[u8]>,
+        notes: &[String],
+    ) -> Result<Words> {
+        let started = Instant::now();
+        let prompt = screen_prompt(request, lang, read, listed, notes);
+        log::debug!("screen prompt: {} characters", prompt.chars().count());
+        let mut user = Vec::new();
+        if let Some(png) = png {
+            let image = base64::engine::general_purpose::STANDARD.encode(png);
+            user.push(json!({ "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{image}") } }));
+        }
+        user.push(json!({ "type": "text", "text": prompt }));
+        let schema = json!({
+            "type": "object",
+            "properties": { "reply": { "type": "string" } },
+            "required": ["reply"]
+        });
+        let content = self.chat_raw(
+            &self.words_system,
+            user,
+            &serde_json::to_string(&schema)?,
+            Room::Words,
+        )?;
+        let parsed: WordsReply = serde_json::from_str(&content)
+            .with_context(|| format!("the model answered {content:?}"))?;
+        Ok(Words {
+            reply: parsed.reply.trim().to_string(),
+            took: started.elapsed(),
+        })
+    }
+
     /// A tour of the window: its main parts (up to `TOUR_MARKS`, from the accessibility list, in
     /// order, each once) with short labels, and what the window is for.
     pub fn tour(
@@ -616,8 +655,18 @@ pub fn words_prompt(
         "Window: \"{}\" ({})\nText of its controls (kind \"text\"):\n",
         snapshot.window.title, snapshot.window.process
     );
-    let mut room = WORDS_TEXT_CHARS;
-    let mut cut = false;
+    out.push_str(&control_text(snapshot, WORDS_TEXT_CHARS));
+    out.push_str(&notes_block(notes));
+    out.push_str(&format!(
+        "\nUser: {request}\nAnswer the user directly, in {} unless they ask for another language.",
+        lang.name()
+    ));
+    out
+}
+
+/// The named controls of a window, one per line, in at most `room` characters.
+fn control_text(snapshot: &UiSnapshot, mut room: usize) -> String {
+    let mut out = String::new();
     for e in &snapshot.elements {
         let name = e.name.trim();
         if name.is_empty() {
@@ -627,18 +676,46 @@ pub fn words_prompt(
         let line = format!("{} \"{}\"\n", e.kind, text);
         let len = line.chars().count();
         if len > room {
-            cut = true;
+            out.push_str("(more text left out)\n");
             break;
         }
         room -= len;
         out.push_str(&line);
     }
-    if cut {
-        out.push_str("(more text left out)\n");
+    out
+}
+
+/// A question about the whole screen: each window read, front first, then the others by title.
+pub fn screen_prompt(
+    request: &str,
+    lang: Language,
+    read: &[UiSnapshot],
+    listed: &[String],
+    notes: &[String],
+) -> String {
+    let mut out = String::from("The user's screen, window by window, the one in front first.\n");
+    let room = WORDS_TEXT_CHARS / read.len().max(1);
+    for (i, snapshot) in read.iter().enumerate() {
+        out.push_str(&format!(
+            "\nWindow {}{}: \"{}\" ({})\n",
+            i + 1,
+            if i == 0 { ", in front" } else { "" },
+            snapshot.window.title,
+            snapshot.window.process
+        ));
+        out.push_str(&control_text(snapshot, room));
+    }
+    if !listed.is_empty() {
+        out.push_str("\nAlso open, not read (app \"title\"):\n");
+        for line in listed {
+            out.push_str(line);
+            out.push('\n');
+        }
     }
     out.push_str(&notes_block(notes));
     out.push_str(&format!(
-        "\nUser: {request}\nAnswer the user directly, in {} unless they ask for another language.",
+        "\nUser: {request}\nAnswer about the screen as a whole, saying which window something is \
+         in when it helps. Answer the user directly, in {} unless they ask for another language.",
         lang.name()
     ));
     out
@@ -719,6 +796,53 @@ pub fn element_prompt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_question_about_the_screen_reads_each_window_in_turn() {
+        let snap = |title: &str, text: &str| UiSnapshot {
+            window: crate::uia::ForegroundWindow {
+                hwnd: 1,
+                title: title.into(),
+                process: "demo.exe".into(),
+                app: "demo.exe".into(),
+                rect: crate::uia::Rect {
+                    left: 0,
+                    top: 0,
+                    right: 1,
+                    bottom: 1,
+                },
+                vm: None,
+            },
+            total: 1,
+            took_ms: 0,
+            elements: vec![crate::uia::UiElement {
+                id: 1,
+                name: text.into(),
+                kind: "text",
+                rect: crate::uia::Rect {
+                    left: 0,
+                    top: 0,
+                    right: 1,
+                    bottom: 1,
+                },
+            }],
+        };
+        let read = [snap("Notes", "Buy oat milk"), snap("Mail", "Meeting at 3")];
+        let listed = ["chrome \"Weather\"".to_string()];
+        let prompt = screen_prompt(
+            "What do I have open?",
+            Language::English,
+            &read,
+            &listed,
+            &[],
+        );
+        let front = prompt.find("Window 1, in front: \"Notes\"").unwrap();
+        let second = prompt.find("Window 2: \"Mail\"").unwrap();
+        assert!(front < second);
+        assert!(prompt.contains("text \"Meeting at 3\""));
+        assert!(prompt.contains("Also open, not read (app \"title\"):\nchrome \"Weather\""));
+        assert!(prompt.ends_with("in English unless they ask for another language."));
+    }
     use crate::uia::{ForegroundWindow, Rect, UiElement};
 
     #[test]

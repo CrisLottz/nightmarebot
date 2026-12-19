@@ -13,6 +13,7 @@
 //! ramble or produce something that does not parse. Its "thinking" is turned off: it costs seconds
 //! and adds nothing to a one-step pointing question.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -20,6 +21,7 @@ use base64::Engine;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::claude::Claude;
 use crate::uia::UiSnapshot;
 
 const SYSTEM: &str = "You are {name}, a desktop assistant that shows the user where things \
@@ -137,10 +139,18 @@ pub struct Step {
 }
 
 pub struct Brain {
-    base_url: String,
-    agent: ureq::Agent,
+    backend: Backend,
     system: String,
     do_system: String,
+}
+
+/// Who answers: the local model server, or Claude through the Anthropic API.
+enum Backend {
+    Local {
+        base_url: String,
+        agent: ureq::Agent,
+    },
+    Claude(Arc<Claude>),
 }
 
 #[derive(Deserialize)]
@@ -164,12 +174,25 @@ impl Brain {
             .timeout_global(Some(Duration::from_secs(120)))
             .build()
             .into();
+        Self::with(Backend::Local { base_url, agent }, name)
+    }
+
+    /// A brain that asks Claude (see `claude`), with the same prompts as the local model.
+    pub fn claude(claude: Arc<Claude>, name: &str) -> Self {
+        Self::with(Backend::Claude(claude), name)
+    }
+
+    fn with(backend: Backend, name: &str) -> Self {
         Self {
-            base_url,
-            agent,
+            backend,
             system: SYSTEM.replace("{name}", name),
             do_system: DO_SYSTEM.replace("{name}", name),
         }
+    }
+
+    /// Whether it asks Claude rather than the local model.
+    pub fn is_claude(&self) -> bool {
+        matches!(self.backend, Backend::Claude(_))
     }
 
     /// Way 1: choose from the accessibility list.
@@ -313,6 +336,10 @@ impl Brain {
         schema: &str,
         think: bool,
     ) -> Result<String> {
+        let (base_url, agent) = match &self.backend {
+            Backend::Claude(claude) => return claude.ask(system, &user, schema, think),
+            Backend::Local { base_url, agent } => (base_url, agent),
+        };
         const SLOT: &str = "\"__schema__\"";
         let body = json!({
             "messages": [
@@ -325,9 +352,8 @@ impl Brain {
             "response_format": { "type": "json_schema", "json_schema": { "name": "answer", "schema": "__schema__" } }
         });
         let body = serde_json::to_string(&body)?.replacen(SLOT, schema, 1);
-        let mut response = self
-            .agent
-            .post(format!("{}/v1/chat/completions", self.base_url))
+        let mut response = agent
+            .post(format!("{base_url}/v1/chat/completions"))
             .header("Content-Type", "application/json")
             .send(body.as_bytes())
             .context("asking llama-server")?;

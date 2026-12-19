@@ -13,6 +13,7 @@ pub mod audio;
 pub mod autostart;
 pub mod brain;
 pub mod capture;
+pub mod claude;
 pub mod clock;
 pub mod config;
 pub mod guest;

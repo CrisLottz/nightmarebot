@@ -30,6 +30,11 @@ impl Stamp {
         format!("{:04}-{:02}-{:02}", self.year, self.month, self.day)
     }
 
+    /// `2026-12`
+    pub fn month(&self) -> String {
+        format!("{:04}-{:02}", self.year, self.month)
+    }
+
     /// `14:05`
     pub fn hm(&self) -> String {
         format!("{:02}:{:02}", self.hour, self.minute)

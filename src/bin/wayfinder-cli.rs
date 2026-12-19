@@ -15,7 +15,7 @@ use wayfinder::servers::{Server, Servers};
 use wayfinder::teach::{self, Sight};
 use wayfinder::uia::{self, Rect};
 use wayfinder::voice::{self, Assistant, Flags, Mode, Outcome, Phase};
-use wayfinder::{audio, capture, guest, tts, wake};
+use wayfinder::{audio, capture, claude, guest, tts, wake};
 
 const USAGE: &str = "\
 wayfinder-cli — Wayfinder from a terminal (the resident app is wayfinder.exe)
@@ -40,6 +40,11 @@ Usage:
   wayfinder-cli voices                  list the voices installed in Windows
   wayfinder-cli vm status               wait for the Wayfinder agent in each VM and show what it sees
   wayfinder-cli vm register             let this PC's VMs reach Wayfinder (once, as administrator)
+  wayfinder-cli cloud key               save the Anthropic API key in the Credential Manager: paste
+                                        it when asked (it is not shown), or copy it first
+  wayfinder-cli cloud status            the key, the Claude models and what they cost this month
+  wayfinder-cli cloud test              one short question to the Claude model, to check the key
+  wayfinder-cli cloud forget            delete the saved key
 
 Options:
   --delay S        seconds to wait first, so you can bring the window you want to the front (default 3)
@@ -50,6 +55,7 @@ Options:
                    let screenshots and screen recordings see the overlay (for recording demos)
   --times N        listen: take N requests in a row (a correction needs the request before it);
                    wake record: how many times to say the name (default 30)
+  --model <name>   use this model from the settings instead of the one picked in the menu
   --config <path>  settings file (default %APPDATA%\\wayfinder\\config.toml)
 
 `listen` plays the WAV file in WAYFINDER_FAKE_MIC instead of the microphone when it is set
@@ -78,6 +84,7 @@ struct Args {
     sight: Sight,
     times: usize,
     out: Option<PathBuf>,
+    model: Option<String>,
 }
 
 fn parse_args(raw: Vec<String>) -> Result<Args> {
@@ -92,6 +99,7 @@ fn parse_args(raw: Vec<String>) -> Result<Args> {
         sight: Sight::Auto,
         times: 1,
         out: None,
+        model: None,
     };
     let mut iter = raw.into_iter();
     while let Some(arg) = iter.next() {
@@ -108,6 +116,7 @@ fn parse_args(raw: Vec<String>) -> Result<Args> {
             "--times" => args.times = iter.next().context("--times needs a number")?.parse()?,
             "--no-overlay" => args.overlay = false,
             "--out" => args.out = Some(iter.next().context("--out needs a file")?.into()),
+            "--model" => args.model = Some(iter.next().context("--model needs a model's name")?),
             "--visible-to-capture" => args.visible_to_capture = true,
             "-h" | "--help" => args.command = "help".into(),
             _ if args.command.is_empty() => args.command = arg,
@@ -118,6 +127,14 @@ fn parse_args(raw: Vec<String>) -> Result<Args> {
 }
 
 fn run(raw: Vec<String>) -> Result<()> {
+    // Never echo a key back: an error message would put it on screen a second time.
+    if raw.iter().any(|arg| arg.contains("sk-ant-")) {
+        bail!(
+            "that looks like an Anthropic API key: never put it on the command line, where the \
+             shell's history keeps it in plain text. Run `wayfinder-cli cloud key` and paste it when \
+             asked, and delete that line from the history (or the key, in the Claude Console)."
+        );
+    }
     let args = parse_args(raw)?;
     let config_path = match &args.config {
         Some(p) => p.clone(),
@@ -242,6 +259,43 @@ fn run(raw: Vec<String>) -> Result<()> {
             }
             _ => bail!("vm needs status or register\n\n{USAGE}"),
         },
+        "cloud" => {
+            let config = Config::load(&config_path)?;
+            match args.positional.first().map(String::as_str) {
+                Some("key") => {
+                    let (key, from_clipboard) = match claude::take_key_from_clipboard() {
+                        Some(key) => (key, true),
+                        None => {
+                            eprint!("Paste the API key (it is not shown) and press Enter: ");
+                            (claude::read_hidden_line()?, false)
+                        }
+                    };
+                    claude::store_key(&key)?;
+                    println!(
+                        "Saved in the Windows Credential Manager as \"{}\" (only your Windows user \
+                         can read it).{}",
+                        claude::CREDENTIAL,
+                        if from_clipboard {
+                            " The clipboard was emptied."
+                        } else {
+                            ""
+                        }
+                    );
+                    Ok(())
+                }
+                Some("forget") => {
+                    if claude::forget_key() {
+                        println!("The saved key was deleted.");
+                    } else {
+                        println!("There was no saved key.");
+                    }
+                    Ok(())
+                }
+                Some("status") => cmd_cloud_status(&config),
+                Some("test") => cmd_cloud_test(&config, args.model.as_deref()),
+                _ => bail!("cloud needs key, status, test or forget\n\n{USAGE}"),
+            }
+        }
         "" | "help" => {
             print!("{USAGE}");
             Ok(())
@@ -323,6 +377,9 @@ fn assistant(config_path: PathBuf, args: &Args) -> Result<Assistant> {
     let vm = config.vm.enabled;
     let mut assistant = Assistant::new(config_path, config, overlay);
     assistant.sight = args.sight;
+    if let Some(model) = &args.model {
+        assistant.use_model(model)?;
+    }
     if vm {
         assistant.vms = Some(std::sync::Arc::new(guest::Hub::start(guest::loopback())?));
     }
@@ -373,6 +430,81 @@ fn cmd_say(config: &Config, text: &str, out: Option<&std::path::Path>) -> Result
         Some(path) => std::fs::write(path, &wav)?,
         None => tts::play_and_wait(&wav),
     }
+    Ok(())
+}
+
+fn cmd_cloud_status(config: &Config) -> Result<()> {
+    let key = if claude::stored_key().is_some() {
+        format!(
+            "saved in the Credential Manager (\"{}\")",
+            claude::CREDENTIAL
+        )
+    } else if std::env::var_os("ANTHROPIC_API_KEY").is_some() {
+        "from ANTHROPIC_API_KEY".to_string()
+    } else {
+        "none: run `wayfinder-cli cloud key` and paste it".to_string()
+    };
+    println!("API key: {key}");
+    let models: Vec<_> = config
+        .model_choices()
+        .into_iter()
+        .filter(|m| m.is_claude())
+        .collect();
+    if models.is_empty() {
+        println!("Claude models: none in the settings (a [[models]] entry with claude = \"…\")");
+    }
+    for m in &models {
+        match m.prices().or_else(|| claude::known_prices(&m.claude)) {
+            Some(p) => println!(
+                "{} ({}): US${} in, US${} out per million tokens",
+                m.name, m.claude, p.input, p.output
+            ),
+            None => println!("{} ({}): price unknown, it will not run", m.name, m.claude),
+        }
+    }
+    let spend = claude::Spend::load();
+    println!(
+        "{}: US${:.5} of US${:.2} ({} answers, {} tokens in, {} out)",
+        spend.month,
+        spend.usd,
+        config.claude.monthly_limit_usd,
+        spend.requests,
+        spend.input_tokens,
+        spend.output_tokens
+    );
+    Ok(())
+}
+
+/// One short question, to check the key and see what an answer takes.
+fn cmd_cloud_test(config: &Config, name: Option<&str>) -> Result<()> {
+    let model = config
+        .model_choices()
+        .into_iter()
+        .filter(|m| m.is_claude())
+        .find(|m| name.is_none_or(|n| m.name.to_lowercase().contains(&n.to_lowercase())))
+        .context("no Claude model in the settings (a [[models]] entry with claude = \"…\")")?;
+    let client = claude::Claude::new(
+        &model.claude,
+        model.prices(),
+        config.claude.monthly_limit_usd,
+    )?;
+    let started = Instant::now();
+    let answer = client.ask(
+        "You check that a connection works. Answer only with the JSON asked for.",
+        &[serde_json::json!({ "type": "text", "text": "Say hello in Spanish, in five words or fewer." })],
+        r#"{"type":"object","properties":{"reply":{"type":"string"}},"required":["reply"]}"#,
+        false,
+    )?;
+    println!(
+        "{} answered in {} ms: {answer}",
+        model.name,
+        started.elapsed().as_millis()
+    );
+    let spend = claude::Spend::load();
+    println!(
+        "{}: US${:.5} of US${:.2}",
+        spend.month, spend.usd, config.claude.monthly_limit_usd
+    );
     Ok(())
 }
 

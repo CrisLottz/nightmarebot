@@ -22,7 +22,7 @@ The microphone is opened when you press the hotkey and closed as soon as you sto
 
 The icon's menu:
 
-- **Model**: switch between the models listed in the settings (for example a computer-use model and a general one). The new one loads on the next request.
+- **Model**: switch between the models listed in the settings (for example a computer-use model, a general one, or [Claude](#claude-optional-and-paid)). The new one loads on the next request.
 - **Language you speak**: Spanish, English, or detect it on each request. Pick yours if you speak one language: when Whisper guesses wrong (a request that starts with an English name, such as the wake word, tips it towards English), it translates the request instead of writing it down.
 - **Free the memory now**: unloads both models at once, before a game for instance. They also unload by themselves after 30 idle minutes (`idle_unload_minutes`).
 - **Open settings**, **Open logs**, **Open what it learned**, **Start with Windows** (a value under your user's `Run` key; no admin rights).
@@ -151,6 +151,25 @@ Kokoro runs in a small local server (`tts/kokoro_server.py`, built into Wayfinde
 .\target\release\wayfinder-cli.exe say "¿dónde veo el historial?"  # try the voice in the settings
 ```
 
+## Claude, optional and paid
+
+Everything above runs on your PC. If you have an Anthropic API account, a Claude model can be one more choice in the **Model** menu: it reasons far better than a 4B model, answers in a second or two instead of about five, and leaves the GPU free. It costs money per question, and what it sees leaves your PC.
+
+```toml
+[[models]]
+name = "Claude Haiku 5.5 (cloud)"
+claude = "claude-haiku-5-5"
+
+[claude]
+monthly_limit_usd = 4.5
+```
+
+- **The key** stays in the Windows Credential Manager: run `wayfinder-cli cloud key` and paste it when asked (it is not shown), or copy it from the Claude Console first and the command takes it from the clipboard and empties the clipboard. Never put it on the command line, where the shell's history keeps it; Wayfinder refuses it there and never writes it to the settings file. `ANTHROPIC_API_KEY` works too.
+- **What is sent**: your request, the window's title and its list of controls (names, kinds and the text in them) and, when that list is not enough, a screenshot of the window. The wake word, Whisper and the voice stay on your PC.
+- **Private windows never go to Claude.** A window in `private` is answered by the first local model in the list, which loads only then; with no local model, Wayfinder says so and does nothing.
+- **What it costs**: Wayfinder adds up each answer from the token counts the API returns, in `%LOCALAPPDATA%\wayfinder\claude_spend.json`, and stops asking Claude for the month at `monthly_limit_usd`. With Claude Haiku 5.5 (US$0.10 / US$0.50 per million tokens in and out) a question is about US$0.0005: a few dollars a month of daily use. A prepaid balance with auto-reload turned off is the limit that cannot be passed. `wayfinder-cli cloud status` shows the month so far; `wayfinder-cli cloud test` asks one short question.
+- **How**: the official [Anthropic Rust SDK](https://platform.claude.com/docs/en/cli-sdks-libraries/sdks/rust), the same prompts as the local model, and structured outputs for the JSON answer. The schema is the same on every step of a task, so the API compiles it once.
+
 ## How it learns
 
 Wayfinder gets better at the apps you use without retraining anything: it keeps short lessons on your computer, in `%LOCALAPPDATA%\wayfinder\lessons.json`, plain JSON you can read, edit or delete.
@@ -209,6 +228,7 @@ Both are click-through, always-on-top layered windows that never take the focus.
 | Wake word | openWakeWord's melspectrogram and speech-embedding models (in tract), then a small network per name | CPU, about 4 ms every 80 ms |
 | Guest agent | `wayfinder-guest.exe` inside a Hyper-V VM: UI Automation there, over a Hyper-V socket | the VM's CPU, only when asked |
 | Voice | Windows' own voices, or [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) through kokoro-onnx (optional) | CPU, a moment per answer |
+| Claude (optional) | A Claude model through the Anthropic API, picked in the Model menu; never for private windows | Anthropic's servers, paid per question |
 | Speech | Whisper large-v3-turbo in [whisper.cpp](https://github.com/ggml-org/whisper.cpp) `whisper-server`, language detected per request; its encoder looks at 15 s of audio instead of 30, which halves the time per request (0.6 s for a short question) | GPU, about 1.6 GB of VRAM |
 
 The model servers are started on first use as hidden child processes inside a Windows job object, so they can never outlive Wayfinder, and they are stopped after 30 idle minutes (configurable) to give the memory back.
@@ -268,6 +288,7 @@ cargo build --release
 3. **Wake word** — a tiny on-device model that only knows "Wayfinder", so nothing else you say is ever processed; your own voice and names trained locally. *Done.*
 4. **Hyper-V guests** — a small agent inside a Hyper-V VM, reached over a Hyper-V socket, so Wayfinder can work inside the VM too. *Done.*
 5. **Spoken answers** — Windows' voices or Kokoro, local. *Done.* A heavier model is a settings entry (see [How well it points](#how-well-it-points)).
+6. **Claude, optional** — a Claude model in the Model menu through the Anthropic API, with a monthly limit and private windows kept local. *Done.*
 
 ## Development
 

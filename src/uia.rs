@@ -26,7 +26,7 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GA_ROOT, GetAncestor, GetForegroundWindow, GetWindowRect,
-    GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, WindowFromPoint,
+    GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, WindowFromPoint,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -189,6 +189,30 @@ fn describe(hwnd: HWND) -> Result<ForegroundWindow> {
             rect: rect.into(),
         })
     }
+}
+
+/// Whether a window still exists.
+pub fn is_window(hwnd: isize) -> bool {
+    unsafe { IsWindow(Some(HWND(hwnd as *mut _))).as_bool() }
+}
+
+/// Where a window is now, without its invisible resize border.
+pub fn window_rect(hwnd: isize) -> Option<Rect> {
+    let hwnd = HWND(hwnd as *mut _);
+    let mut rect = RECT::default();
+    unsafe {
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut rect as *mut _ as *mut _,
+            size_of::<RECT>() as u32,
+        )
+        .is_err()
+        {
+            GetWindowRect(hwnd, &mut rect).ok()?;
+        }
+    }
+    Some(rect.into())
 }
 
 /// The process of a Store app inside an `ApplicationFrameHost` window: the first child window
@@ -357,6 +381,13 @@ pub fn is_control(control_type: i32) -> bool {
 }
 
 /// UI Automation control type ids (UIA_*ControlTypeId) and the short names shown to the model.
+/// The control type id of a kind name; the reverse of `kind_name`.
+pub fn control_type_id(kind: &str) -> i32 {
+    (50000..=50040)
+        .find(|id| kind_name(*id) == kind)
+        .unwrap_or(0)
+}
+
 pub fn kind_name(control_type: i32) -> &'static str {
     match control_type {
         50000 => "button",

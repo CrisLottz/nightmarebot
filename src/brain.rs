@@ -27,6 +27,10 @@ are on their screen. You never click: you point. `reply` is one or two short sen
 now and, if more steps follow, what comes after. `label` is at most four words, drawn next to what \
 you point at.";
 
+const DO_SYSTEM: &str = "You are {name}, a desktop assistant that does tasks in a window for the \
+user, one small step at a time, using the window's controls. After each step you see the window \
+again. `reply` is a few words in the user's language.";
+
 /// Said at the end of each request, where a small model weighs it most. Without it, a 4B model
 /// answers "nothing fits" when the option lives behind a menu (measured on Windows Calculator:
 /// 3 of 5 questions right without it, 5 of 5 with it). The wording matters: these exact words were
@@ -111,10 +115,24 @@ pub struct Answer {
     pub took: Duration,
 }
 
+/// One step of "do it", as the model chose it.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Step {
+    /// "click", "type", "press", "done" or "stop".
+    pub action: String,
+    /// The element's exact name (or `#id` for one without a name).
+    pub name: Option<String>,
+    /// What to type, or the key to press.
+    #[serde(default)]
+    pub text: String,
+    pub reply: String,
+}
+
 pub struct Brain {
     base_url: String,
     agent: ureq::Agent,
     system: String,
+    do_system: String,
 }
 
 #[derive(Deserialize)]
@@ -142,6 +160,7 @@ impl Brain {
             base_url,
             agent,
             system: SYSTEM.replace("{name}", name),
+            do_system: DO_SYSTEM.replace("{name}", name),
         }
     }
 
@@ -165,7 +184,11 @@ impl Brain {
             },
             "required": ["element", "reply", "label"]
         });
-        let content = self.chat(vec![json!({ "type": "text", "text": prompt })], schema)?;
+        let content = self.chat(
+            &self.system,
+            vec![json!({ "type": "text", "text": prompt })],
+            schema,
+        )?;
         let parsed: ElementReply = serde_json::from_str(&content)
             .with_context(|| format!("the model answered {content:?}"))?;
         let target = match parsed.element {
@@ -217,6 +240,7 @@ impl Brain {
             "required": ["point", "reply", "label"]
         });
         let content = self.chat(
+            &self.system,
             vec![
                 json!({ "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{image}") } }),
                 json!({ "type": "text", "text": prompt }),
@@ -240,21 +264,64 @@ impl Brain {
         })
     }
 
-    fn chat(&self, user: Vec<Value>, schema: Value) -> Result<String> {
+    /// The next step of a task ("do it"), from the accessibility list and the steps done so far.
+    pub fn next_step(
+        &self,
+        task: &str,
+        lang: Language,
+        snapshot: &UiSnapshot,
+        done: &[String],
+        notes: &[String],
+        think: bool,
+    ) -> Result<Step> {
+        let prompt = step_prompt(task, lang, snapshot, done, notes);
+        log::debug!("step prompt:\n{prompt}");
+        // Written by hand to keep this order (serde_json sorts keys): first what the step is, in
+        // words, then the action and the element. The grammar only lets the model write a name
+        // that is on the list, so it cannot invent an element. (With numeric ids, Holo wrote
+        // "Two" in `reply` and picked the id of "Nine".)
+        let names = serde_json::to_string(&element_names(snapshot))?;
+        let schema = format!(
+            r#"{{"type":"object","properties":{{"reply":{{"type":"string"}},"action":{{"enum":["click","type","press","done","stop"]}},"name":{{"anyOf":[{{"enum":{names}}},{{"type":"null"}}]}},"text":{{"type":"string"}}}},"required":["reply","action","name","text"]}}"#
+        );
+        let content = self.chat_raw(
+            &self.do_system,
+            vec![json!({ "type": "text", "text": prompt })],
+            &schema,
+            think,
+        )?;
+        serde_json::from_str(&content).with_context(|| format!("the model answered {content:?}"))
+    }
+
+    fn chat(&self, system: &str, user: Vec<Value>, schema: Value) -> Result<String> {
+        self.chat_raw(system, user, &serde_json::to_string(&schema)?, false)
+    }
+
+    /// `schema` is JSON text, sent as it is so its property order is kept.
+    fn chat_raw(
+        &self,
+        system: &str,
+        user: Vec<Value>,
+        schema: &str,
+        think: bool,
+    ) -> Result<String> {
+        const SLOT: &str = "\"__schema__\"";
         let body = json!({
             "messages": [
-                { "role": "system", "content": self.system },
+                { "role": "system", "content": system },
                 { "role": "user", "content": user }
             ],
             "temperature": 0,
-            "max_tokens": 160,
-            "chat_template_kwargs": { "enable_thinking": false },
-            "response_format": { "type": "json_schema", "json_schema": { "name": "answer", "schema": schema } }
+            "max_tokens": if think { 2048 } else { 160 },
+            "chat_template_kwargs": { "enable_thinking": think },
+            "response_format": { "type": "json_schema", "json_schema": { "name": "answer", "schema": "__schema__" } }
         });
+        let body = serde_json::to_string(&body)?.replacen(SLOT, schema, 1);
         let mut response = self
             .agent
             .post(format!("{}/v1/chat/completions", self.base_url))
-            .send_json(&body)
+            .header("Content-Type", "application/json")
+            .send(body.as_bytes())
             .context("asking llama-server")?;
         let value: Value = response.body_mut().read_json()?;
         let Some(content) = value["choices"][0]["message"]["content"].as_str() else {
@@ -262,6 +329,66 @@ impl Brain {
         };
         Ok(content.to_string())
     }
+}
+
+/// The prompt for one step of a task: the same element list as for pointing, the task, and what
+/// was done so far.
+pub fn step_prompt(
+    task: &str,
+    lang: Language,
+    snapshot: &UiSnapshot,
+    done: &[String],
+    notes: &[String],
+) -> String {
+    let mut out = format!(
+        "Window: \"{}\" ({})\nElements (kind \"name\"):\n",
+        snapshot.window.title, snapshot.window.process
+    );
+    for e in &snapshot.elements {
+        out.push_str(&format!("{} \"{}\"\n", e.kind, step_name(e)));
+    }
+    out.push_str(&notes_block(notes));
+    out.push_str(&format!("\nTask: {task}\n"));
+    if done.is_empty() {
+        out.push_str("Done so far: nothing yet.\n");
+    } else {
+        out.push_str("Done so far:\n");
+        for (i, step) in done.iter().enumerate() {
+            out.push_str(&format!("{}. {step}\n", i + 1));
+        }
+    }
+    out.push_str(&format!(
+        "Choose the next single step. `action`: \"click\" an element; \"type\" puts `text` into an \
+         edit element, replacing what is there; \"press\" presses one key named in `text` (Enter, \
+         Tab, Escape, Up, Down, Left, Right, PageUp, PageDown, Home, End, Space, Backspace); \
+         \"done\" when the list shows the task is finished; \"stop\" when it cannot be done in this \
+         window. `name` is the element's name for \"click\" and \"type\", otherwise null. \
+         {BEHIND_A_MENU_LIST} Write `reply` first, in {}: for a step, a few words on what you do \
+         now; for \"done\" or \"stop\", the result or the reason.",
+        lang.name()
+    ));
+    out
+}
+
+/// How "do it" names an element: its name, or `#id` when it has none.
+pub fn step_name(e: &crate::uia::UiElement) -> String {
+    if e.name.trim().is_empty() {
+        format!("#{}", e.id)
+    } else {
+        e.name.clone()
+    }
+}
+
+/// The names the model may answer with, each once.
+fn element_names(snapshot: &UiSnapshot) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for e in &snapshot.elements {
+        let name = step_name(e);
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
 }
 
 /// Notes for the model, one per line after a blank line; nothing without notes, so the prompt

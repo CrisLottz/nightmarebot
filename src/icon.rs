@@ -13,6 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINF
 pub const IDLE: [u8; 4] = [255, 61, 127, 255];
 pub const LISTENING: [u8; 4] = [255, 77, 77, 255];
 pub const THINKING: [u8; 4] = [255, 176, 32, 255];
+pub const DOING: [u8; 4] = [64, 200, 170, 255];
 
 /// The size Windows uses for small icons at the system's scale.
 pub fn small_icon_size() -> u32 {

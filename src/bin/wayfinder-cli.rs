@@ -14,7 +14,7 @@ use wayfinder::overlay::{self, Mark, Overlay};
 use wayfinder::servers::Servers;
 use wayfinder::teach::{self, Sight};
 use wayfinder::uia::{self, Rect};
-use wayfinder::voice::{self, Assistant, Flags, Outcome, Phase};
+use wayfinder::voice::{self, Assistant, Flags, Mode, Outcome, Phase};
 use wayfinder::{audio, capture};
 
 const USAGE: &str = "\
@@ -23,6 +23,8 @@ wayfinder-cli — Wayfinder from a terminal (the resident app is wayfinder.exe)
 Usage:
   wayfinder-cli ask \"<request>\"         point at what a typed request needs in the foreground window
   wayfinder-cli listen                  the same, spoken: records the microphone until you stop talking
+  wayfinder-cli do \"<task>\"             carry a task out step by step (risky steps stop: only the
+                                        tray app can wait for your own click)
   wayfinder-cli bench <questions.toml>  ask a list of questions and count the right answers
   wayfinder-cli uia                     list the foreground window's accessibility elements
   wayfinder-cli snap <file.png>         save a screenshot of the foreground window
@@ -125,6 +127,18 @@ fn run(raw: Vec<String>) -> Result<()> {
             cmd_ask(config_path, &request, &args)
         }
         "listen" => cmd_listen(config_path, &args),
+        "do" => {
+            let task = args.positional.join(" ");
+            if task.trim().is_empty() {
+                bail!(
+                    "do needs a task, for example: wayfinder-cli do \"switch to scientific mode\""
+                );
+            }
+            let mut assistant = assistant(config_path, &args)?;
+            let window = target(&args)?;
+            let outcome = assistant.do_typed(&task, window, &Flags::default());
+            report(outcome, assistant)
+        }
         "bench" => {
             let file = args
                 .positional
@@ -144,7 +158,17 @@ fn run(raw: Vec<String>) -> Result<()> {
             if lessons.items.is_empty() {
                 println!("Nothing learned yet ({}).", Lessons::path()?.display());
             }
-            for l in &lessons.items {
+            for l in lessons.items.iter().filter(|l| !l.path.is_empty()) {
+                println!(
+                    "{:<22} «{}» → {}   done ×{}  (last {})",
+                    l.app,
+                    l.request,
+                    l.path.join(" → "),
+                    l.hits,
+                    l.last
+                );
+            }
+            for l in lessons.items.iter().filter(|l| l.path.is_empty()) {
                 println!(
                     "{:<22} «{}» → {} \"{}\"   {:?} ×{}  (last {})",
                     l.app, l.request, l.kind, l.name, l.how, l.hits, l.last
@@ -259,13 +283,13 @@ fn cmd_listen(config_path: PathBuf, args: &Args) -> Result<()> {
     };
     for turn in 1..args.times.max(1) {
         let window = target(args)?;
-        let outcome = assistant.ask(window, &Flags::default(), &phase);
+        let outcome = assistant.ask(window, &Flags::default(), &phase, Mode::Teach);
         print_outcome(&outcome);
         info!("request {turn} done; next one in 2 s");
         std::thread::sleep(Duration::from_secs(2));
     }
     let window = target(args)?;
-    let outcome = assistant.ask(window, &Flags::default(), &phase);
+    let outcome = assistant.ask(window, &Flags::default(), &phase, Mode::Teach);
     report(outcome, assistant)
 }
 
@@ -286,6 +310,19 @@ fn print_outcome(outcome: &Result<Outcome>) {
             if *from_memory { "  (from memory)" } else { "" },
             took.as_millis()
         ),
+        Ok(Outcome::Did {
+            request,
+            ending,
+            steps,
+            took,
+            ..
+        }) => {
+            println!("\ntask: {request}");
+            for (i, step) in steps.iter().enumerate() {
+                println!("  {}. {}", i + 1, step.line);
+            }
+            println!("  {ending:?}\n  total: {:.1} s", took.as_secs_f32());
+        }
         Ok(other) => println!("\n{other:?}"),
         Err(e) => eprintln!("error: {e:#}"),
     }

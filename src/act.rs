@@ -1,0 +1,324 @@
+//! Acting on a window: what "do it" uses to click and type.
+//!
+//! Controls are used through UI Automation first (Invoke, SelectionItem, Toggle, ExpandCollapse,
+//! Value): that needs no mouse, works on a window that is not in front, and cannot land on the
+//! wrong thing if a window moves. Only when a control offers none of those is a real click sent,
+//! and only when nothing covers the control's centre.
+//!
+//! Everything sent from here is marked by Windows as injected, which is how the safety gate tells
+//! Wayfinder's input from the user's.
+
+use anyhow::{Context, Result, bail};
+use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+};
+use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation8, ExpandCollapseState_Collapsed, ExpandCollapseState_PartiallyExpanded,
+    IUIAutomation, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
+    IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
+    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
+    TreeScope_Descendants, UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId,
+    UIA_InvokePatternId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId,
+    UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
+    KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_BACK,
+    VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE,
+    VK_TAB, VK_UP,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GA_ROOT, GetAncestor, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WindowFromPoint,
+};
+use windows::core::BSTR;
+
+use crate::uia::{Rect, UiElement, control_type_id};
+
+/// How a control was used, for the log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Used {
+    Invoke,
+    Select,
+    Toggle,
+    Expand,
+    Collapse,
+    DefaultAction,
+    SetValue,
+    Click,
+    Typed,
+}
+
+fn automation() -> Result<IUIAutomation> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+            .context("creating the UI Automation client")
+    }
+}
+
+/// The live control behind an element of a snapshot: same kind and name, closest to where it was.
+pub fn find(window: isize, element: &UiElement) -> Result<IUIAutomationElement> {
+    unsafe {
+        let automation = automation()?;
+        let root = automation
+            .ElementFromHandle(HWND(window as *mut _))
+            .context("the window is gone")?;
+        let kind = automation.CreatePropertyCondition(
+            UIA_ControlTypePropertyId,
+            &VARIANT::from(control_type_id(element.kind)),
+        )?;
+        let condition = if element.name.is_empty() {
+            kind
+        } else {
+            let name = automation.CreatePropertyCondition(
+                UIA_NamePropertyId,
+                &VARIANT::from(BSTR::from(element.name.as_str())),
+            )?;
+            automation.CreateAndCondition(&kind, &name)?
+        };
+        let found = root.FindAll(TreeScope_Descendants, &condition)?;
+        let (cx, cy) = element.rect.center();
+        let mut best: Option<(i64, IUIAutomationElement)> = None;
+        for i in 0..found.Length().unwrap_or(0) {
+            let Ok(candidate) = found.GetElement(i) else {
+                continue;
+            };
+            let rect = candidate
+                .CurrentBoundingRectangle()
+                .map(Rect::from)
+                .unwrap_or_default();
+            let (x, y) = rect.center();
+            let distance = (i64::from(x - cx)).pow(2) + (i64::from(y - cy)).pow(2);
+            if best.as_ref().is_none_or(|(d, _)| distance < *d) {
+                best = Some((distance, candidate));
+            }
+        }
+        best.map(|(_, e)| e)
+            .with_context(|| format!("{} \"{}\" is no longer there", element.kind, element.name))
+    }
+}
+
+/// Whether a control is a password field: Wayfinder never types into one.
+pub fn is_password(control: &IUIAutomationElement) -> bool {
+    unsafe { control.CurrentIsPassword().map(|b| b.as_bool()) }.unwrap_or(false)
+}
+
+/// Uses a control the way a click would: invoke a button, select a tab or list item, toggle a
+/// checkbox, open a menu. Falls back to a real click at its centre.
+pub fn activate(window: isize, control: &IUIAutomationElement) -> Result<Used> {
+    unsafe {
+        if let Ok(p) =
+            control.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+            && p.Invoke().is_ok()
+        {
+            return Ok(Used::Invoke);
+        }
+        if let Ok(p) = control
+            .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+            && p.Select().is_ok()
+        {
+            return Ok(Used::Select);
+        }
+        if let Ok(p) =
+            control.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+            && p.Toggle().is_ok()
+        {
+            return Ok(Used::Toggle);
+        }
+        if let Ok(p) = control
+            .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+        {
+            let state = p.CurrentExpandCollapseState().unwrap_or_default();
+            let collapsed = state == ExpandCollapseState_Collapsed
+                || state == ExpandCollapseState_PartiallyExpanded;
+            if collapsed && p.Expand().is_ok() {
+                return Ok(Used::Expand);
+            }
+            if !collapsed && p.Collapse().is_ok() {
+                return Ok(Used::Collapse);
+            }
+        }
+        if let Ok(p) = control.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+            UIA_LegacyIAccessiblePatternId,
+        ) && !p
+            .CurrentDefaultAction()
+            .map(|a| a.is_empty())
+            .unwrap_or(true)
+            && p.DoDefaultAction().is_ok()
+        {
+            return Ok(Used::DefaultAction);
+        }
+        let rect = control
+            .CurrentBoundingRectangle()
+            .map(Rect::from)
+            .unwrap_or_default();
+        let (x, y) = rect.center();
+        click_at(window, x, y)?;
+        Ok(Used::Click)
+    }
+}
+
+/// Puts `text` into an edit control, replacing what is there.
+pub fn set_text(window: isize, control: &IUIAutomationElement, text: &str) -> Result<Used> {
+    if is_password(control) {
+        bail!("that is a password field; Wayfinder never types into one");
+    }
+    unsafe {
+        if let Ok(p) = control.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            && !p.CurrentIsReadOnly().map(|b| b.as_bool()).unwrap_or(true)
+            && p.SetValue(&BSTR::from(text)).is_ok()
+        {
+            return Ok(Used::SetValue);
+        }
+        // No Value pattern: focus the control and type, after selecting what is there.
+        control
+            .SetFocus()
+            .context("the field does not take the focus")?;
+        if !in_front(window, control) {
+            bail!("the window has to be in front to type into it");
+        }
+    }
+    send(&[key(VIRTUAL_KEY(0x11), false), key(VIRTUAL_KEY(0x41), false)])?; // Ctrl+A
+    send(&[key(VIRTUAL_KEY(0x41), true), key(VIRTUAL_KEY(0x11), true)])?;
+    type_text(text)?;
+    Ok(Used::Typed)
+}
+
+fn in_front(window: isize, control: &IUIAutomationElement) -> bool {
+    let rect = unsafe { control.CurrentBoundingRectangle() }
+        .map(Rect::from)
+        .unwrap_or_default();
+    let (x, y) = rect.center();
+    covers(window, x, y)
+}
+
+/// Whether the point shows `window` (nothing else on top of it there).
+fn covers(window: isize, x: i32, y: i32) -> bool {
+    unsafe {
+        let hit = WindowFromPoint(POINT { x, y });
+        GetAncestor(hit, GA_ROOT).0 as isize == window
+    }
+}
+
+/// A real left click at a screen point of `window`, only if the window is what is there.
+pub fn click_at(window: isize, x: i32, y: i32) -> Result<()> {
+    if !covers(window, x, y) {
+        bail!("something covers that spot; bring the window to the front and ask again");
+    }
+    let (vx, vy, vw, vh) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN).max(2),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN).max(2),
+        )
+    };
+    let nx = ((x - vx) as i64 * 65535 / (vw - 1) as i64) as i32;
+    let ny = ((y - vy) as i64 * 65535 / (vh - 1) as i64) as i32;
+    let mouse = |flags| INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: nx,
+                dy: ny,
+                dwFlags: MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | flags,
+                ..Default::default()
+            },
+        },
+    };
+    send(&[
+        mouse(MOUSEEVENTF_MOVE),
+        mouse(MOUSEEVENTF_LEFTDOWN),
+        mouse(MOUSEEVENTF_LEFTUP),
+    ])
+}
+
+/// The keys "do it" may press, by the names the model uses.
+pub fn key_named(name: &str) -> Option<VIRTUAL_KEY> {
+    Some(match name.trim().to_lowercase().as_str() {
+        "enter" | "return" => VK_RETURN,
+        "tab" => VK_TAB,
+        "escape" | "esc" => VK_ESCAPE,
+        "up" => VK_UP,
+        "down" => VK_DOWN,
+        "left" => VK_LEFT,
+        "right" => VK_RIGHT,
+        "pageup" | "page up" => VK_PRIOR,
+        "pagedown" | "page down" => VK_NEXT,
+        "home" => VK_HOME,
+        "end" => VK_END,
+        "space" => VK_SPACE,
+        "backspace" => VK_BACK,
+        _ => return None,
+    })
+}
+
+pub fn press(vk: VIRTUAL_KEY) -> Result<()> {
+    send(&[key(vk, false), key(vk, true)])
+}
+
+fn key(vk: VIRTUAL_KEY, up: bool) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                dwFlags: if up {
+                    KEYEVENTF_KEYUP
+                } else {
+                    KEYBD_EVENT_FLAGS(0)
+                },
+                ..Default::default()
+            },
+        },
+    }
+}
+
+/// Types text as Unicode characters, whatever the keyboard layout.
+fn type_text(text: &str) -> Result<()> {
+    let mut inputs = Vec::new();
+    for unit in text.encode_utf16() {
+        for up in [false, true] {
+            inputs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wScan: unit,
+                        dwFlags: if up {
+                            KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+                        } else {
+                            KEYEVENTF_UNICODE
+                        },
+                        ..Default::default()
+                    },
+                },
+            });
+        }
+    }
+    send(&inputs)
+}
+
+fn send(inputs: &[INPUT]) -> Result<()> {
+    let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
+    if sent as usize != inputs.len() {
+        bail!("Windows blocked the input (a window of an administrator app is in front?)");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_known_keys_can_be_pressed() {
+        assert_eq!(key_named("Enter"), Some(VK_RETURN));
+        assert_eq!(key_named(" page down "), Some(VK_NEXT));
+        assert_eq!(key_named("Delete"), None);
+        assert_eq!(key_named("F4"), None);
+    }
+}

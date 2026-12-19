@@ -8,6 +8,8 @@
 //! Everything sent from here is marked by Windows as injected, which is how the safety gate tells
 //! Wayfinder's input from the user's.
 
+use std::time::Duration;
+
 use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::System::Com::{
@@ -28,13 +30,13 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
-    KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_BACK,
-    VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LEFT, VK_MENU,
-    VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    KEYEVENTF_UNICODE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput,
+    VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT,
+    VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GA_ROOT, GetAncestor, GetForegroundWindow, GetSystemMetrics,
+    BringWindowToTop, GA_ROOT, GetAncestor, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
     GetWindowThreadProcessId, IsIconic, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
     SM_YVIRTUALSCREEN, SW_RESTORE, SetForegroundWindow, ShowWindow, SwitchToThisWindow,
     WindowFromPoint,
@@ -343,6 +345,63 @@ pub fn click_at(window: isize, x: i32, y: i32) -> Result<()> {
     if !covers(window, x, y) {
         bail!("something covers that spot; bring the window to the front and ask again");
     }
+    send(&[
+        mouse_at(x, y, MOUSEEVENTF_MOVE),
+        mouse_at(x, y, MOUSEEVENTF_LEFTDOWN),
+        mouse_at(x, y, MOUSEEVENTF_LEFTUP),
+    ])
+}
+
+/// Moves of a drag, after the press and before the release.
+const DRAG_MOVES: i32 = 16;
+
+/// A real drag with the left button from one screen point of `window` to another, only if the
+/// window is what is at both. The button goes down, the pointer moves there in small steps (apps
+/// start a drag only once it has moved a little), the button comes up, and the pointer goes back
+/// where it was.
+pub fn drag(window: isize, from: (i32, i32), to: (i32, i32)) -> Result<()> {
+    if !covers(window, from.0, from.1) || !covers(window, to.0, to.1) {
+        bail!("something covers that spot; bring the window to the front and ask again");
+    }
+    let mut before = POINT::default();
+    let had = unsafe { GetCursorPos(&mut before) }.is_ok();
+    let pause = |ms| std::thread::sleep(Duration::from_millis(ms));
+    let result = (|| -> Result<()> {
+        send(&[mouse_at(from.0, from.1, MOUSEEVENTF_MOVE)])?;
+        pause(40);
+        send(&[mouse_at(from.0, from.1, MOUSEEVENTF_LEFTDOWN)])?;
+        pause(80);
+        for i in 1..=DRAG_MOVES {
+            let (x, y) = between(from, to, i, DRAG_MOVES);
+            send(&[mouse_at(x, y, MOUSEEVENTF_MOVE)])?;
+            pause(16);
+        }
+        pause(120);
+        send(&[mouse_at(to.0, to.1, MOUSEEVENTF_LEFTUP)])
+    })();
+    if result.is_err() {
+        // Never leave the button down.
+        let _ = send(&[mouse_at(to.0, to.1, MOUSEEVENTF_LEFTUP)]);
+    }
+    if had {
+        pause(60);
+        // As input like the rest (not `SetCursorPos`), so the hook that pauses a task on the
+        // user's own input knows it for Wayfinder's.
+        let _ = send(&[mouse_at(before.x, before.y, MOUSEEVENTF_MOVE)]);
+    }
+    result
+}
+
+/// The `i`th of `n` points on the way from `from` to `to`.
+fn between(from: (i32, i32), to: (i32, i32), i: i32, n: i32) -> (i32, i32) {
+    (
+        from.0 + (to.0 - from.0) * i / n,
+        from.1 + (to.1 - from.1) * i / n,
+    )
+}
+
+/// A mouse event at a screen point, in the absolute coordinates `SendInput` takes.
+fn mouse_at(x: i32, y: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
     let (vx, vy, vw, vh) = unsafe {
         (
             GetSystemMetrics(SM_XVIRTUALSCREEN),
@@ -351,24 +410,17 @@ pub fn click_at(window: isize, x: i32, y: i32) -> Result<()> {
             GetSystemMetrics(SM_CYVIRTUALSCREEN).max(2),
         )
     };
-    let nx = ((x - vx) as i64 * 65535 / (vw - 1) as i64) as i32;
-    let ny = ((y - vy) as i64 * 65535 / (vh - 1) as i64) as i32;
-    let mouse = |flags| INPUT {
+    INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
             mi: MOUSEINPUT {
-                dx: nx,
-                dy: ny,
+                dx: ((x - vx) as i64 * 65535 / (vw - 1) as i64) as i32,
+                dy: ((y - vy) as i64 * 65535 / (vh - 1) as i64) as i32,
                 dwFlags: MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | flags,
                 ..Default::default()
             },
         },
-    };
-    send(&[
-        mouse(MOUSEEVENTF_MOVE),
-        mouse(MOUSEEVENTF_LEFTDOWN),
-        mouse(MOUSEEVENTF_LEFTUP),
-    ])
+    }
 }
 
 /// The keys "do it" may press, by the names the model uses.

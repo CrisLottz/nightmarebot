@@ -665,7 +665,17 @@ impl Assistant {
         if self.wants_words(&heard.text) {
             return self.explain(&heard.text, lang, window, flags);
         }
-        self.point(&heard.text, lang, window, flags, None)
+        // Everything else is done for the user ("¿dónde está el historial?" opens it), unless
+        // they ask to be taught ("explícame cómo…", "dime dónde…"), a "¿y ese?" follows a
+        // pointed answer, or "do what I ask" is off in the menu. The preview before the first
+        // step leaves time to stop it with Esc.
+        let teach = !obey
+            || intent::wants_teaching(&heard.text)
+            || (conversation::follows_up(&heard.text) && self.conversation.last_pointed());
+        if teach {
+            return self.point(&heard.text, lang, window, flags, None);
+        }
+        self.do_task(&heard.text, lang, window, flags, phase, true)
     }
 
     /// Keeps a preference, or forgets them all, and says so.

@@ -93,6 +93,15 @@ impl Conversation {
             .is_some_and(|t| t.kind == Kind::Words && now.duration_since(t.at) < FOLLOW_WORDS)
     }
 
+    /// Whether the last exchange pointed at something, a moment ago ("¿y ese?" points again).
+    pub fn last_pointed(&mut self) -> bool {
+        let now = Instant::now();
+        self.expire(now);
+        self.turns
+            .back()
+            .is_some_and(|t| t.kind == Kind::Pointed && now.duration_since(t.at) < FOLLOW_WORDS)
+    }
+
     pub fn is_empty(&mut self) -> bool {
         self.expire(Instant::now());
         self.turns.is_empty()

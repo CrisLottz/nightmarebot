@@ -23,6 +23,7 @@ The microphone is opened when you press the hotkey and closed as soon as you sto
 The icon's menu:
 
 - **Model**: switch between the models listed in the settings (for example a computer-use model and a general one). The new one loads on the next request.
+- **Language you speak**: Spanish, English, or detect it on each request. Pick yours if you speak one language: when Whisper guesses wrong (a request that starts with an English name, such as the wake word, tips it towards English), it translates the request instead of writing it down.
 - **Free the memory now**: unloads both models at once, before a game for instance. They also unload by themselves after 30 idle minutes (`idle_unload_minutes`).
 - **Open settings**, **Open logs**, **Open what it learned**, **Start with Windows** (a value under your user's `Run` key; no admin rights).
 - **Listen for "Wayfinder"**: the wake word, on and off (when the settings enable it).

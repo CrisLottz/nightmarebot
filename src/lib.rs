@@ -2,7 +2,9 @@
 //!
 //! Two programs share this library:
 //! - `wayfinder.exe`, the resident app: tray icon, hotkey, voice ([`app`]);
-//! - `wayfinder-cli.exe`, the same pipeline driven from a terminal, for testing and measuring.
+//! - `wayfinder-cli.exe`, the same pipeline driven from a terminal, for testing and measuring;
+//! - `wayfinder-guest.exe`, which runs inside a Hyper-V VM so Wayfinder can read and use the VM's
+//!   windows ([`guest`]).
 
 pub mod act;
 pub mod agent;
@@ -13,10 +15,12 @@ pub mod brain;
 pub mod capture;
 pub mod clock;
 pub mod config;
+pub mod guest;
 pub mod icon;
 pub mod journal;
 pub mod lessons;
 pub mod overlay;
+pub mod screen;
 pub mod servers;
 pub mod speech;
 pub mod strings;

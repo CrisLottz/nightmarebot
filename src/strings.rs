@@ -39,6 +39,7 @@ pub struct Strings {
     /// The menu item that turns the wake word on and off: "Listen for “Wayfinder”".
     pub listen_for: &'static str,
     pub wake_failed: &'static str,
+    pub no_guest: &'static str,
     // The journal's digest.
     pub requests: &'static str,
     pub request_one: &'static str,
@@ -94,6 +95,7 @@ pub static EN: Strings = Strings {
     open_lessons: "Open what it learned",
     listen_for: "Listen for",
     wake_failed: "The wake word is off",
+    no_guest: "This VM has no Wayfinder agent: run wayfinder-guest.exe inside it",
     requests: "requests",
     request_one: "request",
     answered: "answered",
@@ -148,6 +150,7 @@ pub static ES: Strings = Strings {
     open_lessons: "Abrir lo aprendido",
     listen_for: "Escuchar",
     wake_failed: "La palabra de activación está apagada",
+    no_guest: "Esta VM no tiene el agente de Wayfinder: abre wayfinder-guest.exe dentro de ella",
     requests: "peticiones",
     request_one: "petición",
     answered: "respondidas",

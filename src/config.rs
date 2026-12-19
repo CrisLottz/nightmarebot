@@ -52,6 +52,16 @@ pub struct Config {
     pub journal: JournalConfig,
     /// Calling it by name.
     pub wake: WakeConfig,
+    /// Reading and using the windows inside Hyper-V VMs.
+    pub vm: VmConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VmConfig {
+    /// Take connections from the Wayfinder agent (`wayfinder-guest.exe`) running inside this PC's
+    /// Hyper-V VMs, and read a VM's window through it.
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -169,6 +179,7 @@ impl Default for Config {
             learn: true,
             journal: JournalConfig::default(),
             wake: WakeConfig::default(),
+            vm: VmConfig::default(),
         }
     }
 }

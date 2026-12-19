@@ -5,7 +5,7 @@ use anyhow::Result;
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::{HSTRING, PCWSTR, w};
 
 const RUN: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const VALUE: PCWSTR = w!("Wayfinder");
@@ -39,23 +39,32 @@ pub fn is_enabled() -> bool {
 }
 
 pub fn set(enabled: bool) -> Result<()> {
+    set_named("Wayfinder", if enabled { Some(command()?) } else { None })
+}
+
+/// Has Windows run `command` at sign-in under the value `name`, or no longer (`None`).
+pub fn set_named(name: &str, command: Option<String>) -> Result<()> {
+    let name = HSTRING::from(name);
     unsafe {
-        if enabled {
-            let wide: Vec<u16> = command()?.encode_utf16().chain([0]).collect();
-            RegSetKeyValueW(
-                HKEY_CURRENT_USER,
-                RUN,
-                VALUE,
-                REG_SZ.0,
-                Some(wide.as_ptr() as *const _),
-                (wide.len() * 2) as u32,
-            )
-            .ok()?;
-        } else {
-            let removed = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, VALUE);
-            if removed.is_err() && removed.0 != 2 {
-                // 2: the value was not there, which is what was wanted.
-                removed.ok()?;
+        match command {
+            Some(command) => {
+                let wide: Vec<u16> = command.encode_utf16().chain([0]).collect();
+                RegSetKeyValueW(
+                    HKEY_CURRENT_USER,
+                    RUN,
+                    &name,
+                    REG_SZ.0,
+                    Some(wide.as_ptr() as *const _),
+                    (wide.len() * 2) as u32,
+                )
+                .ok()?;
+            }
+            None => {
+                let removed = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, &name);
+                if removed.is_err() && removed.0 != 2 {
+                    // 2: the value was not there, which is what was wanted.
+                    removed.ok()?;
+                }
             }
         }
     }

@@ -1,0 +1,1151 @@
+//! Seeing and using the windows inside a Hyper-V virtual machine.
+//!
+//! On this PC a VM is only a picture: the accessibility tree of its window (Virtual Machine
+//! Connection, `vmconnect.exe`) has the toolbar, not the apps inside. So a small agent,
+//! `wayfinder-guest.exe`, runs inside the VM in the user's session and reads the VM's windows
+//! for Wayfinder, and uses them, over a Hyper-V socket:
+//!
+//! - **The guest calls the host.** It connects to its parent partition, so nothing inside the VM
+//!   listens, and the host needs no VM id. A Hyper-V socket goes over the VM bus, not a network:
+//!   nothing else on the network can reach either end.
+//! - **The host listens only when asked to**: `[vm] enabled = true`. It takes connections from
+//!   its own VMs (`HV_GUID_CHILDREN`), and only answers them: a guest cannot ask the host for
+//!   anything.
+//! - **The guest only answers**: read the front window, read a window's controls, take a picture
+//!   of a window, use a control, press a key, say where a window is, say what is under a point.
+//!   It never types into a password field (see `act`); the safety gate stays on the host, which
+//!   sees the user's physical input on the VM's window.
+//! - **Coordinates.** The guest speaks in its own screen pixels; the host maps them onto the part
+//!   of the VM's window that shows the VM's screen, so the ring lands on the control.
+//!
+//! Messages are JSON, each preceded by its length (4 bytes, little-endian).
+//!
+//! For testing on one PC, `WAYFINDER_VM_LOOPBACK=1` makes Wayfinder listen on this PC's own
+//! partition and `wayfinder-guest.exe --loopback` connect to it: every window is then seen
+//! through the guest agent, with the same coordinates.
+
+use std::fmt;
+use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Once};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use base64::Engine;
+use log::{info, warn};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::Networking::WinSock::{
+    ADDRESS_FAMILY, AF_HYPERV, INVALID_SOCKET, SEND_RECV_FLAGS, SO_RCVTIMEO, SO_SNDTIMEO,
+    SOCK_STREAM, SOCKADDR, SOCKET, SOL_SOCKET, WSADATA, WSAGetLastError, WSAStartup, accept, bind,
+    closesocket, connect, listen, recv, send, setsockopt, socket,
+};
+use windows::Win32::System::Hypervisor::{
+    HV_GUID_CHILDREN, HV_GUID_LOOPBACK, HV_GUID_PARENT, HV_PROTOCOL_RAW, SOCKADDR_HV,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumChildWindows, GetClassNameW, GetClientRect, GetSystemMetrics, GetWindowRect,
+    IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+};
+use windows::core::{BOOL, GUID};
+
+use crate::uia::{self, ForegroundWindow, Rect, UiElement, UiSnapshot};
+use crate::{act, capture};
+
+/// Wayfinder's Hyper-V socket service.
+pub const SERVICE: GUID = GUID::from_u128(0x137aa761_b6fc_45a7_94dc_631c8d7c486e);
+/// Its name in the host's list of guest services.
+pub const SERVICE_NAME: &str = "Wayfinder guest agent";
+/// Where the host lists the services its VMs may connect to (one subkey per service).
+pub const SERVICES_KEY: &str =
+    r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Virtualization\GuestCommunicationServices";
+/// Bumped when a message changes in a way the other side would misread.
+pub const PROTOCOL: u32 = 1;
+/// Pictures are the largest messages; this is far above any of them.
+const MAX_MESSAGE: usize = 32 << 20;
+/// A guest that takes longer than this to answer is gone (paused, saved, shut down).
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
+/// The process of the VM's window on the host.
+pub const VM_WINDOW_PROCESS: &str = "vmconnect.exe";
+
+/// Whether Wayfinder and the guest talk inside this PC (for testing).
+pub fn loopback() -> bool {
+    std::env::var_os("WAYFINDER_VM_LOOPBACK").is_some_and(|v| v != "0")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Messages
+
+/// A window as the guest sees it, in the guest's screen pixels.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuestWindow {
+    pub hwnd: i64,
+    pub title: String,
+    pub process: String,
+    pub app: String,
+    pub rect: Rect,
+}
+
+/// A control in the guest's screen pixels.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuestElement {
+    pub id: usize,
+    pub name: String,
+    pub kind: String,
+    pub rect: Rect,
+}
+
+/// What the host asks.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "ask", rename_all = "snake_case")]
+pub enum Request {
+    /// The front window, and the guest's whole screen.
+    Front,
+    /// A window's controls, as the accessibility list for the model.
+    Snapshot { window: i64, max: usize },
+    /// A picture of a window, as PNG, no side longer than `max_side`.
+    Picture { window: i64, max_side: u32 },
+    /// Use a control the way a click would, or type `text` into it.
+    Use {
+        window: i64,
+        kind: String,
+        name: String,
+        rect: Rect,
+        text: Option<String>,
+    },
+    /// Press a key in a window, which must be the guest's front window.
+    Press { window: i64, key: String },
+    /// Where a window is now; `None` when it is gone.
+    Where { window: i64 },
+    /// The control under a point of the guest's screen.
+    At { x: i32, y: i32 },
+}
+
+/// What the guest answers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "reply", rename_all = "snake_case")]
+pub enum Reply {
+    /// The first message of a connection, from the guest.
+    Hello {
+        protocol: u32,
+        computer: String,
+    },
+    Front {
+        window: GuestWindow,
+        screen: Rect,
+    },
+    Snapshot {
+        window: GuestWindow,
+        elements: Vec<GuestElement>,
+        total: usize,
+        took_ms: u64,
+    },
+    Picture {
+        png: String,
+    },
+    Done {
+        used: String,
+    },
+    Where {
+        rect: Option<Rect>,
+    },
+    At {
+        name: String,
+        kind: String,
+        control: bool,
+        root: i64,
+    },
+    Failed {
+        why: String,
+    },
+}
+
+// ---------------------------------------------------------------------------------------------
+// Hyper-V sockets
+
+fn startup() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| unsafe {
+        let mut data = WSADATA::default();
+        let _ = WSAStartup(0x202, &mut data);
+    });
+}
+
+/// A Hyper-V stream socket, closed when dropped.
+pub struct Socket(SOCKET);
+
+impl Socket {
+    fn new() -> Result<Self> {
+        startup();
+        let s = unsafe { socket(AF_HYPERV as i32, SOCK_STREAM, HV_PROTOCOL_RAW as i32) }
+            .context("this PC has no Hyper-V sockets (is Hyper-V on?)")?;
+        if s == INVALID_SOCKET {
+            bail!("this PC has no Hyper-V sockets (is Hyper-V on?)");
+        }
+        Ok(Self(s))
+    }
+
+    fn address(vm: GUID) -> SOCKADDR_HV {
+        SOCKADDR_HV {
+            Family: ADDRESS_FAMILY(AF_HYPERV),
+            Reserved: 0,
+            VmId: vm,
+            ServiceId: SERVICE,
+        }
+    }
+
+    /// Listens for Wayfinder's service from the partitions `vm` names.
+    pub fn listen(vm: GUID) -> Result<Self> {
+        let s = Self::new()?;
+        let address = Self::address(vm);
+        unsafe {
+            if bind(
+                s.0,
+                &address as *const _ as *const SOCKADDR,
+                size_of::<SOCKADDR_HV>() as i32,
+            ) != 0
+            {
+                bail!(
+                    "cannot listen for VMs (error {}): is another Wayfinder running?",
+                    WSAGetLastError().0
+                );
+            }
+            if listen(s.0, 4) != 0 {
+                bail!("cannot listen for VMs (error {})", WSAGetLastError().0);
+            }
+        }
+        Ok(s)
+    }
+
+    /// Waits for a partition to connect; returns the connection and the partition's id.
+    pub fn accept(&self) -> Result<(Socket, GUID)> {
+        let mut peer = Self::address(GUID::zeroed());
+        let mut len = size_of::<SOCKADDR_HV>() as i32;
+        let s = unsafe {
+            accept(
+                self.0,
+                Some(&mut peer as *mut _ as *mut SOCKADDR),
+                Some(&mut len),
+            )
+        }
+        .context("waiting for a VM")?;
+        Ok((Socket(s), peer.VmId))
+    }
+
+    /// Connects to Wayfinder's service in partition `vm`.
+    pub fn connect(vm: GUID) -> Result<Self> {
+        let s = Self::new()?;
+        let address = Self::address(vm);
+        let r = unsafe {
+            connect(
+                s.0,
+                &address as *const _ as *const SOCKADDR,
+                size_of::<SOCKADDR_HV>() as i32,
+            )
+        };
+        if r != 0 {
+            bail!("no Wayfinder to connect to (error {})", unsafe {
+                WSAGetLastError().0
+            });
+        }
+        Ok(s)
+    }
+
+    /// How long a read or a write may wait; zero waits for ever.
+    pub fn set_timeout(&self, timeout: Duration) {
+        let ms = (timeout.as_millis() as u32).to_le_bytes();
+        unsafe {
+            let _ = setsockopt(self.0, SOL_SOCKET, SO_RCVTIMEO, Some(&ms));
+            let _ = setsockopt(self.0, SOL_SOCKET, SO_SNDTIMEO, Some(&ms));
+        }
+    }
+
+    /// Closes the socket from another thread: a thread waiting in `accept` or a read wakes up.
+    pub fn close(&self) {
+        unsafe {
+            let _ = closesocket(self.0);
+        }
+    }
+
+    pub fn send<T: Serialize>(&mut self, message: &T) -> Result<()> {
+        let body = serde_json::to_vec(message)?;
+        let mut frame = Vec::with_capacity(body.len() + 4);
+        frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&body);
+        self.write_all(&frame).context("the connection broke")
+    }
+
+    pub fn receive<T: DeserializeOwned>(&mut self) -> Result<T> {
+        let mut len = [0u8; 4];
+        self.read_exact(&mut len).context("the connection broke")?;
+        let len = u32::from_le_bytes(len) as usize;
+        if len > MAX_MESSAGE {
+            bail!("a message of {len} bytes is too long");
+        }
+        let mut body = vec![0u8; len];
+        self.read_exact(&mut body).context("the connection broke")?;
+        serde_json::from_slice(&body).context("a message Wayfinder does not understand")
+    }
+}
+
+impl Read for Socket {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = unsafe { recv(self.0, buf, SEND_RECV_FLAGS(0)) };
+        if n < 0 {
+            return Err(std::io::Error::from_raw_os_error(unsafe {
+                WSAGetLastError().0
+            }));
+        }
+        Ok(n as usize)
+    }
+}
+
+impl Write for Socket {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let chunk = &buf[..buf.len().min(1 << 20)];
+        let n = unsafe { send(self.0, chunk, SEND_RECV_FLAGS(0)) };
+        if n < 0 {
+            return Err(std::io::Error::from_raw_os_error(unsafe {
+                WSAGetLastError().0
+            }));
+        }
+        Ok(n as usize)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for Socket {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The host's side
+
+/// A connected guest agent.
+pub struct Link {
+    /// The guest's computer name.
+    pub computer: String,
+    /// The VM's id (all zeros over loopback).
+    pub vm: GUID,
+    socket: Mutex<Socket>,
+    alive: AtomicBool,
+}
+
+impl fmt::Debug for Link {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Link({})", self.computer)
+    }
+}
+
+impl Link {
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Relaxed)
+    }
+
+    /// Asks the guest and waits for its answer. A guest that failed says why, as an error.
+    pub fn ask(&self, request: &Request) -> Result<Reply> {
+        if !self.is_alive() {
+            bail!("the VM's agent disconnected");
+        }
+        let mut socket = self.socket.lock().unwrap_or_else(|e| e.into_inner());
+        let answer = socket.send(request).and_then(|_| socket.receive::<Reply>());
+        match answer {
+            Ok(Reply::Failed { why }) => bail!("{why}"),
+            Ok(reply) => Ok(reply),
+            Err(e) => {
+                // Out of step or gone: the guest connects again on its own.
+                self.alive.store(false, Ordering::Relaxed);
+                socket.close();
+                Err(e.context(format!("the agent in {} did not answer", self.computer)))
+            }
+        }
+    }
+}
+
+/// Wayfinder's end: takes connections from the guest agents in this PC's VMs.
+pub struct Hub {
+    listener: Arc<Socket>,
+    links: Arc<Mutex<Vec<Arc<Link>>>>,
+    stopping: Arc<AtomicBool>,
+}
+
+impl Hub {
+    /// Starts listening (on this PC's own partition with `loopback`, for testing).
+    pub fn start(loopback: bool) -> Result<Self> {
+        let listener = Arc::new(Socket::listen(if loopback {
+            HV_GUID_LOOPBACK
+        } else {
+            HV_GUID_CHILDREN
+        })?);
+        if !loopback && !is_registered() {
+            warn!(
+                "VMs may not be able to reach Wayfinder: its service is not registered on this PC \
+                 (run `wayfinder-cli vm register` once, as administrator)"
+            );
+        }
+        let links: Arc<Mutex<Vec<Arc<Link>>>> = Arc::default();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let (l, k, s) = (listener.clone(), links.clone(), stopping.clone());
+        std::thread::Builder::new()
+            .name("vm".into())
+            .spawn(move || accept_guests(&l, &k, &s))?;
+        info!(
+            "listening for the Wayfinder agent in {}",
+            if loopback {
+                "this PC (loopback)"
+            } else {
+                "VMs"
+            }
+        );
+        Ok(Self {
+            listener,
+            links,
+            stopping,
+        })
+    }
+
+    /// The guests connected now.
+    pub fn links(&self) -> Vec<Arc<Link>> {
+        let mut links = self.links.lock().unwrap_or_else(|e| e.into_inner());
+        links.retain(|l| l.is_alive());
+        links.clone()
+    }
+
+    /// The guest that shows in a VM window titled `title`: the one whose computer name is in the
+    /// title, or the only one.
+    pub fn for_title(&self, title: &str) -> Option<Arc<Link>> {
+        let links = self.links();
+        let title = title.to_lowercase();
+        links
+            .iter()
+            .find(|l| !l.computer.is_empty() && title.contains(&l.computer.to_lowercase()))
+            .cloned()
+            .or_else(|| (links.len() == 1).then(|| links[0].clone()))
+    }
+
+    /// Waits up to `timeout` for a first guest (a guest tries again every second).
+    pub fn wait(&self, timeout: Duration) -> Vec<Arc<Link>> {
+        let since = Instant::now();
+        loop {
+            let links = self.links();
+            if !links.is_empty() || since.elapsed() >= timeout {
+                return links;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    pub fn stop(&self) {
+        self.stopping.store(true, Ordering::Relaxed);
+        self.listener.close();
+    }
+}
+
+impl Drop for Hub {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn accept_guests(listener: &Socket, links: &Mutex<Vec<Arc<Link>>>, stopping: &AtomicBool) {
+    while !stopping.load(Ordering::Relaxed) {
+        let (mut socket, vm) = match listener.accept() {
+            Ok(c) => c,
+            Err(e) => {
+                if !stopping.load(Ordering::Relaxed) {
+                    warn!("{e:#}");
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                continue;
+            }
+        };
+        socket.set_timeout(ANSWER_TIMEOUT);
+        match socket.receive::<Reply>() {
+            Ok(Reply::Hello { protocol, computer }) if protocol == PROTOCOL => {
+                info!("the agent in {computer} connected");
+                let link = Arc::new(Link {
+                    computer,
+                    vm,
+                    socket: Mutex::new(socket),
+                    alive: AtomicBool::new(true),
+                });
+                let mut links = links.lock().unwrap_or_else(|e| e.into_inner());
+                // The same VM connecting again replaces its old connection.
+                for old in links.iter().filter(|l| l.vm == vm && vm != GUID::zeroed()) {
+                    old.alive.store(false, Ordering::Relaxed);
+                }
+                links.retain(|l| l.is_alive());
+                links.push(link);
+            }
+            Ok(Reply::Hello { protocol, computer }) => warn!(
+                "the agent in {computer} speaks version {protocol}, this Wayfinder {PROTOCOL}: \
+                 install the same version in the VM"
+            ),
+            Ok(other) => warn!("a VM said {other:?} instead of hello"),
+            Err(e) => warn!("a VM connected and said nothing: {e:#}"),
+        }
+    }
+}
+
+/// Whether the host lists Wayfinder's service (VMs may need it to connect).
+pub fn is_registered() -> bool {
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegOpenKeyExW,
+    };
+    let path = windows::core::HSTRING::from(format!("{SERVICES_KEY}\\{}", guid_text(&SERVICE)));
+    let mut key = HKEY::default();
+    unsafe {
+        let ok = RegOpenKeyExW(HKEY_LOCAL_MACHINE, &path, Some(0), KEY_READ, &mut key).is_ok();
+        if ok {
+            let _ = RegCloseKey(key);
+        }
+        ok
+    }
+}
+
+/// Lists Wayfinder's service on the host, once; needs an administrator.
+pub fn register() -> Result<()> {
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
+        RegCreateKeyExW, RegSetValueExW,
+    };
+    let path = windows::core::HSTRING::from(format!("{SERVICES_KEY}\\{}", guid_text(&SERVICE)));
+    let mut key = HKEY::default();
+    unsafe {
+        RegCreateKeyExW(
+            HKEY_LOCAL_MACHINE,
+            &path,
+            None,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            None,
+            &mut key,
+            None,
+        )
+        .ok()
+        .context("writing the host's list of guest services needs an administrator terminal")?;
+        let name: Vec<u16> = SERVICE_NAME.encode_utf16().chain([0]).collect();
+        let bytes = std::slice::from_raw_parts(name.as_ptr() as *const u8, name.len() * 2);
+        let set = RegSetValueExW(
+            key,
+            windows::core::w!("ElementName"),
+            None,
+            REG_SZ,
+            Some(bytes),
+        );
+        let _ = RegCloseKey(key);
+        set.ok().context("writing the service's name")?;
+    }
+    Ok(())
+}
+
+/// `137aa761-b6fc-…` in the registry's form.
+pub fn guid_text(guid: &GUID) -> String {
+    format!("{guid:?}").to_lowercase()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Coordinates
+
+/// Where the guest's screen shows on this PC's screen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Mapping {
+    /// The guest's whole screen, in its pixels.
+    pub guest: Rect,
+    /// Where it is drawn on this PC (keeping its shape, centred).
+    pub host: Rect,
+}
+
+impl Mapping {
+    /// Fits `guest` into `area`, keeping its shape.
+    pub fn fit(guest: Rect, area: Rect) -> Self {
+        if guest.is_empty() || area.is_empty() {
+            return Self { guest, host: area };
+        }
+        let scale = (area.width() as f64 / guest.width() as f64)
+            .min(area.height() as f64 / guest.height() as f64);
+        let (w, h) = (
+            (guest.width() as f64 * scale).round() as i32,
+            (guest.height() as f64 * scale).round() as i32,
+        );
+        let left = area.left + (area.width() - w) / 2;
+        let top = area.top + (area.height() - h) / 2;
+        Self {
+            guest,
+            host: Rect {
+                left,
+                top,
+                right: left + w,
+                bottom: top + h,
+            },
+        }
+    }
+
+    fn scale(&self) -> (f64, f64) {
+        if self.guest.is_empty() {
+            return (1.0, 1.0);
+        }
+        (
+            self.host.width() as f64 / self.guest.width() as f64,
+            self.host.height() as f64 / self.guest.height() as f64,
+        )
+    }
+
+    pub fn point_to_host(&self, x: i32, y: i32) -> (i32, i32) {
+        let (sx, sy) = self.scale();
+        (
+            self.host.left + ((x - self.guest.left) as f64 * sx).round() as i32,
+            self.host.top + ((y - self.guest.top) as f64 * sy).round() as i32,
+        )
+    }
+
+    pub fn point_to_guest(&self, x: i32, y: i32) -> (i32, i32) {
+        let (sx, sy) = self.scale();
+        (
+            self.guest.left + ((x - self.host.left) as f64 / sx).round() as i32,
+            self.guest.top + ((y - self.host.top) as f64 / sy).round() as i32,
+        )
+    }
+
+    pub fn to_host(&self, r: Rect) -> Rect {
+        let (left, top) = self.point_to_host(r.left, r.top);
+        let (right, bottom) = self.point_to_host(r.right, r.bottom);
+        Rect {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    pub fn to_guest(&self, r: Rect) -> Rect {
+        let (left, top) = self.point_to_guest(r.left, r.top);
+        let (right, bottom) = self.point_to_guest(r.right, r.bottom);
+        Rect {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+}
+
+/// The part of a VM window that shows the VM's screen. The remote desktop control inside
+/// Virtual Machine Connection takes its input in a window of class `IHWindowClass` that covers
+/// exactly the VM's screen; without one, the child window shaped most like the VM's screen, and
+/// last the whole client area.
+fn display_area(host: isize, guest: Rect) -> Rect {
+    if loopback() {
+        return guest; // the "guest" is this PC
+    }
+    struct Children(Vec<(String, Rect)>);
+    unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> BOOL {
+        unsafe {
+            let children = &mut *(data.0 as *mut Children);
+            if IsWindowVisible(hwnd).as_bool() {
+                let mut class = [0u16; 128];
+                let len = GetClassNameW(hwnd, &mut class);
+                let mut rect = RECT::default();
+                if GetWindowRect(hwnd, &mut rect).is_ok() {
+                    children.0.push((
+                        String::from_utf16_lossy(&class[..len.max(0) as usize]),
+                        rect.into(),
+                    ));
+                }
+            }
+            BOOL(1)
+        }
+    }
+    let mut children = Children(Vec::new());
+    let hwnd = HWND(host as *mut _);
+    let client = unsafe {
+        let _ = EnumChildWindows(
+            Some(hwnd),
+            Some(visit),
+            LPARAM(&mut children as *mut Children as isize),
+        );
+        let mut rect = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rect);
+        let mut corner = POINT::default();
+        let _ = ClientToScreen(hwnd, &mut corner);
+        Rect {
+            left: corner.x,
+            top: corner.y,
+            right: corner.x + rect.right,
+            bottom: corner.y + rect.bottom,
+        }
+    };
+    let area = |r: &Rect| i64::from(r.width()) * i64::from(r.height());
+    if let Some((_, r)) = children
+        .0
+        .iter()
+        .filter(|(class, r)| class == "IHWindowClass" && !r.is_empty())
+        .max_by_key(|(_, r)| area(r))
+    {
+        return *r;
+    }
+    let shape = |r: &Rect| r.width() as f64 / r.height().max(1) as f64;
+    let wanted = shape(&guest);
+    children
+        .0
+        .iter()
+        .filter(|(_, r)| !r.is_empty() && area(r) * 4 >= area(&client))
+        .map(|(_, r)| *r)
+        .min_by(|a, b| {
+            let (da, db) = ((shape(a) - wanted).abs(), (shape(b) - wanted).abs());
+            da.total_cmp(&db).then(area(b).cmp(&area(a)))
+        })
+        .filter(|r| (shape(r) - wanted).abs() < 0.02)
+        .unwrap_or(client)
+}
+
+// ---------------------------------------------------------------------------------------------
+// A VM's window, seen through its guest
+
+/// What a window inside a VM needs, on top of what a window of this PC has.
+#[derive(Clone, Debug)]
+pub struct Vm {
+    pub link: Arc<Link>,
+    /// The VM's window on this PC.
+    pub host: isize,
+    pub host_title: String,
+    pub host_process: String,
+    pub map: Mapping,
+}
+
+/// Whether requests about `window` go to a guest agent: a VM's window (or, testing over
+/// loopback, any window).
+pub fn is_vm_window(window: &ForegroundWindow) -> bool {
+    window.vm.is_none() && (loopback() || window.process.eq_ignore_ascii_case(VM_WINDOW_PROCESS))
+}
+
+/// The front window inside the VM that `host` shows.
+pub fn front(link: &Arc<Link>, host: &ForegroundWindow) -> Result<ForegroundWindow> {
+    let Reply::Front { window, screen } = link.ask(&Request::Front)? else {
+        bail!("the VM's agent answered something else");
+    };
+    // Over loopback the "VM" is this PC: the window chosen is the one to read, in front or not.
+    let window = if loopback() {
+        guest_window(host)
+    } else {
+        window
+    };
+    let map = Mapping::fit(screen, display_area(host.hwnd, screen));
+    log::debug!(
+        "in {}: \"{}\" ({}); its screen {:?} shows at {:?}",
+        link.computer,
+        window.title,
+        window.app,
+        screen,
+        map.host
+    );
+    Ok(seen(
+        window,
+        Vm {
+            link: link.clone(),
+            host: host.hwnd,
+            host_title: host.title.clone(),
+            host_process: host.process.clone(),
+            map,
+        },
+    ))
+}
+
+fn seen(window: GuestWindow, vm: Vm) -> ForegroundWindow {
+    ForegroundWindow {
+        hwnd: window.hwnd as isize,
+        title: window.title,
+        process: window.process,
+        app: window.app,
+        rect: vm.map.to_host(window.rect),
+        vm: Some(Box::new(vm)),
+    }
+}
+
+/// The guest's front window now, through the same VM window (the map is measured again).
+pub fn front_again(vm: &Vm) -> Result<ForegroundWindow> {
+    let host = uia::window(vm.host)?;
+    front(&vm.link, &host)
+}
+
+/// A window's controls, mapped onto this PC's screen.
+pub fn snapshot(window: &ForegroundWindow, vm: &Vm, max: usize) -> Result<UiSnapshot> {
+    let Reply::Snapshot {
+        window: w,
+        elements,
+        total,
+        took_ms,
+    } = vm.link.ask(&Request::Snapshot {
+        window: window.hwnd as i64,
+        max,
+    })?
+    else {
+        bail!("the VM's agent answered something else");
+    };
+    let mut seen_window = window.clone();
+    seen_window.title = w.title;
+    seen_window.rect = vm.map.to_host(w.rect);
+    Ok(UiSnapshot {
+        window: seen_window,
+        elements: elements
+            .into_iter()
+            .map(|e| UiElement {
+                id: e.id,
+                name: e.name,
+                kind: uia::kind_name(uia::control_type_id(&e.kind)),
+                rect: vm.map.to_host(e.rect),
+            })
+            .collect(),
+        total,
+        took_ms: u128::from(took_ms),
+    })
+}
+
+/// A picture of a window, as PNG.
+pub fn picture(window: &ForegroundWindow, vm: &Vm, max_side: u32) -> Result<Vec<u8>> {
+    let Reply::Picture { png } = vm.link.ask(&Request::Picture {
+        window: window.hwnd as i64,
+        max_side,
+    })?
+    else {
+        bail!("the VM's agent answered something else");
+    };
+    base64::engine::general_purpose::STANDARD
+        .decode(png)
+        .context("the VM's picture")
+}
+
+/// Uses a control (or types into it); says how.
+pub fn use_element(
+    window: &ForegroundWindow,
+    vm: &Vm,
+    element: &UiElement,
+    text: Option<&str>,
+) -> Result<String> {
+    let Reply::Done { used } = vm.link.ask(&Request::Use {
+        window: window.hwnd as i64,
+        kind: element.kind.to_string(),
+        name: element.name.clone(),
+        rect: vm.map.to_guest(element.rect),
+        text: text.map(str::to_string),
+    })?
+    else {
+        bail!("the VM's agent answered something else");
+    };
+    Ok(used)
+}
+
+pub fn press(window: &ForegroundWindow, vm: &Vm, key: &str) -> Result<()> {
+    vm.link.ask(&Request::Press {
+        window: window.hwnd as i64,
+        key: key.to_string(),
+    })?;
+    Ok(())
+}
+
+/// Where the window is now on this PC's screen, with the map measured again; `None` when the
+/// window or the VM's window is gone.
+pub fn current(window: &ForegroundWindow, vm: &Vm) -> Option<ForegroundWindow> {
+    if !uia::is_window(vm.host) {
+        return None;
+    }
+    let Ok(Reply::Where { rect: Some(rect) }) = vm.link.ask(&Request::Where {
+        window: window.hwnd as i64,
+    }) else {
+        return None;
+    };
+    let mut vm = vm.clone();
+    vm.map = Mapping::fit(vm.map.guest, display_area(vm.host, vm.map.guest));
+    let mut now = window.clone();
+    now.rect = vm.map.to_host(rect);
+    now.vm = Some(Box::new(vm));
+    Some(now)
+}
+
+/// The control under a point of this PC's screen, inside the VM: (name, kind, is a control, its
+/// top-level window).
+pub fn element_at(vm: &Vm, x: i32, y: i32) -> Result<(String, String, bool, isize)> {
+    let (gx, gy) = vm.map.point_to_guest(x, y);
+    let Reply::At {
+        name,
+        kind,
+        control,
+        root,
+    } = vm.link.ask(&Request::At { x: gx, y: gy })?
+    else {
+        bail!("the VM's agent answered something else");
+    };
+    Ok((name, kind, control, root as isize))
+}
+
+// ---------------------------------------------------------------------------------------------
+// The guest's side
+
+/// The guest agent's loop: connects to Wayfinder on the host (or on this PC with `loopback`) and
+/// answers it, connecting again whenever the connection ends, until `stop` says so.
+pub fn serve(loopback: bool, stop: &dyn Fn(Duration) -> bool) {
+    let parent = if loopback {
+        HV_GUID_LOOPBACK
+    } else {
+        HV_GUID_PARENT
+    };
+    let computer = std::env::var("COMPUTERNAME").unwrap_or_default();
+    let mut said_waiting = false;
+    loop {
+        match Socket::connect(parent) {
+            Ok(mut socket) => {
+                said_waiting = false;
+                info!("connected to Wayfinder");
+                let hello = Reply::Hello {
+                    protocol: PROTOCOL,
+                    computer: computer.clone(),
+                };
+                if let Err(e) = socket.send(&hello).and_then(|_| answer(&mut socket)) {
+                    info!("disconnected: {e:#}");
+                }
+            }
+            Err(e) => {
+                if !said_waiting {
+                    info!("waiting for Wayfinder on the host: {e:#}");
+                    said_waiting = true;
+                }
+            }
+        }
+        if stop(Duration::from_secs(1)) {
+            return;
+        }
+    }
+}
+
+/// Answers requests until the connection ends.
+fn answer(socket: &mut Socket) -> Result<()> {
+    loop {
+        let request: Request = socket.receive()?;
+        let started = Instant::now();
+        let label = format!("{request:?}");
+        let reply = handle(request).unwrap_or_else(|e| Reply::Failed {
+            why: format!("{e:#}"),
+        });
+        if let Reply::Failed { why } = &reply {
+            warn!("{} failed: {why}", short(&label));
+        } else {
+            log::debug!("{} in {} ms", short(&label), started.elapsed().as_millis());
+        }
+        socket.send(&reply)?;
+    }
+}
+
+fn short(text: &str) -> &str {
+    let end = text.char_indices().nth(60).map_or(text.len(), |(i, _)| i);
+    &text[..end]
+}
+
+fn guest_window(w: &ForegroundWindow) -> GuestWindow {
+    GuestWindow {
+        hwnd: w.hwnd as i64,
+        title: w.title.clone(),
+        process: w.process.clone(),
+        app: w.app.clone(),
+        rect: w.rect,
+    }
+}
+
+/// The whole screen of this computer, every monitor.
+fn screen() -> Rect {
+    unsafe {
+        let (x, y) = (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+        );
+        Rect {
+            left: x,
+            top: y,
+            right: x + GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            bottom: y + GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        }
+    }
+}
+
+/// Carries out one request inside the guest.
+pub fn handle(request: Request) -> Result<Reply> {
+    Ok(match request {
+        Request::Front => Reply::Front {
+            window: guest_window(&uia::foreground_window()?),
+            screen: screen(),
+        },
+        Request::Snapshot { window, max } => {
+            let snapshot = uia::snapshot(uia::window(window as isize)?, max)?;
+            Reply::Snapshot {
+                window: guest_window(&snapshot.window),
+                elements: snapshot
+                    .elements
+                    .into_iter()
+                    .map(|e| GuestElement {
+                        id: e.id,
+                        name: e.name,
+                        kind: e.kind.to_string(),
+                        rect: e.rect,
+                    })
+                    .collect(),
+                total: snapshot.total,
+                took_ms: snapshot.took_ms as u64,
+            }
+        }
+        Request::Picture { window, max_side } => {
+            let shot = capture::capture_window(&uia::window(window as isize)?)?.fit(max_side);
+            Reply::Picture {
+                png: base64::engine::general_purpose::STANDARD.encode(shot.to_png()?),
+            }
+        }
+        Request::Use {
+            window,
+            kind,
+            name,
+            rect,
+            text,
+        } => {
+            let element = UiElement {
+                id: 0,
+                name,
+                kind: uia::kind_name(uia::control_type_id(&kind)),
+                rect,
+            };
+            let hwnd = window as isize;
+            let control = act::find(hwnd, &element)?;
+            let used = match text {
+                Some(text) => act::set_text(hwnd, &control, &text)?,
+                None => act::activate(hwnd, &control)?,
+            };
+            Reply::Done {
+                used: format!("{used:?}"),
+            }
+        }
+        Request::Press { window, key } => {
+            if uia::foreground_window().map(|w| w.hwnd).ok() != Some(window as isize) {
+                bail!("bring the window to the front so I can press {key} in it");
+            }
+            let vk = act::key_named(&key)
+                .with_context(|| format!("\"{key}\" is not a key Wayfinder presses"))?;
+            act::press(vk)?;
+            Reply::Done { used: "Key".into() }
+        }
+        Request::Where { window } => Reply::Where {
+            rect: uia::is_window(window as isize)
+                .then(|| uia::window_rect(window as isize))
+                .flatten(),
+        },
+        Request::At { x, y } => {
+            let (element, root) = uia::element_at(x, y)?;
+            Reply::At {
+                kind: uia::kind_name(element.control_type).to_string(),
+                control: uia::is_control(element.control_type),
+                name: element.name,
+                root: root as i64,
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+        Rect {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn a_vm_screen_is_fitted_and_centred_in_its_window() {
+        // A 1920×1080 VM shown in a 1000×700 area: 1000×563, 68 px down from the area's top.
+        let map = Mapping::fit(rect(0, 0, 1920, 1080), rect(100, 200, 1100, 900));
+        assert_eq!(map.host, rect(100, 268, 1100, 831));
+        assert_eq!(map.point_to_host(0, 0), (100, 268));
+        assert_eq!(map.point_to_host(1920, 1080), (1100, 831));
+        assert_eq!(map.to_host(rect(960, 540, 1056, 594)).left, 600);
+        // And back, within a pixel.
+        let (x, y) = map.point_to_guest(600, 550);
+        let (hx, hy) = map.point_to_host(x, y);
+        assert!((hx - 600).abs() <= 1 && (hy - 550).abs() <= 1);
+    }
+
+    #[test]
+    fn the_same_size_maps_one_to_one() {
+        let map = Mapping::fit(rect(0, 0, 1280, 800), rect(50, 80, 1330, 880));
+        assert_eq!(map.to_host(rect(10, 20, 30, 40)), rect(60, 100, 80, 120));
+        assert_eq!(map.point_to_guest(60, 100), (10, 20));
+    }
+
+    #[test]
+    fn messages_keep_their_shape() {
+        let request = Request::Use {
+            window: 42,
+            kind: "button".into(),
+            name: "Seven".into(),
+            rect: rect(1, 2, 3, 4),
+            text: None,
+        };
+        let json = serde_json::to_string(&request).unwrap();
+        assert!(json.starts_with(r#"{"ask":"use","window":42"#), "{json}");
+        let back: Request = serde_json::from_str(&json).unwrap();
+        assert!(matches!(back, Request::Use { window: 42, .. }));
+        let reply: Reply = serde_json::from_str(r#"{"reply":"failed","why":"no"}"#).unwrap();
+        assert!(matches!(reply, Reply::Failed { .. }));
+    }
+
+    #[test]
+    fn the_service_id_is_written_as_the_registry_wants_it() {
+        assert_eq!(guid_text(&SERVICE), "137aa761-b6fc-45a7-94dc-631c8d7c486e");
+    }
+
+    /// A guest and a host on this PC's own partition. Skipped where Hyper-V is off (CI runners).
+    #[test]
+    fn a_guest_answers_over_a_hyper_v_socket() {
+        let Ok(listener) = Socket::listen(HV_GUID_LOOPBACK) else {
+            eprintln!("no Hyper-V sockets here: skipped");
+            return;
+        };
+        let guest = std::thread::spawn(|| {
+            let mut socket = Socket::connect(HV_GUID_LOOPBACK).unwrap();
+            socket
+                .send(&Reply::Hello {
+                    protocol: PROTOCOL,
+                    computer: "TEST".into(),
+                })
+                .unwrap();
+            let request: Request = socket.receive().unwrap();
+            assert!(matches!(request, Request::Where { window: 7 }));
+            socket
+                .send(&Reply::Where {
+                    rect: Some(rect(0, 0, 10, 10)),
+                })
+                .unwrap();
+        });
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.set_timeout(Duration::from_secs(5));
+        assert!(matches!(
+            socket.receive::<Reply>().unwrap(),
+            Reply::Hello {
+                protocol: PROTOCOL,
+                ..
+            }
+        ));
+        socket.send(&Request::Where { window: 7 }).unwrap();
+        assert!(matches!(
+            socket.receive::<Reply>().unwrap(),
+            Reply::Where { rect: Some(_) }
+        ));
+        guest.join().unwrap();
+    }
+}

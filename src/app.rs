@@ -52,7 +52,7 @@ use crate::overlay::{self, Overlay, Remote};
 use crate::strings::{self, Strings};
 use crate::uia::{self, ForegroundWindow, Rect};
 use crate::voice::{Assistant, CLICK_WINDOW, Flags, Mode, Outcome, Phase};
-use crate::{autostart, icon, wake};
+use crate::{autostart, guest, icon, wake};
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_PHASE: u32 = WM_APP + 2;
@@ -1036,6 +1036,13 @@ fn work(
     assistant.resident = true;
     assistant.gate = Arc::new(AppGate);
     assistant.wake = Some(wake);
+    // The guest agents in VMs connect here; read when a VM's window is in front.
+    if assistant.config.vm.enabled {
+        match guest::Hub::start(guest::loopback()) {
+            Ok(hub) => assistant.vms = Some(Arc::new(hub)),
+            Err(e) => warn!("VMs are off: {e:#}"),
+        }
+    }
 
     loop {
         let job = match jobs.recv_timeout(Duration::from_secs(20)) {

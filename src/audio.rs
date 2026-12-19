@@ -73,7 +73,6 @@ impl Recorder {
         let config = supported.config();
         let buffer = Arc::new(Mutex::new(Vec::with_capacity(rate as usize * 20)));
         let sink = buffer.clone();
-        let on_error = |e| log::warn!("microphone: {e}");
         let stream = match supported.sample_format() {
             cpal::SampleFormat::F32 => device.build_input_stream(
                 config,
@@ -137,6 +136,29 @@ impl Recorder {
 }
 
 /// The names of the microphones, the default one first.
+/// How often the microphone's stream errors are written to the log.
+const MIC_ERROR_EVERY: Duration = Duration::from_secs(60);
+
+/// When a microphone error was last logged, and how many came since.
+static MIC_ERRORS: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
+
+/// The microphone's stream errors, at most one line a minute. Some USB microphones report an
+/// underrun on every buffer while recording fine, and the log would hold nothing else.
+fn on_error(e: cpal::Error) {
+    let mut last = MIC_ERRORS.lock().unwrap_or_else(|p| p.into_inner());
+    let now = Instant::now();
+    match last.as_mut() {
+        Some((at, quiet)) if now.duration_since(*at) < MIC_ERROR_EVERY => *quiet += 1,
+        _ => {
+            match last.map_or(0, |(_, quiet)| quiet) {
+                0 => log::warn!("microphone: {e}"),
+                quiet => log::warn!("microphone: {e} (and {quiet} more since the last one logged)"),
+            }
+            *last = Some((now, 0));
+        }
+    }
+}
+
 pub fn microphones() -> Result<Vec<String>> {
     let host = cpal::default_host();
     let name = |d: &cpal::Device| d.description().ok().map(|d| d.name().to_string());

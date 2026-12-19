@@ -634,7 +634,7 @@ pub fn step_prompt(
          is already open, and the next steps happen in it; \"open\" starts the app named in `text` as the Start menu calls it (\"File Explorer\", \
          \"Settings\", \"Notepad\"), when the task needs an app that is not open yet, and the next \
          steps happen in its window; \"done\" when the list shows the task is finished; \"stop\" \
-         when it cannot be done. `name` is the element's name for \"click\", \"type\" and \"drag\" \
+         when it cannot be done. `name` is the element's name alone (without its kind or quotes) for \"click\", \"type\" and \"drag\" \
          (and may be one for \"scroll\"), the window for \"switch\", otherwise null. \
          {BEHIND_A_MENU_LIST} Write `reply` first, in {}: for a step, a few words on what you do \
          now; for \"done\" or \"stop\", the result or the reason.",

@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use log::info;
+use log::{info, warn};
 
 use crate::agent::{self, DoneStep, Ending, Gate, NoGate, Task};
 use crate::audio::{self, Recorder, Vad, Voice};
@@ -34,7 +34,7 @@ use crate::strings;
 use crate::teach::{self, Question, Sight};
 use crate::uia::{ForegroundWindow, Rect, UiElement};
 use crate::wake;
-use crate::{guest, screen};
+use crate::{guest, screen, tts};
 
 /// Silence after speech that ends the request.
 const END_SILENCE: Duration = Duration::from_millis(900);
@@ -184,6 +184,8 @@ pub struct Assistant {
     pub vms: Option<Arc<guest::Hub>>,
     overlay: Option<Overlay>,
     last: Option<Last>,
+    /// Says the answers out loud, on a thread of its own.
+    speaker: tts::Speaker,
 }
 
 /// The model picked in the tray menu, or the first one.
@@ -212,6 +214,7 @@ impl Assistant {
             vms: None,
             overlay,
             last: None,
+            speaker: tts::Speaker::new(),
         }
     }
 
@@ -255,6 +258,7 @@ impl Assistant {
         phase: &dyn Fn(Phase),
         mode: Mode,
     ) -> Result<Outcome> {
+        tts::stop();
         let anchor = Some(window.rect);
         let started = Stamp::now();
         let host_private = self.is_private(&window);
@@ -280,6 +284,7 @@ impl Assistant {
         window: ForegroundWindow,
         flags: &Flags,
     ) -> Result<Outcome> {
+        tts::stop();
         let anchor = Some(window.rect);
         let result = match self.see(window) {
             Ok(window) if self.blocked(&window) => Ok(Outcome::Blocked),
@@ -298,6 +303,7 @@ impl Assistant {
         window: ForegroundWindow,
         flags: &Flags,
     ) -> Result<Outcome> {
+        tts::stop();
         let anchor = Some(window.rect);
         let result = match self.see(window) {
             Ok(window) if self.blocked(&window) => Ok(Outcome::Blocked),
@@ -580,8 +586,14 @@ impl Assistant {
         );
         let anchor = screen::current(&job.window).map(|w| w.rect).or(anchor);
         match &ending {
-            Ending::Done(reply) => self.show(Status::Answer, reply, anchor),
-            Ending::Stopped(why) => self.show(Status::Error, why, anchor),
+            Ending::Done(reply) => {
+                self.show(Status::Answer, reply, anchor);
+                self.say(reply, lang);
+            }
+            Ending::Stopped(why) => {
+                self.show(Status::Error, why, anchor);
+                self.say(why, lang);
+            }
             Ending::Cancelled => self.hide(),
         }
         if matches!(ending, Ending::Done(_)) && self.config.learn {
@@ -694,6 +706,7 @@ impl Assistant {
             }
             o.status(Status::Answer, &found.answer.reply, anchor);
         }
+        self.say(&found.answer.reply, lang);
         self.last = found.element.clone().map(|element| Last {
             request: request.to_string(),
             lang,
@@ -857,8 +870,33 @@ impl Assistant {
         }
         self.servers.whisper.start()?;
         self.servers.llama.start()?;
+        if self.speaks()
+            && let Some(kokoro) = &mut self.servers.kokoro
+            && let Err(e) = kokoro.start()
+        {
+            warn!("the Kokoro voice did not start: {e:#}");
+        }
         self.servers.touch();
         Ok(())
+    }
+
+    /// Whether answers are said out loud: on in the settings, and not turned off in the menu.
+    fn speaks(&self) -> bool {
+        self.config.voice.speak && !State::load().speak_off
+    }
+
+    /// Says a reply out loud, when answers are spoken.
+    fn say(&self, text: &str, lang: Language) {
+        if !self.speaks() {
+            return;
+        }
+        let kokoro = self
+            .servers
+            .kokoro
+            .as_ref()
+            .map(|k| k.base_url())
+            .unwrap_or_default();
+        self.speaker.say(text, lang, &self.config.voice, kokoro);
     }
 
     /// Records until the request is over. `None`: cancelled, or nothing was said. After a heard

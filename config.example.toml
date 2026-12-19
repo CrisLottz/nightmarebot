@@ -78,6 +78,24 @@ words = ["wayfinder"]
 [vm]
 enabled = false
 
+# Saying the answers out loud. The icon's menu turns it off and on.
+# engine = "windows": the voices installed in Windows (Settings → Time & language → Speech): nothing
+#   to set up; a language with no voice installed stays silent.
+# engine = "kokoro": Kokoro-82M, a small neural voice that sounds far more natural, in English and
+#   Spanish. It needs a Python with kokoro-onnx (pip install kokoro-onnx; add onnxruntime-directml
+#   for the GPU) and the folder with kokoro-v1.0.onnx and voices-v1.0.bin.
+# english / spanish: part of a Windows voice's name ("Zira"), or a Kokoro voice ("af_heart",
+#   "am_michael", "ef_dora", "em_alex"). Empty: the first Windows voice for the language, or
+#   af_heart / ef_dora.
+[voice]
+speak = false
+engine = "windows"
+english = ""
+spanish = ""
+speed = 1.0
+# python = 'C:\path\to\venv\Scripts\python.exe'
+# kokoro_models = 'C:\path\to\kokoro'
+
 # The session log. Every request goes to %LOCALAPPDATA%\wayfinder\journal\; with `dir` set, a digest
 # of each session is also added to a monthly Markdown note there (an Obsidian vault folder, say).
 [journal]

@@ -40,6 +40,7 @@ pub struct Strings {
     pub listen_for: &'static str,
     pub wake_failed: &'static str,
     pub no_guest: &'static str,
+    pub speak_answers: &'static str,
     // The journal's digest.
     pub requests: &'static str,
     pub request_one: &'static str,
@@ -96,6 +97,7 @@ pub static EN: Strings = Strings {
     listen_for: "Listen for",
     wake_failed: "The wake word is off",
     no_guest: "This VM has no Wayfinder agent: run wayfinder-guest.exe inside it",
+    speak_answers: "Say the answers out loud",
     requests: "requests",
     request_one: "request",
     answered: "answered",
@@ -151,6 +153,7 @@ pub static ES: Strings = Strings {
     listen_for: "Escuchar",
     wake_failed: "La palabra de activación está apagada",
     no_guest: "Esta VM no tiene el agente de Wayfinder: abre wayfinder-guest.exe dentro de ella",
+    speak_answers: "Decir las respuestas en voz alta",
     requests: "peticiones",
     request_one: "petición",
     answered: "respondidas",

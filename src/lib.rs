@@ -26,6 +26,7 @@ pub mod speech;
 pub mod strings;
 pub mod teach;
 pub mod text;
+pub mod tts;
 pub mod uia;
 pub mod voice;
 pub mod wake;

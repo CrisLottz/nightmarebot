@@ -7,15 +7,15 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use log::info;
 use serde::Deserialize;
-use wayfinder::brain::{Brain, guess_language};
+use wayfinder::brain::{Brain, Language, guess_language};
 use wayfinder::config::{self, Config};
 use wayfinder::lessons::Lessons;
 use wayfinder::overlay::{self, Mark, Overlay};
-use wayfinder::servers::Servers;
+use wayfinder::servers::{Server, Servers};
 use wayfinder::teach::{self, Sight};
 use wayfinder::uia::{self, Rect};
 use wayfinder::voice::{self, Assistant, Flags, Mode, Outcome, Phase};
-use wayfinder::{audio, capture, guest, wake};
+use wayfinder::{audio, capture, guest, tts, wake};
 
 const USAGE: &str = "\
 wayfinder-cli — Wayfinder from a terminal (the resident app is wayfinder.exe)
@@ -36,6 +36,8 @@ Usage:
   wayfinder-cli wake test <file.wav>…   score recordings with the wake words: where each is heard
   wayfinder-cli wake record <name>      record your voice for a wake word, to train it with
                                         train/wake.py (it stays on this computer)
+  wayfinder-cli say \"<sentence>\"        say it with the voice in the settings ([voice]); --out <file.wav> saves it
+  wayfinder-cli voices                  list the voices installed in Windows
   wayfinder-cli vm status               wait for the Wayfinder agent in each VM and show what it sees
   wayfinder-cli vm register             let this PC's VMs reach Wayfinder (once, as administrator)
 
@@ -75,6 +77,7 @@ struct Args {
     visible_to_capture: bool,
     sight: Sight,
     times: usize,
+    out: Option<PathBuf>,
 }
 
 fn parse_args(raw: Vec<String>) -> Result<Args> {
@@ -88,6 +91,7 @@ fn parse_args(raw: Vec<String>) -> Result<Args> {
         visible_to_capture: false,
         sight: Sight::Auto,
         times: 1,
+        out: None,
     };
     let mut iter = raw.into_iter();
     while let Some(arg) = iter.next() {
@@ -103,6 +107,7 @@ fn parse_args(raw: Vec<String>) -> Result<Args> {
             "--screenshot" => args.sight = Sight::Screenshot,
             "--times" => args.times = iter.next().context("--times needs a number")?.parse()?,
             "--no-overlay" => args.overlay = false,
+            "--out" => args.out = Some(iter.next().context("--out needs a file")?.into()),
             "--visible-to-capture" => args.visible_to_capture = true,
             "-h" | "--help" => args.command = "help".into(),
             _ if args.command.is_empty() => args.command = arg,
@@ -207,6 +212,22 @@ fn run(raw: Vec<String>) -> Result<()> {
                 }
                 _ => bail!("wake needs listen, test or record\n\n{USAGE}"),
             }
+        }
+        "say" => {
+            let text = args.positional.join(" ");
+            if text.trim().is_empty() {
+                bail!("say needs a sentence, for example: wayfinder-cli say \"the History tab\"");
+            }
+            cmd_say(&Config::load(&config_path)?, &text, args.out.as_deref())
+        }
+        "voices" => {
+            for (name, language) in tts::windows_voices()? {
+                println!("{name}  ({language})");
+            }
+            println!(
+                "\nKokoro's voices are named in its documentation: af_heart, am_michael, ef_dora, em_alex…"
+            );
+            Ok(())
         }
         "vm" => match args.positional.first().map(String::as_str) {
             Some("status") => cmd_vm_status(),
@@ -316,6 +337,43 @@ fn wait_for_guest(assistant: &Assistant, window: &uia::ForegroundWindow) {
         info!("waiting for the Wayfinder agent in the VM");
         hub.wait(Duration::from_secs(6));
     }
+}
+
+fn cmd_say(config: &Config, text: &str, out: Option<&std::path::Path>) -> Result<()> {
+    let lang = guess_language(text);
+    let c = &config.voice;
+    let text = tts::speakable(text);
+    let voice = match lang {
+        Language::English => &c.english,
+        Language::Spanish => &c.spanish,
+    };
+    let started = Instant::now();
+    let wav = if c.engine.eq_ignore_ascii_case("kokoro") {
+        let mut speaking = config.clone();
+        speaking.voice.speak = true;
+        let mut server = Server::kokoro(&speaking)
+            .context("the Kokoro voice needs python and kokoro_models in [voice]")?;
+        server.ensure_running()?;
+        info!("Kokoro loaded in {} ms", started.elapsed().as_millis());
+        let made = Instant::now();
+        let wav = tts::kokoro_wav(&server.base_url(), &text, lang, voice, c.speed)?;
+        info!("said in {} ms", made.elapsed().as_millis());
+        wav
+    } else {
+        tts::windows_wav(&text, lang, voice, c.speed)?
+            .with_context(|| format!("Windows has no {lang:?} voice installed"))?
+    };
+    println!(
+        "{} voice, {lang:?}: {} KB in {} ms",
+        c.engine,
+        wav.len() / 1024,
+        started.elapsed().as_millis()
+    );
+    match out {
+        Some(path) => std::fs::write(path, &wav)?,
+        None => tts::play_and_wait(&wav),
+    }
+    Ok(())
 }
 
 fn cmd_vm_status() -> Result<()> {

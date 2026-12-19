@@ -54,6 +54,54 @@ pub struct Config {
     pub wake: WakeConfig,
     /// Reading and using the windows inside Hyper-V VMs.
     pub vm: VmConfig,
+    /// Saying the answers out loud.
+    pub voice: VoiceConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoiceConfig {
+    /// Say the answers out loud as well as showing them. The icon's menu turns it off and on.
+    pub speak: bool,
+    /// `windows` (the voices installed in Windows) or `kokoro` (Kokoro-82M, through Python).
+    pub engine: String,
+    /// The voice for English answers: part of a Windows voice's name ("Zira"), or a Kokoro voice
+    /// ("af_heart"). Empty: the first Windows voice for the language, or Kokoro's default.
+    pub english: String,
+    /// The same for Spanish answers ("Helena", "ef_dora").
+    pub spanish: String,
+    /// 1.0 is the voice's own pace.
+    pub speed: f32,
+    /// Kokoro: a Python that has kokoro-onnx (`pip install kokoro-onnx`).
+    pub python: PathBuf,
+    /// Kokoro: the folder with `kokoro-v1.0.onnx` and `voices-v1.0.bin`.
+    pub kokoro_models: PathBuf,
+    /// Kokoro: the local port of its server.
+    pub port: u16,
+    /// Kokoro: CPU threads (its server runs at low priority).
+    pub threads: u32,
+}
+
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        Self {
+            speak: false,
+            engine: "windows".into(),
+            english: String::new(),
+            spanish: String::new(),
+            speed: 1.0,
+            python: PathBuf::new(),
+            kokoro_models: PathBuf::new(),
+            port: 8233,
+            threads: 2,
+        }
+    }
+}
+
+impl VoiceConfig {
+    pub fn uses_kokoro(&self) -> bool {
+        self.speak && self.engine.eq_ignore_ascii_case("kokoro")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -180,6 +228,7 @@ impl Default for Config {
             journal: JournalConfig::default(),
             wake: WakeConfig::default(),
             vm: VmConfig::default(),
+            voice: VoiceConfig::default(),
         }
     }
 }
@@ -312,6 +361,8 @@ pub struct State {
     pub model: String,
     /// The wake word was turned off in the menu (it is on whenever the settings enable it).
     pub wake_off: bool,
+    /// Spoken answers were turned off in the menu.
+    pub speak_off: bool,
 }
 
 impl State {

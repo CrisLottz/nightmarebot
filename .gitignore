@@ -1,0 +1,7 @@
+/target
+*.gguf
+*.bin
+*.onnx
+*.wav
+/config.toml
+/scratch

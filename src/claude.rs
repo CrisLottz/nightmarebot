@@ -27,6 +27,9 @@ use windows::Win32::Security::Credentials::{
     CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW,
     CredWriteW,
 };
+use windows::Win32::System::Console::{
+    CONSOLE_MODE, ENABLE_ECHO_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
+};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard,
 };
@@ -73,7 +76,7 @@ impl Claude {
             Some(key) => anthropic::Client::new(key)?,
             None => anthropic::Client::from_env().map_err(|_| {
                 anyhow!(
-                    "there is no Claude API key: copy it and run `wayfinder-cli cloud key` \
+                    "there is no Claude API key: run `wayfinder-cli cloud key` and paste it \
                      (or set ANTHROPIC_API_KEY)"
                 )
             })?,
@@ -304,12 +307,18 @@ pub fn stored_key() -> Option<String> {
     }
 }
 
+/// Whether the text, without the spaces around it, has the shape of an Anthropic API key.
+pub fn looks_like_key(text: &str) -> bool {
+    let key = text.trim();
+    key.starts_with("sk-ant-") && !key.chars().any(char::is_whitespace) && key.len() >= 40
+}
+
 /// Saves the API key in the Windows Credential Manager, for this Windows user only.
 pub fn store_key(key: &str) -> Result<()> {
-    let key = key.trim();
-    if !key.starts_with("sk-ant-") || key.chars().any(char::is_whitespace) || key.len() < 40 {
+    if !looks_like_key(key) {
         bail!("that does not look like an Anthropic API key (they start with sk-ant-)");
     }
+    let key = key.trim();
     let target = HSTRING::from(CREDENTIAL);
     let user = HSTRING::from("wayfinder");
     let mut blob = key.as_bytes().to_vec();
@@ -332,17 +341,16 @@ pub fn forget_key() -> bool {
     unsafe { CredDeleteW(&target, CRED_TYPE_GENERIC, None) }.is_ok()
 }
 
-/// The text on the clipboard, which is then emptied (for the API key, so it does not linger).
-pub fn take_clipboard_text() -> Result<String> {
+/// The API key on the clipboard, if that is what it holds; the clipboard is then emptied so the
+/// key does not linger. Anything else is left where it was.
+pub fn take_key_from_clipboard() -> Option<String> {
     unsafe {
-        OpenClipboard(None).context("opening the clipboard")?;
-        let text = (|| -> Result<String> {
-            let handle = GetClipboardData(CF_UNICODETEXT.0 as u32)
-                .context("the clipboard has no text: copy the key first")?;
-            let global = HGLOBAL(handle.0);
+        OpenClipboard(None).ok()?;
+        let text = (|| {
+            let global = HGLOBAL(GetClipboardData(CF_UNICODETEXT.0 as u32).ok()?.0);
             let pointer = GlobalLock(global) as *const u16;
             if pointer.is_null() {
-                bail!("could not read the clipboard");
+                return None;
             }
             let mut len = 0;
             while *pointer.add(len) != 0 {
@@ -350,14 +358,35 @@ pub fn take_clipboard_text() -> Result<String> {
             }
             let text = String::from_utf16_lossy(std::slice::from_raw_parts(pointer, len));
             let _ = GlobalUnlock(global);
-            Ok(text)
-        })();
-        if text.is_ok() {
+            Some(text)
+        })()
+        .filter(|text| looks_like_key(text));
+        if text.is_some() {
             let _ = EmptyClipboard();
         }
         let _ = CloseClipboard();
-        text
+        text.map(|key| key.trim().to_string())
     }
+}
+
+/// One line typed or pasted in the console without showing it on screen, for the API key.
+pub fn read_hidden_line() -> Result<String> {
+    let mut line = String::new();
+    unsafe {
+        let input = GetStdHandle(STD_INPUT_HANDLE)?;
+        let mut mode = CONSOLE_MODE::default();
+        let console = GetConsoleMode(input, &mut mode).is_ok();
+        if console {
+            SetConsoleMode(input, CONSOLE_MODE(mode.0 & !ENABLE_ECHO_INPUT.0))?;
+        }
+        let read = std::io::stdin().read_line(&mut line);
+        if console {
+            let _ = SetConsoleMode(input, mode);
+        }
+        read.context("reading the key")?;
+    }
+    eprintln!();
+    Ok(line.trim().to_string())
 }
 
 #[cfg(test)]
@@ -426,5 +455,9 @@ mod tests {
     fn keys_are_checked_before_saving() {
         assert!(store_key("not a key").is_err());
         assert!(store_key("sk-ant-short").is_err());
+        let fake = format!("sk-ant-test-{}", "x".repeat(40));
+        assert!(looks_like_key(&format!("  {fake}\r\n")));
+        assert!(!looks_like_key(&format!("{fake} and more")));
+        assert!(!looks_like_key("wayfinder-cli cloud key"));
     }
 }

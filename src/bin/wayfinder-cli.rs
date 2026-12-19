@@ -40,8 +40,8 @@ Usage:
   wayfinder-cli voices                  list the voices installed in Windows
   wayfinder-cli vm status               wait for the Wayfinder agent in each VM and show what it sees
   wayfinder-cli vm register             let this PC's VMs reach Wayfinder (once, as administrator)
-  wayfinder-cli cloud key               save the Anthropic API key you copied (read from the
-                                        clipboard, which is then emptied) in the Credential Manager
+  wayfinder-cli cloud key               save the Anthropic API key in the Credential Manager: paste
+                                        it when asked (it is not shown), or copy it first
   wayfinder-cli cloud status            the key, the Claude models and what they cost this month
   wayfinder-cli cloud test              one short question to the Claude model, to check the key
   wayfinder-cli cloud forget            delete the saved key
@@ -127,6 +127,14 @@ fn parse_args(raw: Vec<String>) -> Result<Args> {
 }
 
 fn run(raw: Vec<String>) -> Result<()> {
+    // Never echo a key back: an error message would put it on screen a second time.
+    if raw.iter().any(|arg| arg.contains("sk-ant-")) {
+        bail!(
+            "that looks like an Anthropic API key: never put it on the command line, where the \
+             shell's history keeps it in plain text. Run `wayfinder-cli cloud key` and paste it when \
+             asked, and delete that line from the history (or the key, in the Claude Console)."
+        );
+    }
     let args = parse_args(raw)?;
     let config_path = match &args.config {
         Some(p) => p.clone(),
@@ -255,11 +263,23 @@ fn run(raw: Vec<String>) -> Result<()> {
             let config = Config::load(&config_path)?;
             match args.positional.first().map(String::as_str) {
                 Some("key") => {
-                    claude::store_key(&claude::take_clipboard_text()?)?;
+                    let (key, from_clipboard) = match claude::take_key_from_clipboard() {
+                        Some(key) => (key, true),
+                        None => {
+                            eprint!("Paste the API key (it is not shown) and press Enter: ");
+                            (claude::read_hidden_line()?, false)
+                        }
+                    };
+                    claude::store_key(&key)?;
                     println!(
                         "Saved in the Windows Credential Manager as \"{}\" (only your Windows user \
-                         can read it). The clipboard was emptied.",
-                        claude::CREDENTIAL
+                         can read it).{}",
+                        claude::CREDENTIAL,
+                        if from_clipboard {
+                            " The clipboard was emptied."
+                        } else {
+                            ""
+                        }
                     );
                     Ok(())
                 }
@@ -422,7 +442,7 @@ fn cmd_cloud_status(config: &Config) -> Result<()> {
     } else if std::env::var_os("ANTHROPIC_API_KEY").is_some() {
         "from ANTHROPIC_API_KEY".to_string()
     } else {
-        "none: copy it and run `wayfinder-cli cloud key`".to_string()
+        "none: run `wayfinder-cli cloud key` and paste it".to_string()
     };
     println!("API key: {key}");
     let models: Vec<_> = config

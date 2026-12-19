@@ -164,7 +164,7 @@ claude = "claude-haiku-5-5"
 monthly_limit_usd = 4.5
 ```
 
-- **The key** stays in the Windows Credential Manager: copy it from the Claude Console and run `wayfinder-cli cloud key`, which reads it from the clipboard and empties the clipboard. It is never written to the settings file. `ANTHROPIC_API_KEY` works too.
+- **The key** stays in the Windows Credential Manager: run `wayfinder-cli cloud key` and paste it when asked (it is not shown), or copy it from the Claude Console first and the command takes it from the clipboard and empties the clipboard. Never put it on the command line, where the shell's history keeps it; Wayfinder refuses it there and never writes it to the settings file. `ANTHROPIC_API_KEY` works too.
 - **What is sent**: your request, the window's title and its list of controls (names, kinds and the text in them) and, when that list is not enough, a screenshot of the window. The wake word, Whisper and the voice stay on your PC.
 - **Private windows never go to Claude.** A window in `private` is answered by the first local model in the list, which loads only then; with no local model, Wayfinder says so and does nothing.
 - **What it costs**: Wayfinder adds up each answer from the token counts the API returns, in `%LOCALAPPDATA%\wayfinder\claude_spend.json`, and stops asking Claude for the month at `monthly_limit_usd`. With Claude Haiku 5.5 (US$0.10 / US$0.50 per million tokens in and out) a question is about US$0.0005: a few dollars a month of daily use. A prepaid balance with auto-reload turned off is the limit that cannot be passed. `wayfinder-cli cloud status` shows the month so far; `wayfinder-cli cloud test` asks one short question.

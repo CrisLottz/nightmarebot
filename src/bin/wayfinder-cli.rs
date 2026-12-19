@@ -9,6 +9,7 @@ use log::info;
 use serde::Deserialize;
 use wayfinder::brain::{Brain, guess_language};
 use wayfinder::config::{self, Config};
+use wayfinder::lessons::Lessons;
 use wayfinder::overlay::{self, Mark, Overlay};
 use wayfinder::servers::Servers;
 use wayfinder::teach::{self, Sight};
@@ -26,6 +27,8 @@ Usage:
   wayfinder-cli uia                     list the foreground window's accessibility elements
   wayfinder-cli snap <file.png>         save a screenshot of the foreground window
   wayfinder-cli mics                    list the microphones (for `microphone` in the settings)
+  wayfinder-cli lessons                 list what Wayfinder learned from your clicks and corrections
+  wayfinder-cli forget                  delete everything it learned
   wayfinder-cli servers                 start the model servers, wait for Enter, stop them
 
 Options:
@@ -35,9 +38,11 @@ Options:
   --no-overlay     answer in the terminal only, without drawing on screen
   --visible-to-capture
                    let screenshots and screen recordings see the overlay (for recording demos)
+  --times N        listen: take N requests in a row (a correction needs the request before it)
   --config <path>  settings file (default %APPDATA%\\wayfinder\\config.toml)
 
-`listen` plays the WAV file in WAYFINDER_FAKE_MIC instead of the microphone when it is set.
+`listen` plays the WAV file in WAYFINDER_FAKE_MIC instead of the microphone when it is set
+(several, separated by `;`, one per request).
 ";
 
 fn main() {
@@ -60,6 +65,7 @@ struct Args {
     overlay: bool,
     visible_to_capture: bool,
     sight: Sight,
+    times: usize,
 }
 
 fn parse_args(raw: Vec<String>) -> Result<Args> {
@@ -72,6 +78,7 @@ fn parse_args(raw: Vec<String>) -> Result<Args> {
         overlay: true,
         visible_to_capture: false,
         sight: Sight::Auto,
+        times: 1,
     };
     let mut iter = raw.into_iter();
     while let Some(arg) = iter.next() {
@@ -85,6 +92,7 @@ fn parse_args(raw: Vec<String>) -> Result<Args> {
                 args.window = Some(iter.next().context("--window needs part of a title")?)
             }
             "--screenshot" => args.sight = Sight::Screenshot,
+            "--times" => args.times = iter.next().context("--times needs a number")?.parse()?,
             "--no-overlay" => args.overlay = false,
             "--visible-to-capture" => args.visible_to_capture = true,
             "-h" | "--help" => args.command = "help".into(),
@@ -131,6 +139,27 @@ fn run(raw: Vec<String>) -> Result<()> {
             Ok(())
         }
         "servers" => cmd_servers(&Config::load(&config_path)?),
+        "lessons" => {
+            let lessons = Lessons::load();
+            if lessons.items.is_empty() {
+                println!("Nothing learned yet ({}).", Lessons::path()?.display());
+            }
+            for l in &lessons.items {
+                println!(
+                    "{:<22} «{}» → {} \"{}\"   {:?} ×{}  (last {})",
+                    l.app, l.request, l.kind, l.name, l.how, l.hits, l.last
+                );
+            }
+            Ok(())
+        }
+        "forget" => {
+            let path = Lessons::path()?;
+            if path.exists() {
+                std::fs::remove_file(&path)?;
+            }
+            println!("Forgot everything it learned ({}).", path.display());
+            Ok(())
+        }
         "" | "help" => {
             print!("{USAGE}");
             Ok(())
@@ -223,38 +252,53 @@ fn cmd_ask(config_path: PathBuf, request: &str, args: &Args) -> Result<()> {
 
 fn cmd_listen(config_path: PathBuf, args: &Args) -> Result<()> {
     let mut assistant = assistant(config_path, args)?;
-    let window = target(args)?;
     let phase = |p: Phase| {
         if p != Phase::Idle {
             info!("{p:?}");
         }
     };
+    for turn in 1..args.times.max(1) {
+        let window = target(args)?;
+        let outcome = assistant.ask(window, &Flags::default(), &phase);
+        print_outcome(&outcome);
+        info!("request {turn} done; next one in 2 s");
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    let window = target(args)?;
     let outcome = assistant.ask(window, &Flags::default(), &phase);
     report(outcome, assistant)
 }
 
-fn report(outcome: Result<Outcome>, mut assistant: Assistant) -> Result<()> {
-    let overlay = assistant.take_overlay();
-    let result = match outcome {
+fn print_outcome(outcome: &Result<Outcome>) {
+    match outcome {
         Ok(Outcome::Answered {
             request,
             reply,
             label,
             place,
             took,
+            from_memory,
+            correction,
             ..
-        }) => {
-            println!(
-                "\nrequest: {request}\n{reply}\n  label: {label}\n  where: {place}\n  total: {} ms",
-                took.as_millis()
-            );
-            Ok(())
-        }
-        Ok(other) => {
-            println!("\n{other:?}");
-            Ok(())
-        }
+        }) => println!(
+            "\nrequest: {request}{}{}\n{reply}\n  label: {label}\n  where: {place}\n  total: {} ms",
+            if *correction { "  (correction)" } else { "" },
+            if *from_memory { "  (from memory)" } else { "" },
+            took.as_millis()
+        ),
+        Ok(other) => println!("\n{other:?}"),
+        Err(e) => eprintln!("error: {e:#}"),
+    }
+}
+
+fn report(outcome: Result<Outcome>, mut assistant: Assistant) -> Result<()> {
+    let overlay = assistant.take_overlay();
+    let result = match outcome {
         Err(e) => Err(e),
+        ok => {
+            print_outcome(&ok);
+            Ok(())
+        }
     };
     if let Some(o) = overlay {
         o.finish();
@@ -321,14 +365,10 @@ fn cmd_bench(config: &Config, file: &str, sight: Sight) -> Result<()> {
             bail!("no element in \"{}\" is named {:?}", window.title, q.answer);
         }
         let started = Instant::now();
-        let found = teach::find(
-            &brain,
-            config,
-            &q.ask,
-            guess_language(&q.ask),
-            window,
-            sight,
-        )?;
+        let mut question = teach::Question::new(&q.ask, guess_language(&q.ask));
+        question.sight = sight;
+        let found = teach::find(&brain, config, &question, window, &mut || Ok(true))?
+            .context("cancelled")?;
         let ms = started.elapsed().as_millis();
         total_ms += ms;
         let ok = found.mark.as_ref().is_some_and(|m| is_right(m, &wanted));

@@ -4,7 +4,11 @@
 //! 2. Both model servers start loading, while the microphone records the request.
 //! 3. The recording ends a moment after the user stops talking (or on the hotkey again).
 //! 4. Whisper writes it down and says which language it was.
-//! 5. The model finds what the request needs, and the overlay points at it.
+//! 5. The lessons answer it from memory, or the model finds it; the overlay points at it.
+//!
+//! A request that starts with "no…" right after an answer is a correction: the previous request
+//! is asked again with the correction as a note. The user's next physical click tells whether an
+//! answer was right, and that becomes a lesson (see `lessons`).
 //!
 //! Esc cancels at any point: it sets `Flags::cancel`, which every wait here checks.
 
@@ -17,13 +21,16 @@ use log::info;
 
 use crate::audio::{self, Recorder, Vad, Voice};
 use crate::brain::{Brain, Language, guess_language};
+use crate::clock::Stamp;
 use crate::config::{Config, ModelChoice, State};
+use crate::journal::{self, Ended, Entry, Journal};
+use crate::lessons::{self, How, Lessons};
 use crate::overlay::{Overlay, Status};
 use crate::servers::Servers;
 use crate::speech;
 use crate::strings;
-use crate::teach::{self, Sight};
-use crate::uia::{ForegroundWindow, Rect};
+use crate::teach::{self, Question, Sight};
+use crate::uia::{self, ForegroundWindow, Rect, UiElement};
 
 /// Silence after speech that ends the request.
 const END_SILENCE: Duration = Duration::from_millis(900);
@@ -31,6 +38,10 @@ const END_SILENCE: Duration = Duration::from_millis(900);
 const NO_SPEECH: Duration = Duration::from_secs(6);
 /// Audio kept before the moment speech was detected, so the first syllable is not cut.
 const LEAD_IN_SECONDS: f32 = 0.3;
+/// How long after an answer "no, …" corrects it.
+const CORRECTION_WINDOW: Duration = Duration::from_secs(120);
+/// How long after an answer the user's click says whether it was right.
+pub const CLICK_WINDOW: Duration = Duration::from_secs(30);
 
 /// Set from other threads while a request runs.
 #[derive(Default)]
@@ -81,13 +92,46 @@ pub enum Outcome {
         /// Where, in words, for the log.
         place: String,
         took: Duration,
+        /// Answered from the lessons, without the model.
+        from_memory: bool,
+        /// The request corrected the previous answer.
+        correction: bool,
+        /// The element pointed at, when it came from the accessibility list.
+        target: Option<String>,
     },
     NothingHeard,
     Cancelled,
     Blocked,
 }
 
-/// The settings, the model servers and the overlay, kept between requests.
+/// The last answer that pointed at an element: what a correction or a click refers to.
+#[derive(Debug, Clone)]
+struct Last {
+    /// The request as first asked (a correction keeps the original).
+    request: String,
+    lang: Language,
+    app: String,
+    hwnd: isize,
+    private: bool,
+    element: UiElement,
+    reply: String,
+    label: String,
+    corrected: bool,
+    /// Elements the user already said were wrong for this request.
+    rejected: Vec<UiElement>,
+    at: Instant,
+    settled: bool,
+}
+
+/// The user's "no, …" about the last answer.
+struct Correction {
+    said: String,
+    /// Every element rejected for this request so far.
+    wrong: Vec<UiElement>,
+}
+
+/// The settings, the model servers, the overlay, the lessons and the journal, kept between
+/// requests.
 pub struct Assistant {
     config_path: PathBuf,
     pub config: Config,
@@ -95,7 +139,12 @@ pub struct Assistant {
     pub servers: Servers,
     /// How the model reads the window; `Screenshot` only for measuring.
     pub sight: Sight,
+    /// Keep the journal and learn from clicks: the resident app does, the terminal does not.
+    pub resident: bool,
+    pub lessons: Lessons,
+    pub journal: Journal,
     overlay: Option<Overlay>,
+    last: Option<Last>,
 }
 
 /// The model picked in the tray menu, or the first one.
@@ -109,13 +158,18 @@ impl Assistant {
     pub fn new(config_path: PathBuf, config: Config, overlay: Option<Overlay>) -> Self {
         let model = chosen_model(&config);
         let servers = Servers::new(&config, &model);
+        let journal = Journal::new(config.journal.clone());
         Self {
             config_path,
             config,
             model,
             servers,
             sight: Sight::Auto,
+            resident: false,
+            lessons: Lessons::load(),
+            journal,
             overlay,
+            last: None,
         }
     }
 
@@ -123,8 +177,8 @@ impl Assistant {
         self.overlay.as_ref()
     }
 
-    /// Reads the settings and the chosen model again, so edits apply without a restart. A server
-    /// whose program or arguments changed restarts on the next request.
+    /// Reads the settings, the chosen model and the lessons again, so edits apply without a
+    /// restart. A server whose program or arguments changed restarts on the next request.
     pub fn reload(&mut self) -> Result<()> {
         let config = Config::load(&self.config_path)?;
         let model = chosen_model(&config);
@@ -132,6 +186,8 @@ impl Assistant {
             info!("model: {}", model.name);
         }
         self.servers.reconfigure(&config, &model);
+        self.journal.set_settings(config.journal.clone());
+        self.lessons = Lessons::load();
         self.config = config;
         self.model = model;
         Ok(())
@@ -142,6 +198,13 @@ impl Assistant {
         self.overlay.take()
     }
 
+    /// Whether the last answer is still waiting for the user's click.
+    pub fn awaiting_click(&self) -> bool {
+        self.last
+            .as_ref()
+            .is_some_and(|l| !l.settled && l.at.elapsed() < CLICK_WINDOW)
+    }
+
     /// A spoken request about `window`. Errors are shown on screen as well as returned.
     pub fn ask(
         &mut self,
@@ -150,8 +213,11 @@ impl Assistant {
         phase: &dyn Fn(Phase),
     ) -> Result<Outcome> {
         let anchor = Some(window.rect);
+        let (title, process) = (window.title.clone(), window.app.clone());
+        let started = Stamp::now();
         let result = self.ask_inner(window, flags, phase);
         phase(Phase::Idle);
+        self.write_journal(&result, &title, &process, started);
         self.finish(result, flags, anchor)
     }
 
@@ -167,7 +233,7 @@ impl Assistant {
             Ok(Outcome::Blocked)
         } else {
             self.start_servers()
-                .and_then(|_| self.point(request, guess_language(request), window, flags))
+                .and_then(|_| self.point(request, guess_language(request), window, flags, None))
         };
         self.finish(result, flags, anchor)
     }
@@ -188,6 +254,63 @@ impl Assistant {
             Err(_) => self.hide(),
         }
         result
+    }
+
+    fn write_journal(&mut self, result: &Result<Outcome>, title: &str, process: &str, at: Stamp) {
+        if !self.resident {
+            return;
+        }
+        let private = self.journal.is_private(title, process);
+        let (ended, request, target, took, correction) = match result {
+            Ok(Outcome::Blocked) => return,
+            Ok(Outcome::Answered {
+                request,
+                took,
+                from_memory,
+                correction,
+                target,
+                place,
+                ..
+            }) => (
+                if *from_memory {
+                    Ended::Remembered
+                } else {
+                    Ended::Answered
+                },
+                request.clone(),
+                target.clone().unwrap_or_else(|| {
+                    // A point on a screenshot: where is not worth keeping.
+                    if place.starts_with("point") {
+                        "point".into()
+                    } else {
+                        place.clone()
+                    }
+                }),
+                took.as_millis() as u64,
+                *correction,
+            ),
+            Ok(Outcome::NothingHeard) => {
+                (Ended::NothingHeard, String::new(), String::new(), 0, false)
+            }
+            Ok(Outcome::Cancelled) => (Ended::Cancelled, String::new(), String::new(), 0, false),
+            Err(_) => (Ended::Failed, String::new(), String::new(), 0, false),
+        };
+        self.journal.record(Entry {
+            at: at.full(),
+            app: if private {
+                String::new()
+            } else {
+                app_name(process)
+            },
+            private,
+            request: if private { String::new() } else { request },
+            result: ended,
+            target: if private { String::new() } else { target },
+            took_ms: took,
+            model: self.model.name.clone(),
+            clicked: false,
+            correction,
+        });
     }
 
     fn ask_inner(
@@ -243,7 +366,25 @@ impl Assistant {
         }
         let lang =
             Language::from_whisper(&heard.language).unwrap_or_else(|| guess_language(&heard.text));
-        self.point(&heard.text, lang, window, flags)
+
+        // "No, it's in the View menu" right after an answer in the same window: ask the same
+        // request again, with what the user said, and without the elements they rejected.
+        if lessons::is_correction(&heard.text)
+            && let Some(last) = self
+                .last
+                .clone()
+                .filter(|l| l.hwnd == window.hwnd && l.at.elapsed() < CORRECTION_WINDOW)
+        {
+            info!("correction of \"{}\": {}", last.request, heard.text);
+            let mut wrong = last.rejected.clone();
+            wrong.push(last.element.clone());
+            let fix = Correction {
+                said: heard.text.clone(),
+                wrong,
+            };
+            return self.point(&last.request, last.lang, window, flags, Some(fix));
+        }
+        self.point(&heard.text, lang, window, flags, None)
     }
 
     /// Finds what `request` needs in `window` and points at it.
@@ -253,29 +394,70 @@ impl Assistant {
         lang: Language,
         window: ForegroundWindow,
         flags: &Flags,
+        fix: Option<Correction>,
     ) -> Result<Outcome> {
+        let correction = fix.is_some();
         let anchor = Some(window.rect);
         let say = strings::for_language(lang);
-        if !self.servers.llama.is_ready() {
-            self.show(
-                Status::Loading,
-                &format!("{}: {request}", say.loading),
-                anchor,
-            );
-            if !self.servers.llama.wait_ready(&flags.cancel)? {
-                return Ok(Outcome::Cancelled);
-            }
-        }
-        self.show(
-            Status::Thinking,
-            &format!("{}: {request}", say.thinking),
-            anchor,
-        );
+        let thinking = format!("{}: {request}", say.thinking);
+        let loading = format!("{}: {request}", say.loading);
+        self.show(Status::Thinking, &thinking, anchor);
         let started = Instant::now();
         let brain = Brain::new(self.servers.llama.base_url(), &self.config.name);
-        let found = teach::find(&brain, &self.config, request, lang, window, self.sight);
+        // A correction is asked with what the user just said as the request, the first request as
+        // context, and the elements they rejected left off the list. (Asked the other way round,
+        // the first request's words won and the model pointed at the same thing again.)
+        let asked = match &fix {
+            Some(f) => f.said.as_str(),
+            None => request,
+        };
+        let mut question = Question::new(asked, lang);
+        question.sight = self.sight;
+        if let Some(f) = &fix {
+            for e in &f.wrong {
+                question.exclude.push((e.kind, &e.name));
+            }
+            let wrong: Vec<String> = f
+                .wrong
+                .iter()
+                .map(|e| format!("{} \"{}\"", e.kind, e.name))
+                .collect();
+            question.notes.push(format!(
+                "The user first asked: \"{request}\". You pointed at {}, and the user says that is \
+                 wrong (it is not on the list any more).",
+                wrong.join(", then ")
+            ));
+        }
+        // A correction asks the model again rather than repeating what memory says.
+        if self.config.learn && !correction {
+            question.lessons = Some(&self.lessons);
+        }
+        let (hwnd, process, title) = (window.hwnd, window.app.clone(), window.title.clone());
+        // The model may still be loading: wait for it only if memory does not know the answer.
+        let (llama, overlay) = (&mut self.servers.llama, self.overlay.as_ref());
+        let mut waited = Duration::ZERO;
+        let mut wait_for_model = || -> Result<bool> {
+            if !llama.is_ready() {
+                let since = Instant::now();
+                if let Some(o) = overlay {
+                    o.status(Status::Loading, &loading, anchor);
+                }
+                let ready = llama.wait_ready(&flags.cancel)?;
+                waited = since.elapsed();
+                if !ready {
+                    return Ok(false);
+                }
+                if let Some(o) = overlay {
+                    o.status(Status::Thinking, &thinking, anchor);
+                }
+            }
+            Ok(true)
+        };
+        let found = teach::find(&brain, &self.config, &question, window, &mut wait_for_model);
         self.servers.touch();
-        let found = found?;
+        let Some(found) = found? else {
+            return Ok(Outcome::Cancelled);
+        };
         if flags.cancelled() {
             return Ok(Outcome::Cancelled);
         }
@@ -285,18 +467,133 @@ impl Assistant {
             }
             o.status(Status::Answer, &found.answer.reply, anchor);
         }
+        self.last = found.element.clone().map(|element| Last {
+            request: request.to_string(),
+            lang,
+            app: process.clone(),
+            hwnd,
+            private: self.journal.is_private(&title, &process),
+            element,
+            reply: found.answer.reply.clone(),
+            label: found.answer.label.clone(),
+            corrected: correction,
+            rejected: fix.as_ref().map(|f| f.wrong.clone()).unwrap_or_default(),
+            at: Instant::now(),
+            settled: false,
+        });
         Ok(Outcome::Answered {
             request: request.to_string(),
             language: lang,
+            target: found
+                .element
+                .as_ref()
+                .map(|e| journal::target(e.kind, &e.name)),
             reply: found.answer.reply,
             label: found.answer.label,
             place: found.place,
-            took: started.elapsed(),
+            // Loading the model is not part of how long the answer took.
+            took: started.elapsed().saturating_sub(waited),
+            from_memory: found.from_memory,
+            correction,
         })
+    }
+
+    /// The user's physical click at (x, y) after an answer: on the element pointed at, the answer
+    /// was right; on another control of the same window, that control may be what was meant.
+    pub fn clicked(&mut self, x: i32, y: i32) {
+        let Some(last) = self.last.as_mut() else {
+            return;
+        };
+        if last.settled || last.at.elapsed() >= CLICK_WINDOW {
+            return;
+        }
+        last.settled = true;
+        let last = last.clone();
+        if !self.config.learn {
+            return;
+        }
+        let r = last.element.rect;
+        let on_target = x >= r.left - 4 && x <= r.right + 4 && y >= r.top - 4 && y <= r.bottom + 4;
+        let (name, kind, reply, label, how) = if on_target {
+            self.journal.clicked();
+            let how = if last.corrected {
+                How::Corrected
+            } else {
+                How::Clicked
+            };
+            (
+                last.element.name.clone(),
+                last.element.kind.to_string(),
+                last.reply.clone(),
+                last.label.clone(),
+                how,
+            )
+        } else {
+            let Ok((element, root)) = uia::element_at(x, y) else {
+                return;
+            };
+            if root != last.hwnd
+                || element.name.trim().is_empty()
+                || !uia::is_control(element.control_type)
+            {
+                return;
+            }
+            // After a correction, the user's own click is the answer; otherwise it may be
+            // something else entirely, so it has to happen twice.
+            let how = if last.corrected {
+                How::Corrected
+            } else {
+                How::Observed
+            };
+            (
+                element.name.clone(),
+                uia::kind_name(element.control_type).to_string(),
+                String::new(),
+                String::new(),
+                how,
+            )
+        };
+        let lesson = self
+            .lessons
+            .learn(
+                &last.app,
+                &last.request,
+                &name,
+                &kind,
+                &reply,
+                &label,
+                how,
+                Stamp::now(),
+            )
+            .clone();
+        info!(
+            "learned ({:?}, {}×): \"{}\" → {kind} \"{name}\"",
+            lesson.how, lesson.hits, lesson.request
+        );
+        if let Err(e) = self.lessons.save() {
+            log::warn!("could not save the lessons: {e:#}");
+        }
+        // The digest lists what became an answer from memory.
+        let newly_certain = lesson.how == How::Corrected || lesson.hits == 2;
+        if newly_certain && !last.private {
+            let ui = strings::interface(&self.config.ui_language);
+            let why = match lesson.how {
+                How::Clicked => ui.how_clicked,
+                How::Corrected => ui.how_corrected,
+                How::Observed => ui.how_observed,
+            };
+            self.journal.learned(format!(
+                "{} · «{}» → {} ({why})",
+                app_name(&last.app),
+                lesson.request,
+                journal::target(&kind, &name)
+            ));
+        }
     }
 
     fn blocked(&self, window: &ForegroundWindow) -> bool {
         self.config.is_blocked(&window.title, &window.process)
+            || self.config.is_blocked(&window.title, &window.app)
     }
 
     /// Starts both servers without waiting for them; checks the paths first when they are not
@@ -363,4 +660,13 @@ impl Assistant {
             o.hide();
         }
     }
+}
+
+/// `CalculatorApp.exe` → `CalculatorApp`.
+fn app_name(process: &str) -> String {
+    process
+        .strip_suffix(".exe")
+        .or_else(|| process.strip_suffix(".EXE"))
+        .unwrap_or(process)
+        .to_string()
 }

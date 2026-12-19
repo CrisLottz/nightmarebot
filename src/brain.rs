@@ -151,9 +151,10 @@ impl Brain {
         request: &str,
         lang: Language,
         snapshot: &UiSnapshot,
+        notes: &[String],
     ) -> Result<Answer> {
         let started = Instant::now();
-        let prompt = element_prompt(request, lang, snapshot);
+        let prompt = element_prompt(request, lang, snapshot, notes);
         log::debug!("prompt:\n{prompt}");
         let schema = json!({
             "type": "object",
@@ -188,11 +189,13 @@ impl Brain {
         lang: Language,
         window_title: &str,
         png: &[u8],
+        notes: &[String],
     ) -> Result<Answer> {
         let started = Instant::now();
         let image = base64::engine::general_purpose::STANDARD.encode(png);
+        let notes = notes_block(notes);
         let prompt = format!(
-            "This is a screenshot of the window \"{window_title}\".\n\
+            "This is a screenshot of the window \"{window_title}\".\n{notes}\
              User: {request}\n\
              Point at the one thing the user should use next. {BEHIND_A_MENU_IMAGE} `point` is [x, y] in \
              thousandths of the image (0-1000 on each axis), or null if nothing visible can help. \
@@ -261,9 +264,29 @@ impl Brain {
     }
 }
 
+/// Notes for the model, one per line after a blank line; nothing without notes, so the prompt
+/// stays exactly the measured one.
+fn notes_block(notes: &[String]) -> String {
+    if notes.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("\nNotes:\n");
+    for n in notes {
+        out.push_str(&format!("- {n}\n"));
+    }
+    out
+}
+
 /// The accessibility list, one short line per element: `12 button "Settings"`. Positions are
 /// left out on purpose: they cost tokens, and Wayfinder already knows each element's rectangle.
-pub fn element_prompt(request: &str, lang: Language, snapshot: &UiSnapshot) -> String {
+/// `notes` (what was learned before, or the user's correction) go between the list and the
+/// request.
+pub fn element_prompt(
+    request: &str,
+    lang: Language,
+    snapshot: &UiSnapshot,
+    notes: &[String],
+) -> String {
     let mut out = format!(
         "Window: \"{}\" ({})\nElements (id kind \"name\"):\n",
         snapshot.window.title, snapshot.window.process
@@ -275,6 +298,7 @@ pub fn element_prompt(request: &str, lang: Language, snapshot: &UiSnapshot) -> S
             out.push_str(&format!("{} {} \"{}\"\n", e.id, e.kind, e.name));
         }
     }
+    out.push_str(&notes_block(notes));
     out.push_str(&format!(
         "\nUser: {request}\n\
          Pick the one element the user should use next. If it takes several steps, pick the first \
@@ -297,6 +321,7 @@ mod tests {
                 hwnd: 0,
                 title: "Notes".into(),
                 process: "notes.exe".into(),
+                app: "notes.exe".into(),
                 rect: Rect {
                     left: 0,
                     top: 0,
@@ -321,7 +346,7 @@ mod tests {
             total: 2,
             took_ms: 0,
         };
-        let prompt = element_prompt("¿dónde cambio el tema?", Language::Spanish, &snapshot);
+        let prompt = element_prompt("¿dónde cambio el tema?", Language::Spanish, &snapshot, &[]);
         assert!(prompt.starts_with("Window: \"Notes\" (notes.exe)\n"));
         assert!(prompt.contains("\n1 button \"Settings\"\n2 edit\n"));
         assert!(prompt.contains("User: ¿dónde cambio el tema?"));

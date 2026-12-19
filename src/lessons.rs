@@ -1,0 +1,491 @@
+//! What Wayfinder learns from the user, kept on this computer only.
+//!
+//! A lesson says "for this request, in this app, the answer is this element". It is learned when
+//! the user's own (physical) click confirms it:
+//!
+//! - **clicked**: the user clicked what Wayfinder pointed at;
+//! - **corrected**: the user said it was wrong ("no, it's in the View menu"), Wayfinder pointed
+//!   again with that correction in mind, and the user clicked the new element;
+//! - **observed**: right after an answer, the user clicked a different element of the same
+//!   window. That may be unrelated, so it only counts once it has happened twice.
+//!
+//! Lessons are used before asking the model: the same request again, in the same app, with the
+//! element still on screen, is answered from memory; a similar one gives the model a hint.
+//! Nothing is retrained: lessons are plain JSON in `%LOCALAPPDATA%\wayfinder\lessons.json`,
+//! which the user can read, edit or delete.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+
+use crate::clock::Stamp;
+use crate::config::data_dir;
+use crate::uia::UiElement;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum How {
+    Clicked,
+    Corrected,
+    Observed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Lesson {
+    /// The app's process name, as `calculatorapp.exe`.
+    pub app: String,
+    /// The request as it was said the first time.
+    pub request: String,
+    /// The request reduced to its meaningful words, for matching.
+    pub key: String,
+    /// The element: its name and kind, as UI Automation gives them.
+    pub name: String,
+    pub kind: String,
+    /// What Wayfinder said, to say it again from memory.
+    pub reply: String,
+    pub label: String,
+    pub how: How,
+    pub hits: u32,
+    pub first: String,
+    pub last: String,
+}
+
+impl Lesson {
+    /// Observed lessons need to happen twice before they are trusted.
+    pub fn trusted(&self) -> bool {
+        self.how != How::Observed || self.hits >= 2
+    }
+
+    /// The answer can come from memory without asking the model.
+    fn certain(&self) -> bool {
+        self.how == How::Corrected || self.hits >= 2
+    }
+}
+
+/// What memory says about a request.
+#[derive(Debug, PartialEq)]
+pub enum Recall<'a> {
+    Nothing,
+    /// Similar requests and their answers, to give the model as hints.
+    Hints(Vec<&'a Lesson>),
+    /// The same request with a certain answer that is on screen: no need for the model.
+    Known(&'a Lesson, &'a UiElement),
+}
+
+/// Requests at least this similar (shared meaningful words) are hinted.
+const HINT_SIMILARITY: f32 = 0.5;
+const MAX_HINTS: usize = 3;
+
+#[derive(Default)]
+pub struct Lessons {
+    path: Option<PathBuf>,
+    pub items: Vec<Lesson>,
+}
+
+impl Lessons {
+    pub fn path() -> Result<PathBuf> {
+        Ok(data_dir()?.join("lessons.json"))
+    }
+
+    /// The saved lessons; none if the file is missing or unreadable.
+    pub fn load() -> Self {
+        let path = Self::path().ok();
+        let items = path
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        Self { path, items }
+    }
+
+    pub fn save(&self) -> Result<()> {
+        if let Some(path) = &self.path {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            std::fs::write(path, serde_json::to_string_pretty(&self.items)?)?;
+        }
+        Ok(())
+    }
+
+    /// Records a lesson, or makes an existing one stronger. Returns it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn learn(
+        &mut self,
+        app: &str,
+        request: &str,
+        name: &str,
+        kind: &str,
+        reply: &str,
+        label: &str,
+        how: How,
+        now: Stamp,
+    ) -> &Lesson {
+        let app = app.to_lowercase();
+        let key = key(request);
+        let at = now.full();
+        let index = match self.items.iter().position(|l| {
+            l.app == app && l.key == key && l.kind == kind && same_name(&l.name, name)
+        }) {
+            Some(i) => {
+                let l = &mut self.items[i];
+                l.hits += 1;
+                l.last = at;
+                l.name = name.to_string();
+                // A confirmed answer outranks an observed click; a correction outranks both.
+                if how == How::Corrected || l.how == How::Observed {
+                    l.how = how;
+                }
+                if !reply.is_empty() {
+                    l.reply = reply.to_string();
+                    l.label = label.to_string();
+                }
+                i
+            }
+            None => {
+                self.items.push(Lesson {
+                    app,
+                    request: request.to_string(),
+                    key,
+                    name: name.to_string(),
+                    kind: kind.to_string(),
+                    reply: reply.to_string(),
+                    label: label.to_string(),
+                    how,
+                    hits: 1,
+                    first: at.clone(),
+                    last: at,
+                });
+                self.items.len() - 1
+            }
+        };
+        // A corrected request forgets the answers it replaced.
+        if how == How::Corrected {
+            let keep = self.items[index].clone();
+            self.items
+                .retain(|l| !(l.app == keep.app && l.key == keep.key && *l != keep));
+            return self.items.iter().find(|l| **l == keep).expect("just kept");
+        }
+        &self.items[index]
+    }
+
+    /// What memory knows about `request` in `app`, given the elements on screen now.
+    pub fn recall<'a>(&'a self, app: &str, request: &str, elements: &'a [UiElement]) -> Recall<'a> {
+        let app = app.to_lowercase();
+        let wanted = key(request);
+        let on_screen = |l: &Lesson| {
+            elements
+                .iter()
+                .find(|e| e.kind == l.kind && same_name(&e.name, &l.name))
+        };
+        let mut scored: Vec<(f32, &Lesson)> = self
+            .items
+            .iter()
+            .filter(|l| l.app == app && l.trusted())
+            .map(|l| (similarity(&l.key, &wanted), l))
+            .filter(|(s, _)| *s >= HINT_SIMILARITY)
+            .collect();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.hits.cmp(&a.1.hits)));
+        if let Some((_, best)) = scored.first()
+            && best.key == wanted
+            && best.certain()
+            && let Some(element) = on_screen(best)
+        {
+            return Recall::Known(best, element);
+        }
+        let hints: Vec<&Lesson> = scored
+            .into_iter()
+            .map(|(_, l)| l)
+            .filter(|l| on_screen(l).is_some())
+            .take(MAX_HINTS)
+            .collect();
+        if hints.is_empty() {
+            Recall::Nothing
+        } else {
+            Recall::Hints(hints)
+        }
+    }
+}
+
+/// Whether two element names are the same control. Some apps put a state before the name
+/// ("There's no history yet. History", later "History"), so the part after the last ". " counts.
+pub fn same_name(a: &str, b: &str) -> bool {
+    fn tail(s: &str) -> &str {
+        s.rsplit_once(". ")
+            .map(|(_, t)| t)
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or(s)
+            .trim()
+    }
+    a == b || (!tail(a).is_empty() && tail(a) == tail(b))
+}
+
+/// Words that carry no meaning for matching requests.
+const STOP_WORDS: &[&str] = &[
+    "a", "an", "the", "to", "of", "in", "on", "at", "for", "is", "are", "do", "does", "i", "my",
+    "me", "can", "how", "where", "what", "which", "it", "this", "that", "please", "el", "la",
+    "los", "las", "un", "una", "de", "del", "en", "a", "al", "y", "o", "que", "como", "donde",
+    "cual", "esta", "este", "es", "se", "lo", "le", "mi", "me", "por", "para", "favor", "puedo",
+];
+
+/// Lowercase, without accents or punctuation, without stop words, sorted: "¿Dónde veo el
+/// historial?" and "donde veo historial" have the same key.
+pub fn key(request: &str) -> String {
+    let plain: String = request
+        .to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'á' | 'à' | 'ä' | 'â' => 'a',
+            'é' | 'è' | 'ë' | 'ê' => 'e',
+            'í' | 'ì' | 'ï' | 'î' => 'i',
+            'ó' | 'ò' | 'ö' | 'ô' => 'o',
+            'ú' | 'ù' | 'ü' | 'û' => 'u',
+            c if c.is_alphanumeric() => c,
+            _ => ' ',
+        })
+        .collect();
+    let mut words: Vec<&str> = plain
+        .split_whitespace()
+        .filter(|w| !STOP_WORDS.contains(w))
+        .collect();
+    words.sort_unstable();
+    words.dedup();
+    words.join(" ")
+}
+
+/// Shared words over all words (Jaccard) of two keys.
+pub fn similarity(a: &str, b: &str) -> f32 {
+    let a: HashSet<&str> = a.split(' ').filter(|w| !w.is_empty()).collect();
+    let b: HashSet<&str> = b.split(' ').filter(|w| !w.is_empty()).collect();
+    let union = a.union(&b).count();
+    if union == 0 {
+        return 0.0;
+    }
+    a.intersection(&b).count() as f32 / union as f32
+}
+
+/// Whether a spoken request is a correction of the previous answer: "no, that's wrong",
+/// "No. Está en el menú Ver", "eso no". A request that merely starts with the word ("no encuentro
+/// el historial") is not: the "no" has to stand alone, as Whisper writes it ("No," / "No.").
+pub fn is_correction(text: &str) -> bool {
+    let t = text.trim().to_lowercase();
+    let t = t.trim_start_matches(['¡', '¿', '"', '\'', ' ']);
+    let alone = t == "no" || t.starts_with("no,") || t.starts_with("no.") || t.starts_with("no!");
+    alone
+        || [
+            "nope",
+            "eso no",
+            "esa no",
+            "ese no",
+            "ahí no",
+            "ahi no",
+            "no es ese",
+            "no es esa",
+            "no es eso",
+            "no es ahí",
+            "no es ahi",
+            "no era eso",
+            "no era ese",
+            "está mal",
+            "esta mal",
+            "te equivocaste",
+            "incorrecto",
+            "that's wrong",
+            "that is wrong",
+            "that's not it",
+            "wrong",
+            "not that",
+            "not there",
+            "incorrect",
+        ]
+        .iter()
+        .any(|start| t.starts_with(start))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::uia::Rect;
+
+    fn now() -> Stamp {
+        Stamp::parse("2026-12-19 14:00:00").unwrap()
+    }
+
+    fn element(name: &str, kind: &'static str) -> UiElement {
+        UiElement {
+            id: 1,
+            name: name.into(),
+            kind,
+            rect: Rect::default(),
+        }
+    }
+
+    #[test]
+    fn keys_ignore_accents_punctuation_and_little_words() {
+        assert_eq!(key("¿Dónde veo el historial?"), "historial veo");
+        assert_eq!(key("donde VEO historial"), "historial veo");
+        assert_eq!(
+            key("How do I switch to the scientific calculator?"),
+            "calculator scientific switch"
+        );
+    }
+
+    #[test]
+    fn names_with_a_changing_state_are_the_same_control() {
+        assert!(same_name("There's no history yet. History", "History"));
+        assert!(same_name(
+            "Today. History",
+            "There's no history yet. History"
+        ));
+        assert!(!same_name("History", "Memory"));
+        assert!(same_name("Save", "Save"));
+    }
+
+    #[test]
+    fn corrections_are_recognised() {
+        assert!(is_correction("No, está en el menú Ver."));
+        assert!(is_correction("¡Eso no!"));
+        assert!(is_correction("That's wrong, it's under Settings"));
+        assert!(is_correction("No es ese, es el de arriba"));
+        assert!(!is_correction("Notifications: where are they?"));
+        assert!(!is_correction("No encuentro el botón de guardar"));
+        assert!(!is_correction("Now show me the history"));
+        assert!(!is_correction("¿dónde veo el historial?"));
+    }
+
+    #[test]
+    fn one_click_hints_two_clicks_answer_from_memory() {
+        let screen = vec![element("History", "tab")];
+        let mut lessons = Lessons::default();
+        let ask = "¿dónde veo el historial?";
+        lessons.learn(
+            "CalculatorApp.exe",
+            ask,
+            "History",
+            "tab",
+            "En la pestaña History.",
+            "History",
+            How::Clicked,
+            now(),
+        );
+        assert!(matches!(
+            lessons.recall("calculatorapp.exe", ask, &screen),
+            Recall::Hints(_)
+        ));
+        lessons.learn(
+            "CalculatorApp.exe",
+            ask,
+            "History",
+            "tab",
+            "En la pestaña History.",
+            "History",
+            How::Clicked,
+            now(),
+        );
+        assert!(matches!(
+            lessons.recall("CalculatorApp.exe", "Dónde veo el historial", &screen),
+            Recall::Known(l, _) if l.hits == 2
+        ));
+        // Another app, or the element gone from the screen: nothing.
+        assert_eq!(lessons.recall("mspaint.exe", ask, &screen), Recall::Nothing);
+        assert_eq!(
+            lessons.recall("CalculatorApp.exe", ask, &[element("Memory", "tab")]),
+            Recall::Nothing
+        );
+    }
+
+    #[test]
+    fn a_correction_is_trusted_at_once_and_replaces_the_wrong_answer() {
+        let screen = vec![
+            element("Equals", "button"),
+            element("Open Navigation", "button"),
+        ];
+        let mut lessons = Lessons::default();
+        let ask = "¿cómo convierto monedas?";
+        for _ in 0..2 {
+            lessons.learn(
+                "calc.exe",
+                ask,
+                "Equals",
+                "button",
+                "",
+                "",
+                How::Clicked,
+                now(),
+            );
+        }
+        lessons.learn(
+            "calc.exe",
+            ask,
+            "Open Navigation",
+            "button",
+            "Abre el menú.",
+            "Menú",
+            How::Corrected,
+            now(),
+        );
+        assert_eq!(lessons.items.len(), 1);
+        assert!(matches!(
+            lessons.recall("calc.exe", ask, &screen),
+            Recall::Known(l, e) if l.name == "Open Navigation" && e.name == "Open Navigation"
+        ));
+    }
+
+    #[test]
+    fn an_observed_click_counts_only_the_second_time() {
+        let screen = vec![element("Eraser", "button")];
+        let mut lessons = Lessons::default();
+        let ask = "how do I erase part of the drawing";
+        lessons.learn(
+            "paint.exe",
+            ask,
+            "Eraser",
+            "button",
+            "",
+            "",
+            How::Observed,
+            now(),
+        );
+        assert_eq!(lessons.recall("paint.exe", ask, &screen), Recall::Nothing);
+        lessons.learn(
+            "paint.exe",
+            ask,
+            "Eraser",
+            "button",
+            "",
+            "",
+            How::Observed,
+            now(),
+        );
+        assert!(matches!(
+            lessons.recall("paint.exe", ask, &screen),
+            Recall::Known(..)
+        ));
+    }
+
+    #[test]
+    fn similar_requests_get_hints() {
+        let screen = vec![element("Size", "button")];
+        let mut lessons = Lessons::default();
+        lessons.learn(
+            "paint.exe",
+            "¿dónde cambio el grosor del pincel?",
+            "Size",
+            "button",
+            "",
+            "",
+            How::Clicked,
+            now(),
+        );
+        assert!(matches!(
+            lessons.recall("paint.exe", "cambiar el grosor del pincel", &screen),
+            Recall::Hints(h) if h.len() == 1
+        ));
+        assert_eq!(
+            lessons.recall("paint.exe", "¿dónde está la goma?", &screen),
+            Recall::Nothing
+        );
+    }
+}

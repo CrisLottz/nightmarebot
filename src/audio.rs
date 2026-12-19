@@ -6,6 +6,7 @@
 //! - Whisper expects 16 kHz mono; microphones give 44.1 or 48 kHz, often stereo.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,11 +30,15 @@ pub struct Recorder {
 impl Recorder {
     /// Opens the microphone whose name contains `device` (any case), or the default one.
     /// With the environment variable `WAYFINDER_FAKE_MIC` set to a WAV file, that file is played
-    /// instead, in real time, so the whole pipeline can be tested without speaking.
+    /// instead, in real time, so the whole pipeline can be tested without speaking. Several files
+    /// separated by `;` are played one per request, in turn.
     pub fn start(device: &str) -> Result<Self> {
-        if let Some(path) = std::env::var_os("WAYFINDER_FAKE_MIC") {
-            let (samples, rate) = read_wav(Path::new(&path))?;
-            log::info!("playing {} as the microphone", Path::new(&path).display());
+        if let Ok(list) = std::env::var("WAYFINDER_FAKE_MIC") {
+            static TURN: AtomicUsize = AtomicUsize::new(0);
+            let files: Vec<&str> = list.split(';').filter(|f| !f.trim().is_empty()).collect();
+            let path = files[TURN.fetch_add(1, Ordering::Relaxed) % files.len().max(1)].trim();
+            let (samples, rate) = read_wav(Path::new(path))?;
+            log::info!("playing {path} as the microphone");
             return Ok(Self {
                 _stream: None,
                 buffer: Arc::new(Mutex::new(Vec::new())),

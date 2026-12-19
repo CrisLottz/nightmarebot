@@ -13,14 +13,17 @@ use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
 };
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation8, ExpandCollapseState_Collapsed, ExpandCollapseState_PartiallyExpanded,
     IUIAutomation, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
-    IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
+    IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern, IUIAutomationScrollPattern,
     IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
-    TreeScope_Descendants, UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId,
-    UIA_InvokePatternId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId,
+    ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement, ScrollAmount_NoAmount,
+    TreeScope_Descendants, TreeScope_Subtree, UIA_ControlTypePropertyId,
+    UIA_ExpandCollapsePatternId, UIA_InvokePatternId, UIA_IsScrollPatternAvailablePropertyId,
+    UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId, UIA_ScrollPatternId,
     UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -31,8 +34,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GetAncestor, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WindowFromPoint,
+    BringWindowToTop, GA_ROOT, GetAncestor, GetForegroundWindow, GetSystemMetrics,
+    GetWindowThreadProcessId, IsIconic, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SW_RESTORE, SetForegroundWindow, ShowWindow, SwitchToThisWindow,
+    WindowFromPoint,
 };
 use windows::core::BSTR;
 
@@ -99,6 +104,135 @@ pub fn find(window: isize, element: &UiElement) -> Result<IUIAutomationElement> 
         }
         best.map(|(_, e)| e)
             .with_context(|| format!("{} \"{}\" is no longer there", element.kind, element.name))
+    }
+}
+
+/// Brings a top-level window to the front, restoring it when it is minimized. Windows lets a
+/// program in the background take the front only in some cases, so the usual ways are tried in
+/// turn: asking, then asking joined to the input of the window in front, then the switch Alt+Tab
+/// makes. None of them sends input, so the user's mouse and keyboard are left alone.
+pub fn bring_to_front(window: isize) -> bool {
+    unsafe {
+        let hwnd = HWND(window as *mut _);
+        let in_front = || GetForegroundWindow() == hwnd;
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        if SetForegroundWindow(hwnd).as_bool() && in_front() {
+            return true;
+        }
+        let front = GetForegroundWindow();
+        let front_thread = GetWindowThreadProcessId(front, None);
+        let this_thread = GetCurrentThreadId();
+        let joined = front_thread != 0
+            && front_thread != this_thread
+            && AttachThreadInput(this_thread, front_thread, true).as_bool();
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        if joined {
+            let _ = AttachThreadInput(this_thread, front_thread, false);
+        }
+        if in_front() {
+            return true;
+        }
+        SwitchToThisWindow(hwnd, true);
+        in_front()
+    }
+}
+
+/// Scrolls a page down or up: in `control` (or the nearest container of it that scrolls), or else
+/// in the window's largest area that scrolls. Through UI Automation's scroll pattern, so the
+/// mouse does not move; a window without one gets Page Down / Page Up, when it is in front.
+/// Says how, for the log.
+pub fn scroll(
+    window: isize,
+    control: Option<&IUIAutomationElement>,
+    down: bool,
+) -> Result<&'static str> {
+    unsafe {
+        let automation = automation()?;
+        let target = match control {
+            Some(c) => scrollable_around(&automation, c),
+            None => largest_scrollable(&automation, window)?,
+        };
+        let amount = if down {
+            ScrollAmount_LargeIncrement
+        } else {
+            ScrollAmount_LargeDecrement
+        };
+        if let Some(p) = target
+            && p.Scroll(ScrollAmount_NoAmount, amount).is_ok()
+        {
+            return Ok("the scroll pattern");
+        }
+        if GetForegroundWindow().0 as isize != window {
+            bail!("bring the window to the front so I can scroll in it");
+        }
+        press(if down { VK_NEXT } else { VK_PRIOR })?;
+        Ok("Page Down / Page Up")
+    }
+}
+
+/// The element's scroll pattern, when it scrolls up and down.
+unsafe fn vertical(element: &IUIAutomationElement) -> Option<IUIAutomationScrollPattern> {
+    unsafe {
+        let p = element
+            .GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
+            .ok()?;
+        p.CurrentVerticallyScrollable().ok()?.as_bool().then_some(p)
+    }
+}
+
+/// The control itself or the nearest of its containers that scrolls up and down.
+unsafe fn scrollable_around(
+    automation: &IUIAutomation,
+    control: &IUIAutomationElement,
+) -> Option<IUIAutomationScrollPattern> {
+    unsafe {
+        let walker = automation.ControlViewWalker().ok()?;
+        let mut element = control.clone();
+        for _ in 0..12 {
+            if let Some(p) = vertical(&element) {
+                return Some(p);
+            }
+            element = walker.GetParentElement(&element).ok()?;
+        }
+        None
+    }
+}
+
+/// The window's largest area that scrolls up and down: the page, the list, the document.
+unsafe fn largest_scrollable(
+    automation: &IUIAutomation,
+    window: isize,
+) -> Result<Option<IUIAutomationScrollPattern>> {
+    unsafe {
+        let root = automation
+            .ElementFromHandle(HWND(window as *mut _))
+            .context("the window is gone")?;
+        let condition = automation.CreatePropertyCondition(
+            UIA_IsScrollPatternAvailablePropertyId,
+            &VARIANT::from(true),
+        )?;
+        let found = root.FindAll(TreeScope_Subtree, &condition)?;
+        let mut best: Option<(i64, IUIAutomationScrollPattern)> = None;
+        for i in 0..found.Length().unwrap_or(0) {
+            let Ok(element) = found.GetElement(i) else {
+                continue;
+            };
+            let Some(p) = vertical(&element) else {
+                continue;
+            };
+            let r = element
+                .CurrentBoundingRectangle()
+                .map(Rect::from)
+                .unwrap_or_default();
+            let area = i64::from(r.right - r.left) * i64::from(r.bottom - r.top);
+            if best.as_ref().is_none_or(|(a, _)| area > *a) {
+                best = Some((area, p));
+            }
+        }
+        Ok(best.map(|(_, p)| p))
     }
 }
 

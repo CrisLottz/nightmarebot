@@ -48,6 +48,12 @@ const PAUSE_LIMIT: Duration = Duration::from_secs(180);
 const SAME_STEP_LIMIT: usize = 4;
 /// How long an app that was opened has to come to the front.
 const APP_START: Duration = Duration::from_secs(10);
+/// How long a window the task switched to has to come to the front.
+const SWITCH_WAIT: Duration = Duration::from_secs(2);
+/// How many other open windows the model is told about.
+const OTHER_WINDOWS: usize = 8;
+/// The longest a window's title is in that list.
+const TITLE_CHARS: usize = 60;
 
 /// The user's side of the safety gate. The resident app implements it with low-level input hooks;
 /// the terminal has none, so there risky steps simply stop the run.
@@ -162,11 +168,17 @@ fn steps_until_the_end(
             return Ok(Ending::Stopped(say.no_controls.into()));
         }
         let done: Vec<String> = steps.iter().map(|s| s.line.clone()).collect();
+        let others = other_windows(&window, blocked);
+        let listed: Vec<String> = others
+            .iter()
+            .map(|w| format!("{} \"{}\"", app_label(&w.app), short(&w.title, TITLE_CHARS)))
+            .collect();
         let step = brain.next_step(
             task.request,
             task.lang,
             &snapshot,
             &done,
+            &listed,
             &task.notes,
             task.think,
         )?;
@@ -177,7 +189,7 @@ fn steps_until_the_end(
         if flags.paused.load(Ordering::Relaxed) {
             continue; // the user took over while the model thought: read the window again
         }
-        let planned = match plan(&step, &snapshot.elements) {
+        let planned = match plan(&step, &snapshot.elements, &others) {
             Ok(Planned::Finished(ending)) => return Ok(ending),
             Ok(p) => p,
             Err(why) => return Ok(Ending::Stopped(why)),
@@ -227,14 +239,24 @@ fn steps_until_the_end(
                     Ok(front) => opened = Some(front),
                     Err(why) => return Ok(Ending::Stopped(why)),
                 }
+            } else if let Planned::Switch { to } = &planned {
+                match switch_to(&to.0, blocked, say) {
+                    Ok(front) => opened = Some(front),
+                    Err(why) => return Ok(Ending::Stopped(why)),
+                }
             } else if let Err(e) = carry_out(&planned, &window) {
                 return Ok(Ending::Stopped(format!("{e:#}")));
             }
             false
         };
+        let scrolled = matches!(planned, Planned::Scroll { .. });
         steps.push(planned.into_done(by_user));
         std::thread::sleep(SETTLE);
-        // An app the task opened: the next steps happen in its window.
+        // "Scroll down", "baja la lista": one page is the task. (A small model keeps scrolling.)
+        if scrolled && is_just_a_scroll(task.request) {
+            return Ok(Ending::Done(step.reply.clone()));
+        }
+        // An app the task opened or a window it switched to: the next steps happen there.
         if let Some(front) = opened.take() {
             info!("going on in \"{}\" ({})", front.title, front.app);
             window = screen::current(&front).unwrap_or(front);
@@ -296,10 +318,27 @@ enum Planned {
         key: String,
         shortcut: Shortcut,
     },
+    Scroll {
+        down: bool,
+        element: Option<UiElement>,
+    },
     Open {
         app: String,
     },
+    Switch {
+        to: OpenWindow,
+    },
     Finished(Ending),
+}
+
+/// An open window a task may switch to: the same window as another when their handles are.
+#[derive(Debug, Clone)]
+struct OpenWindow(ForegroundWindow);
+
+impl PartialEq for OpenWindow {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.hwnd == other.0.hwnd
+    }
 }
 
 impl Planned {
@@ -314,7 +353,19 @@ impl Planned {
             }
             Planned::Use { element, .. } => format!("click {} \"{}\"", element.kind, element.name),
             Planned::Press { key, .. } => format!("press {key}"),
+            Planned::Scroll { down, element } => {
+                let way = if *down { "down" } else { "up" };
+                match element {
+                    // A scroll bar's button is only how the list was found: not worth naming.
+                    Some(e) if scroll_part(&e.name).is_none() => {
+                        format!("scroll {way} in {} \"{}\"", e.kind, e.name)
+                    }
+                    _ => format!("scroll {way}"),
+                }
+            }
             Planned::Open { app } => format!("open app \"{app}\""),
+            // By its app only: a window's title may say what is in it.
+            Planned::Switch { to } => format!("switch to the {} window", app_label(&to.0.app)),
             Planned::Finished(_) => String::new(),
         }
     }
@@ -342,6 +393,13 @@ impl Planned {
                 name: key,
                 by_user,
             },
+            Planned::Scroll { down, .. } => DoneStep {
+                line,
+                action: "scroll".into(),
+                kind: "page",
+                name: if down { "down" } else { "up" }.into(),
+                by_user,
+            },
             Planned::Open { app } => DoneStep {
                 line,
                 action: "open".into(),
@@ -349,13 +407,25 @@ impl Planned {
                 name: app,
                 by_user,
             },
+            Planned::Switch { to } => DoneStep {
+                line,
+                action: "switch".into(),
+                kind: "window",
+                name: app_label(&to.0.app),
+                by_user,
+            },
             Planned::Finished(_) => unreachable!("a finished step is never done"),
         }
     }
 }
 
-/// Checks the model's step: the element must be on the list, the key must be one of the allowed.
-fn plan(step: &Step, elements: &[UiElement]) -> Result<Planned, String> {
+/// Checks the model's step: the element must be on the list, the key must be one of the allowed,
+/// the window one of the `others` it was told about.
+fn plan(
+    step: &Step,
+    elements: &[UiElement],
+    others: &[ForegroundWindow],
+) -> Result<Planned, String> {
     match step.action.as_str() {
         "done" => Ok(Planned::Finished(Ending::Done(step.reply.clone()))),
         "stop" => Ok(Planned::Finished(Ending::Stopped(step.reply.clone()))),
@@ -380,6 +450,16 @@ fn plan(step: &Step, elements: &[UiElement]) -> Result<Planned, String> {
             if step.action == "type" && step.text.is_empty() {
                 return Err("the model wanted to type nothing".into());
             }
+            // A scroll bar's own buttons: scrolled through its list instead, which works where
+            // clicking them does not and reads as one step.
+            if step.action == "click"
+                && let Some(down) = scroll_part(&element.name)
+            {
+                return Ok(Planned::Scroll {
+                    down,
+                    element: Some(element.clone()),
+                });
+            }
             Ok(Planned::Use {
                 action: step.action.clone(),
                 element: element.clone(),
@@ -392,6 +472,32 @@ fn plan(step: &Step, elements: &[UiElement]) -> Result<Planned, String> {
             Ok(Planned::Press {
                 key: step.text.trim().to_string(),
                 shortcut,
+            })
+        }
+        "scroll" => {
+            let text = apps::plain(&step.text);
+            let up = text
+                .split_whitespace()
+                .any(|w| matches!(w, "up" | "arriba" | "subir" | "sube"));
+            let element = step.name.as_deref().and_then(|name| {
+                elements
+                    .iter()
+                    .find(|e| crate::brain::step_name(e) == name)
+                    .cloned()
+            });
+            Ok(Planned::Scroll { down: !up, element })
+        }
+        "switch" => {
+            // The window as listed, in `name`; `text` when the model put it there instead.
+            let wanted = step
+                .name
+                .as_deref()
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or(&step.text);
+            let to = pick_window(wanted, others)
+                .ok_or_else(|| format!("there is no open window like \"{wanted}\""))?;
+            Ok(Planned::Switch {
+                to: OpenWindow(to.clone()),
             })
         }
         "open" => {
@@ -464,6 +570,156 @@ fn open_app(
         std::thread::sleep(Duration::from_millis(150));
     }
     Err(say.app_not_front.replace("{app}", &found.name))
+}
+
+/// Words a task that only asks to scroll is made of: "scroll down", "scroll the list down a bit",
+/// "baja la lista", "desplázate hacia arriba".
+const SCROLL_TASK_WORDS: &[&str] = &[
+    "scroll",
+    "down",
+    "up",
+    "list",
+    "page",
+    "a",
+    "bit",
+    "little",
+    "more",
+    "please",
+    "it",
+    "baja",
+    "sube",
+    "bajale",
+    "subele",
+    "desplazate",
+    "desplaza",
+    "deslizate",
+    "hacia",
+    "abajo",
+    "arriba",
+    "un",
+    "poco",
+    "mas",
+    "lista",
+    "pagina",
+    "por",
+    "favor",
+    "la",
+    "el",
+    "lo",
+];
+
+/// Whether a task only asks to scroll (one page then finishes it).
+fn is_just_a_scroll(task: &str) -> bool {
+    let plain = apps::plain(task);
+    let words: Vec<&str> = plain.split_whitespace().collect();
+    words.iter().any(|w| {
+        matches!(
+            *w,
+            "scroll"
+                | "baja"
+                | "sube"
+                | "desplazate"
+                | "desplaza"
+                | "bajale"
+                | "subele"
+                | "deslizate"
+        )
+    }) && words.iter().all(|w| SCROLL_TASK_WORDS.contains(w))
+}
+
+/// Whether a control is one of a scroll bar's buttons, and which way it scrolls.
+fn scroll_part(name: &str) -> Option<bool> {
+    match apps::plain(name).as_str() {
+        "page down" | "line down" | "pagina abajo" | "linea abajo" => Some(true),
+        "page up" | "line up" | "pagina arriba" | "linea arriba" => Some(false),
+        _ => None,
+    }
+}
+
+/// The other windows a task may switch to, front first: none from a window inside a VM, never a
+/// VM's window, and none that `blocked` keeps out (blocked windows, and private ones for Claude).
+fn other_windows(
+    window: &ForegroundWindow,
+    blocked: &dyn Fn(&ForegroundWindow) -> Option<String>,
+) -> Vec<ForegroundWindow> {
+    if window.vm.is_some() {
+        return Vec::new();
+    }
+    crate::uia::open_windows(OTHER_WINDOWS * 2)
+        .into_iter()
+        .filter(|w| w.hwnd != window.hwnd && !crate::guest::is_vm_window(w) && blocked(w).is_none())
+        .take(OTHER_WINDOWS)
+        .collect()
+}
+
+/// The open window the model named: by its title or its app, as listed; the one in front of
+/// the others when several fit as well.
+fn pick_window<'a>(wanted: &str, others: &'a [ForegroundWindow]) -> Option<&'a ForegroundWindow> {
+    let wanted = apps::plain(wanted);
+    if wanted.is_empty() {
+        return None;
+    }
+    let words: Vec<&str> = wanted.split_whitespace().collect();
+    let mut best: Option<(u8, &ForegroundWindow)> = None;
+    for w in others {
+        let title = apps::plain(&w.title);
+        let app = apps::plain(&app_label(&w.app));
+        let listed = format!("{app} {title}");
+        let score = if title == wanted || app == wanted || listed == wanted {
+            4
+        } else if !title.is_empty() && (title.contains(&wanted) || wanted.contains(&title)) {
+            3
+        } else if !app.is_empty() && (app.contains(&wanted) || wanted.contains(&app)) {
+            2
+        } else if 2 * words.iter().filter(|word| listed.contains(*word)).count() >= words.len() {
+            1
+        } else {
+            0
+        };
+        if score > 0 && best.is_none_or(|(s, _)| score > s) {
+            best = Some((score, w));
+        }
+    }
+    best.map(|(_, w)| w)
+}
+
+/// Goes to a window that is already open (see `act::bring_to_front`) and returns it as it is now.
+fn switch_to(
+    to: &ForegroundWindow,
+    blocked: &dyn Fn(&ForegroundWindow) -> Option<String>,
+    say: &Strings,
+) -> Result<ForegroundWindow, String> {
+    if let Some(why) = blocked(to) {
+        return Err(why);
+    }
+    act::bring_to_front(to.hwnd);
+    let since = Instant::now();
+    while since.elapsed() < SWITCH_WAIT {
+        if crate::uia::foreground_window().is_ok_and(|f| f.hwnd == to.hwnd) {
+            info!("switched to the {} window", app_label(&to.app));
+            return crate::uia::window(to.hwnd).map_err(|e| format!("{e:#}"));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Err(say
+        .window_not_front
+        .replace("{window}", &app_label(&to.app)))
+}
+
+/// `Notepad.exe` → `Notepad`.
+fn app_label(app: &str) -> String {
+    app.strip_suffix(".exe")
+        .or_else(|| app.strip_suffix(".EXE"))
+        .unwrap_or(app)
+        .to_string()
+}
+
+/// At most `max` characters, with "…" when cut.
+fn short(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", &text[..i]),
+        None => text.to_string(),
+    }
 }
 
 /// Words on a control that mean it can do something hard to undo: send, delete, pay, close…
@@ -576,7 +832,11 @@ fn carry_out(planned: &Planned, window: &ForegroundWindow) -> Result<()> {
             info!("{used} on {} \"{}\"", element.kind, element.name);
         }
         Planned::Press { key, shortcut } => screen::press(window, key, shortcut)?,
-        Planned::Open { .. } | Planned::Finished(_) => {}
+        Planned::Scroll { down, element } => {
+            let how = screen::scroll(window, element.as_ref(), *down)?;
+            info!("scrolled with {how}");
+        }
+        Planned::Open { .. } | Planned::Switch { .. } | Planned::Finished(_) => {}
     }
     Ok(())
 }
@@ -609,6 +869,8 @@ pub fn useful_path(steps: &[DoneStep]) -> Vec<String> {
         .map(|s| match s.action.as_str() {
             "press" => format!("press {}", s.name),
             "open" => format!("open app \"{}\"", s.name),
+            "switch" => format!("switch to the {} window", s.name),
+            "scroll" => format!("scroll {}", s.name),
             "type" => format!("type into {} \"{}\"", s.kind, s.name),
             _ => format!("click {} \"{}\"", s.kind, s.name),
         })
@@ -716,35 +978,128 @@ mod tests {
     fn steps_are_checked_against_the_list() {
         let list = vec![element(1, "button", "Seven"), element(2, "edit", "Search")];
         assert!(matches!(
-            plan(&step("click", Some(1), ""), &list),
+            plan(&step("click", Some(1), ""), &list, &[]),
             Ok(Planned::Use { .. })
         ));
-        assert!(plan(&step("click", Some(9), ""), &list).is_err());
-        assert!(plan(&step("type", Some(2), ""), &list).is_err());
-        assert!(plan(&step("press", None, "win+r"), &list).is_err());
-        assert!(plan(&step("press", None, "q"), &list).is_err());
+        assert!(plan(&step("click", Some(9), ""), &list, &[]).is_err());
+        assert!(plan(&step("type", Some(2), ""), &list, &[]).is_err());
+        assert!(plan(&step("press", None, "win+r"), &list, &[]).is_err());
+        assert!(plan(&step("press", None, "q"), &list, &[]).is_err());
         assert!(matches!(
-            plan(&step("press", None, "ctrl+t"), &list),
+            plan(&step("press", None, "ctrl+t"), &list, &[]),
             Ok(Planned::Press { .. })
         ));
         assert!(matches!(
-            plan(&step("open", None, "File Explorer"), &list),
+            plan(&step("open", None, "File Explorer"), &list, &[]),
             Ok(Planned::Open { .. })
         ));
-        assert!(plan(&step("open", None, " "), &list).is_err());
+        assert!(plan(&step("open", None, " "), &list, &[]).is_err());
         assert!(matches!(
-            plan(&step("done", None, ""), &list),
+            plan(&step("done", None, ""), &list, &[]),
             Ok(Planned::Finished(Ending::Done(_)))
         ));
+    }
+
+    fn open(hwnd: isize, app: &str, title: &str) -> ForegroundWindow {
+        ForegroundWindow {
+            hwnd,
+            title: title.into(),
+            process: app.into(),
+            app: app.into(),
+            rect: Rect::default(),
+            vm: None,
+        }
+    }
+
+    #[test]
+    fn a_task_switches_to_an_open_window_and_scrolls() {
+        let list = vec![element(1, "list", "Seven")];
+        let others = vec![
+            open(10, "chrome.exe", "Inbox (3) - Mail - Google Chrome"),
+            open(11, "Notepad.exe", "shopping list.txt - Notepad"),
+            open(12, "chrome.exe", "Weather - Google Chrome"),
+        ];
+        let to = |text: &str| match plan(&step("switch", None, text), &list, &others) {
+            Ok(Planned::Switch { to }) => Some(to.0.hwnd),
+            _ => None,
+        };
+        assert_eq!(to("Notepad"), Some(11));
+        assert_eq!(
+            to("Notepad \"shopping list.txt - Notepad\""),
+            Some(11),
+            "as listed"
+        );
+        assert_eq!(to("the weather page"), Some(12));
+        assert_eq!(
+            to("Google Chrome"),
+            Some(10),
+            "the one in front of the others"
+        );
+        assert_eq!(to("Excel"), None);
+        let named = Step {
+            action: "switch".into(),
+            name: Some("Notepad \"shopping list.txt - Notepad\"".into()),
+            text: String::new(),
+            reply: "r".into(),
+        };
+        assert!(
+            matches!(plan(&named, &list, &others), Ok(Planned::Switch { to }) if to.0.hwnd == 11),
+            "the window as listed, in `name`"
+        );
+        assert!(plan(&step("switch", None, ""), &list, &others).is_err());
+        // The step is told back, and kept, by the app only: a title may say what is in it.
+        let done = plan(&step("switch", None, "Notepad"), &list, &others)
+            .unwrap()
+            .into_done(false);
+        assert_eq!(done.line, "switch to the Notepad window");
+        assert!(!done.line.contains("shopping"));
+
+        assert!(matches!(
+            plan(&step("scroll", None, "down"), &list, &[]),
+            Ok(Planned::Scroll {
+                down: true,
+                element: None
+            })
+        ));
+        assert!(matches!(
+            plan(&step("scroll", Some(1), "up"), &list, &[]),
+            Ok(Planned::Scroll {
+                down: false,
+                element: Some(_)
+            })
+        ));
+        assert!(matches!(
+            plan(&step("scroll", None, "hacia arriba"), &list, &[]),
+            Ok(Planned::Scroll { down: false, .. })
+        ));
+        assert_eq!(scroll_part("Page down"), Some(true));
+        assert_eq!(scroll_part("Línea arriba"), Some(false));
+        assert_eq!(scroll_part("Download"), None);
+        let click_page_down = Step {
+            action: "click".into(),
+            name: Some("Page down".into()),
+            text: String::new(),
+            reply: "r".into(),
+        };
+        let part = plan(&click_page_down, &[element(1, "button", "Page down")], &[]).unwrap();
+        assert_eq!(
+            part.line(),
+            "scroll down",
+            "a scroll bar's button is not named"
+        );
+        assert!(is_just_a_scroll("Scroll the list down."));
+        assert!(is_just_a_scroll("Baja la lista un poco"));
+        assert!(!is_just_a_scroll("Scroll down and open the last item"));
+        assert!(!is_just_a_scroll("Abre el explorador"));
     }
 
     #[test]
     fn enter_and_risky_clicks_are_left_to_the_user() {
         let list = vec![element(3, "button", "Send"), element(1, "button", "Seven")];
-        assert!(risky(&plan(&step("click", Some(3), ""), &list).unwrap()).is_some());
-        assert!(risky(&plan(&step("click", Some(1), ""), &list).unwrap()).is_none());
-        assert!(risky(&plan(&step("press", None, "Enter"), &list).unwrap()).is_some());
-        assert!(risky(&plan(&step("press", None, "Tab"), &list).unwrap()).is_none());
+        assert!(risky(&plan(&step("click", Some(3), ""), &list, &[]).unwrap()).is_some());
+        assert!(risky(&plan(&step("click", Some(1), ""), &list, &[]).unwrap()).is_none());
+        assert!(risky(&plan(&step("press", None, "Enter"), &list, &[]).unwrap()).is_some());
+        assert!(risky(&plan(&step("press", None, "Tab"), &list, &[]).unwrap()).is_none());
         for key in [
             "ctrl+enter",
             "Delete",
@@ -755,7 +1110,7 @@ mod tests {
             "ctrl+d",
         ] {
             assert!(
-                risky(&plan(&step("press", None, key), &list).unwrap()).is_some(),
+                risky(&plan(&step("press", None, key), &list, &[]).unwrap()).is_some(),
                 "{key}"
             );
         }
@@ -768,13 +1123,13 @@ mod tests {
             "ctrl+l",
         ] {
             assert!(
-                risky(&plan(&step("press", None, key), &list).unwrap()).is_none(),
+                risky(&plan(&step("press", None, key), &list, &[]).unwrap()).is_none(),
                 "{key}"
             );
         }
-        assert!(risky(&plan(&step("open", None, "Notepad"), &list).unwrap()).is_none());
+        assert!(risky(&plan(&step("open", None, "Notepad"), &list, &[]).unwrap()).is_none());
         // Typing is not risky by itself: it can be undone; sending it is the risky step.
-        assert!(risky(&plan(&step("type", Some(3), "hola"), &list).unwrap()).is_none());
+        assert!(risky(&plan(&step("type", Some(3), "hola"), &list, &[]).unwrap()).is_none());
     }
 
     #[test]

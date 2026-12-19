@@ -342,24 +342,34 @@ impl Brain {
     }
 
     /// The next step of a task ("do it"), from the accessibility list and the steps done so far.
+    #[allow(clippy::too_many_arguments)]
     pub fn next_step(
         &self,
         task: &str,
         lang: Language,
         snapshot: &UiSnapshot,
         done: &[String],
+        others: &[String],
         notes: &[String],
         think: bool,
     ) -> Result<Step> {
-        let prompt = step_prompt(task, lang, snapshot, done, notes);
+        let prompt = step_prompt(task, lang, snapshot, done, others, notes);
         log::debug!("step prompt:\n{prompt}");
         // Written by hand to keep this order (serde_json sorts keys): first what the step is, in
         // words, then the action and the element. The grammar only lets the model write a name
         // that is on the list, so it cannot invent an element. (With numeric ids, Holo wrote
         // "Two" in `reply` and picked the id of "Nine".)
-        let names = serde_json::to_string(&element_names(snapshot))?;
+        // The other open windows are names too: "switch" names one as listed, so the grammar
+        // keeps the model from writing a window that is not open (Holo wrote a list item).
+        let mut names = element_names(snapshot);
+        for o in others {
+            if !names.contains(o) {
+                names.push(o.clone());
+            }
+        }
+        let names = serde_json::to_string(&names)?;
         let schema = format!(
-            r#"{{"type":"object","properties":{{"reply":{{"type":"string"}},"action":{{"enum":["click","type","press","open","done","stop"]}},"name":{{"anyOf":[{{"enum":{names}}},{{"type":"null"}}]}},"text":{{"type":"string"}}}},"required":["reply","action","name","text"]}}"#
+            r#"{{"type":"object","properties":{{"reply":{{"type":"string"}},"action":{{"enum":["click","type","press","scroll","open","switch","done","stop"]}},"name":{{"anyOf":[{{"enum":{names}}},{{"type":"null"}}]}},"text":{{"type":"string"}}}},"required":["reply","action","name","text"]}}"#
         );
         let content = self.chat_raw(
             &self.do_system,
@@ -452,6 +462,7 @@ pub fn step_prompt(
     lang: Language,
     snapshot: &UiSnapshot,
     done: &[String],
+    others: &[String],
     notes: &[String],
 ) -> String {
     let mut out = format!(
@@ -460,6 +471,13 @@ pub fn step_prompt(
     );
     for e in &snapshot.elements {
         out.push_str(&format!("{} \"{}\"\n", e.kind, step_name(e)));
+    }
+    if !others.is_empty() {
+        out.push_str("Other open windows (app \"title\"):\n");
+        for o in others {
+            out.push_str(o);
+            out.push('\n');
+        }
     }
     out.push_str(&notes_block(notes));
     out.push_str(&format!("\nTask: {task}\n"));
@@ -476,11 +494,15 @@ pub fn step_prompt(
          edit element, replacing what is there; \"press\" presses the key or shortcut named in \
          `text` (Enter, Tab, Escape, Up, Down, Left, Right, PageUp, PageDown, Home, End, Space, \
          Backspace, Delete, F1 to F12, or a shortcut such as ctrl+t, ctrl+shift+n, alt+left); \
-         \"open\" starts the app named in `text` as the Start menu calls it (\"File Explorer\", \
-         \"Settings\", \"Notepad\"), when the task needs an app other than this window's, and the \
-         next steps happen in its window; \"done\" when the list shows the task is finished; \
-         \"stop\" when it cannot be done. `name` is the element's name for \"click\" and \"type\", \
-         otherwise null. \
+         \"scroll\" moves the content a page \"down\" or \"up\" (in `text`), inside the element \
+         named in `name` or, with null, the window's main area, when what the task needs may be \
+         further down or up (use it rather than a scroll bar's buttons); \"switch\" goes to the \
+         other open window named in `name` exactly as listed, when the task needs a window that \
+         is already open, and the next steps happen in it; \"open\" starts the app named in `text` as the Start menu calls it (\"File Explorer\", \
+         \"Settings\", \"Notepad\"), when the task needs an app that is not open yet, and the next \
+         steps happen in its window; \"done\" when the list shows the task is finished; \"stop\" \
+         when it cannot be done. `name` is the element's name for \"click\" and \"type\" (and may \
+         be one for \"scroll\"), the window for \"switch\", otherwise null. \
          {BEHIND_A_MENU_LIST} Write `reply` first, in {}: for a step, a few words on what you do \
          now; for \"done\" or \"stop\", the result or the reason.",
         lang.name()

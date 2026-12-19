@@ -6,7 +6,7 @@
 
 use anyhow::Result;
 
-use crate::uia::{self, ForegroundWindow, UiSnapshot};
+use crate::uia::{self, ForegroundWindow, UiElement, UiSnapshot};
 use crate::{act, capture, guest};
 
 /// The window's controls.
@@ -51,6 +51,24 @@ pub fn press(window: &ForegroundWindow, key: &str, shortcut: &act::Shortcut) -> 
         anyhow::bail!("bring the window to the front so I can press {key} in it");
     }
     act::press_shortcut(shortcut)
+}
+
+/// Scrolls a page down or up, in `element` or the window's main area (see `act::scroll`); inside
+/// a VM, with Page Down / Page Up. Says how, for the log.
+pub fn scroll(
+    window: &ForegroundWindow,
+    element: Option<&UiElement>,
+    down: bool,
+) -> Result<String> {
+    if let Some(vm) = &window.vm {
+        guest::press(window, vm, if down { "PageDown" } else { "PageUp" })?;
+        return Ok("Page Down / Page Up in the VM".into());
+    }
+    let control = match element {
+        Some(e) => Some(act::find(window.hwnd, e)?),
+        None => None,
+    };
+    Ok(act::scroll(window.hwnd, control.as_ref(), down)?.to_string())
 }
 
 /// The front window now, in the same place: this PC's, or the VM's for a window inside it.

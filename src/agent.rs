@@ -32,6 +32,7 @@ use crate::act::{self, Shortcut};
 use crate::apps;
 use crate::brain::{Brain, Language, Step};
 use crate::config::Pace;
+use crate::intent;
 use crate::overlay::{Mark, Overlay, Status};
 use crate::screen;
 use crate::strings::Strings;
@@ -84,6 +85,8 @@ pub struct Task<'a> {
     pub think: bool,
     /// How fast the steps go.
     pub pace: Pace,
+    /// Listens to the user when they tap Shift during the run ("para", or more to the task).
+    pub hear: Option<&'a dyn Fn() -> Option<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -154,6 +157,7 @@ fn steps_until_the_end(
     };
     let mut window = task.window.clone();
     let mut opened: Option<ForegroundWindow> = None;
+    let mut notes = task.notes.clone();
     for n in 1..=task.max_steps.max(1) {
         if !wait_while_paused(flags, &show, say, window.rect) {
             return Ok(if flags.cancel.load(Ordering::Relaxed) {
@@ -161,6 +165,38 @@ fn steps_until_the_end(
             } else {
                 Ending::Stopped(say.pause_too_long.into())
             });
+        }
+        // Shift: the user has something to say. "Para" ends the run; anything else is added to
+        // the task, and the next step is planned with it.
+        if flags.interject.swap(false, Ordering::Relaxed)
+            && let Some(hear) = task.hear
+        {
+            show(Status::Listening, say.listening_more, Some(window.rect));
+            match hear() {
+                Some(said) if intent::is_stop(&said) => {
+                    info!("stopped by voice during the task");
+                    return Ok(Ending::Stopped(say.stopped_by_voice.into()));
+                }
+                Some(said) => {
+                    info!(
+                        "the user added to the task ({} characters)",
+                        said.chars().count()
+                    );
+                    show(
+                        Status::Acting,
+                        &say.added.replace("{what}", &said),
+                        Some(window.rect),
+                    );
+                    notes.push(format!(
+                        "While you worked, the user added (it goes before the original request \
+                         where they differ): {said}"
+                    ));
+                }
+                None => show(Status::Acting, say.heard_nothing, Some(window.rect)),
+            }
+            if flags.cancel.load(Ordering::Relaxed) {
+                return Ok(Ending::Cancelled);
+            }
         }
         let snapshot = screen::snapshot(&window, MAX_ELEMENTS)?;
         if snapshot.elements.len() < MIN_ELEMENTS {
@@ -178,15 +214,17 @@ fn steps_until_the_end(
             &snapshot,
             &done,
             &listed,
-            &task.notes,
+            &notes,
             task.think,
         )?;
         info!("step {n}: {step:?}");
         if flags.cancel.load(Ordering::Relaxed) {
             return Ok(Ending::Cancelled);
         }
-        if flags.paused.load(Ordering::Relaxed) {
-            continue; // the user took over while the model thought: read the window again
+        if flags.paused.load(Ordering::Relaxed) || flags.interject.load(Ordering::Relaxed) {
+            // The user took over, or has something to say, while the model thought: hear them
+            // and read the window again before acting.
+            continue;
         }
         let planned = match plan(&step, &snapshot.elements, &others) {
             Ok(Planned::Finished(ending)) => return Ok(ending),
@@ -251,7 +289,7 @@ fn steps_until_the_end(
             if flags.cancel.load(Ordering::Relaxed) {
                 return Ok(Ending::Cancelled);
             }
-            if flags.paused.load(Ordering::Relaxed) {
+            if flags.paused.load(Ordering::Relaxed) || flags.interject.load(Ordering::Relaxed) {
                 continue;
             }
             if let Planned::Open { app } = &planned {

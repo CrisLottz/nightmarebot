@@ -72,6 +72,8 @@ const WM_CONFIRM: u32 = WM_APP + 8;
 const WM_WAKE: u32 = WM_APP + 9;
 /// The wake-word listener stopped; the reason is in `WAKE_ERROR`.
 const WM_WAKE_FAILED: u32 = WM_APP + 10;
+/// Shift tapped alone during a task: listen for more.
+const WM_INTERJECT: u32 = WM_APP + 11;
 const DO_HOTKEY_ID: i32 = 2;
 
 /// What the "do it" gate watches for: nothing, input that pauses the run, or the user's own
@@ -113,6 +115,12 @@ static MOUSE_HOOK: AtomicIsize = AtomicIsize::new(0);
 static GATE_HOOK: AtomicIsize = AtomicIsize::new(0);
 static GATE: AtomicU8 = AtomicU8::new(GATE_OFF);
 static PAUSE_SENT: AtomicBool = AtomicBool::new(false);
+/// Shift is down, alone so far (no other key since it went down), and since when.
+static SHIFT_DOWN: AtomicBool = AtomicBool::new(false);
+static SHIFT_ALONE: AtomicBool = AtomicBool::new(false);
+static SHIFT_SINCE: AtomicU32 = AtomicU32::new(0);
+/// A tap, not a hold: Shift up within this many milliseconds.
+const SHIFT_TAP_MS: u32 = 700;
 static ORIGIN_X: AtomicI32 = AtomicI32::new(0);
 static ORIGIN_Y: AtomicI32 = AtomicI32::new(0);
 /// The risky step's control, which the user's own click confirms; no rectangle: a key confirms.
@@ -353,6 +361,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_CONFIRM => {
             with_app(|app| app.flags.confirm.store(wparam.0 as u8, Ordering::Relaxed));
+        }
+        WM_INTERJECT => {
+            if phase() == Phase::Doing {
+                info!("Shift: listening before the next step");
+                with_app(|app| app.flags.interject.store(true, Ordering::Relaxed));
+            }
         }
         WM_WAKE => on_wake(),
         WM_WAKE_FAILED => {
@@ -608,6 +622,35 @@ unsafe extern "system" fn gate_mouse_hook(code: i32, wparam: WPARAM, lparam: LPA
 /// A physical key during "do it": a key on its own pauses the task (a shortcut with Ctrl, Alt or
 /// Win does not, so the hotkeys work); on a risky step that waits for a key, that key confirms it
 /// and any other is a no.
+/// Shift pressed and let go alone, quickly, while a task runs: the user has something to say.
+/// Shift with another key (a capital letter, Shift+click) is not a tap.
+fn shift_tap(vk: u32, message: u32, time: u32) {
+    let is_shift = matches!(vk, 0x10 | 0xA0 | 0xA1);
+    let down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
+    if !is_shift {
+        if down {
+            SHIFT_ALONE.store(false, Ordering::Relaxed);
+        }
+        return;
+    }
+    if down {
+        // Held keys repeat: only the first press counts.
+        if !SHIFT_DOWN.swap(true, Ordering::Relaxed) {
+            SHIFT_ALONE.store(true, Ordering::Relaxed);
+            SHIFT_SINCE.store(time, Ordering::Relaxed);
+        }
+        return;
+    }
+    SHIFT_DOWN.store(false, Ordering::Relaxed);
+    let quick = time.wrapping_sub(SHIFT_SINCE.load(Ordering::Relaxed)) <= SHIFT_TAP_MS;
+    if SHIFT_ALONE.swap(false, Ordering::Relaxed)
+        && quick
+        && GATE.load(Ordering::Relaxed) == GATE_RUN
+    {
+        post(WM_INTERJECT, 0);
+    }
+}
+
 fn gate_key(vk: u32) {
     const MODIFIERS: [u16; 9] = [0x10, 0x11, 0x12, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5];
     if MODIFIERS.contains(&(vk as u16)) || vk == 0x5B || vk == 0x5C {
@@ -735,6 +778,9 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
             && (message == WM_KEYDOWN || message == WM_SYSKEYDOWN)
         {
             gate_key(info.vkCode);
+        }
+        if physical {
+            shift_tap(info.vkCode, message, info.time);
         }
         if info.vkCode == VK_ESCAPE.0 as u32 && physical {
             let message = wparam.0 as u32;

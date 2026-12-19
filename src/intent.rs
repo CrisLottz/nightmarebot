@@ -479,6 +479,37 @@ pub fn names_window(text: &str, labels: &[String]) -> bool {
     })
 }
 
+/// What stops a task when said after Shift: the whole of it, so "para el viernes" goes on.
+const STOP_WORDS: &[&str] = &[
+    "stop",
+    "stop it",
+    "cancel",
+    "cancel it",
+    "never mind",
+    "nevermind",
+    "forget it",
+    "abort",
+    "para",
+    "paralo",
+    "parale",
+    "detente",
+    "detenlo",
+    "cancela",
+    "cancelalo",
+    "basta",
+    "ya",
+    "ya no",
+    "olvidalo",
+    "no lo hagas",
+    "alto",
+];
+
+/// Whether what the user said while a task runs asks to stop it ("stop", "para", "cancélalo").
+pub fn is_stop(text: &str) -> bool {
+    let plain = without_fillers(text);
+    STOP_WORDS.contains(&plain.as_str())
+}
+
 /// Requests that take the drawings off the screen.
 const CLEAR_STARTS: &[&str] = &[
     "clear marks",
@@ -652,6 +683,11 @@ mod tests {
             !names_window("What is in it?", &["it".to_string()]),
             "too short a label"
         );
+        assert!(is_stop("Stop!"));
+        assert!(is_stop("Para."));
+        assert!(is_stop("Okay, cancélalo"));
+        assert!(!is_stop("Para el viernes"), "only the whole of it");
+        assert!(!is_stop("Stop at the second folder"));
         assert!(wants_clear("Borra los dibujos"));
         assert!(wants_clear("Clear."));
         assert!(wants_clear("Ok, limpia la pantalla"));

@@ -17,12 +17,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use log::{info, warn};
 
 use crate::agent::{self, DoneStep, Ending, Gate, NoGate, Task};
 use crate::audio::{self, Recorder, Vad, Voice};
 use crate::brain::{Brain, Language, guess_language};
+use crate::claude::Claude;
 use crate::clock::Stamp;
 use crate::config::{Config, ModelChoice, State};
 use crate::journal::{self, Ended, Entry, Journal};
@@ -186,6 +187,8 @@ pub struct Assistant {
     last: Option<Last>,
     /// Says the answers out loud, on a thread of its own.
     speaker: tts::Speaker,
+    /// The Claude client, made on the first request to a Claude model.
+    claude: Option<Arc<Claude>>,
 }
 
 /// The model picked in the tray menu, or the first one.
@@ -195,10 +198,16 @@ pub fn chosen_model(config: &Config) -> ModelChoice {
     choices[index].clone()
 }
 
+/// What the local model server runs for `model`: the model itself, or, for a Claude model, the
+/// local model that answers about private windows.
+fn local_for(config: &Config, model: &ModelChoice) -> ModelChoice {
+    config.local_model(model).unwrap_or_else(|| model.clone())
+}
+
 impl Assistant {
     pub fn new(config_path: PathBuf, config: Config, overlay: Option<Overlay>) -> Self {
         let model = chosen_model(&config);
-        let servers = Servers::new(&config, &model);
+        let servers = Servers::new(&config, &local_for(&config, &model));
         let journal = Journal::new(config.journal.clone());
         Self {
             config_path,
@@ -213,6 +222,7 @@ impl Assistant {
             wake: None,
             vms: None,
             overlay,
+            claude: None,
             last: None,
             speaker: tts::Speaker::new(),
         }
@@ -229,8 +239,16 @@ impl Assistant {
         let model = chosen_model(&config);
         if model != self.model {
             info!("model: {}", model.name);
+            if model.is_claude() {
+                // Its VRAM stays free until a private window needs the local model.
+                self.servers.llama.stop();
+            }
         }
-        self.servers.reconfigure(&config, &model);
+        if model != self.model || config.claude != self.config.claude {
+            self.claude = None;
+        }
+        self.servers
+            .reconfigure(&config, &local_for(&config, &model));
         self.journal.set_settings(config.journal.clone());
         self.lessons = Lessons::load();
         self.config = config;
@@ -532,7 +550,9 @@ impl Assistant {
         let anchor = Some(window.rect);
         let say = strings::for_language(lang);
         self.last = None;
-        if !self.servers.llama.is_ready() {
+        let private = self.is_private(&window);
+        let (brain, local) = self.brain_for(private)?;
+        if local && !self.servers.llama.is_ready() {
             self.show(Status::Loading, &format!("{}: {task}", say.loading), anchor);
             if !self.servers.llama.wait_ready(&flags.cancel)? {
                 return Ok(Outcome::Cancelled);
@@ -551,7 +571,6 @@ impl Assistant {
             }
         }
         let app = window.app.clone();
-        let private = self.is_private(&window);
         let job = Task {
             request: task,
             lang,
@@ -560,7 +579,6 @@ impl Assistant {
             notes,
             think: self.config.do_thinking,
         };
-        let brain = Brain::new(self.servers.llama.base_url(), &self.config.name);
         let config = &self.config;
         let blocked = |w: &ForegroundWindow| w.names().iter().any(|(t, p)| config.is_blocked(t, p));
         let report = agent::run(
@@ -641,7 +659,8 @@ impl Assistant {
         let loading = format!("{}: {request}", say.loading);
         self.show(Status::Thinking, &thinking, anchor);
         let started = Instant::now();
-        let brain = Brain::new(self.servers.llama.base_url(), &self.config.name);
+        let private = self.is_private(&window);
+        let (brain, local) = self.brain_for(private)?;
         // A correction is asked with what the user just said as the request, the first request as
         // context, and the elements they rejected left off the list. (Asked the other way round,
         // the first request's words won and the model pointed at the same thing again.)
@@ -671,12 +690,11 @@ impl Assistant {
             question.lessons = Some(&self.lessons);
         }
         let (hwnd, process, vm) = (window.hwnd, window.app.clone(), window.vm.clone());
-        let private = self.is_private(&window);
         // The model may still be loading: wait for it only if memory does not know the answer.
         let (llama, overlay) = (&mut self.servers.llama, self.overlay.as_ref());
         let mut waited = Duration::ZERO;
         let mut wait_for_model = || -> Result<bool> {
-            if !llama.is_ready() {
+            if local && !llama.is_ready() {
                 let since = Instant::now();
                 if let Some(o) = overlay {
                     o.status(Status::Loading, &loading, anchor);
@@ -832,6 +850,60 @@ impl Assistant {
     }
 
     /// Whether the journal keeps only "work (detail left out)" for this window.
+    /// The model that answers about a window: the chosen one, except that a Claude model never
+    /// sees a private window, which the local model answers instead. The second value says
+    /// whether that is the local model (whose server may still be loading).
+    fn brain_for(&mut self, private: bool) -> Result<(Brain, bool)> {
+        if self.model.is_claude() {
+            if !private {
+                let claude = match &self.claude {
+                    Some(claude) => claude.clone(),
+                    None => {
+                        let claude = Arc::new(Claude::new(
+                            &self.model.claude,
+                            self.model.prices(),
+                            self.config.claude.monthly_limit_usd,
+                        )?);
+                        self.claude = Some(claude.clone());
+                        claude
+                    }
+                };
+                return Ok((Brain::claude(claude, &self.config.name), false));
+            }
+            let say = strings::interface(&self.config.ui_language);
+            let Some(local) = self.config.local_model(&self.model) else {
+                anyhow::bail!("{}", say.private_needs_local);
+            };
+            info!(
+                "a private window: {} answers it, not {}",
+                local.name, self.model.name
+            );
+            self.config.check_paths(&local)?;
+            self.servers.llama.start()?;
+        }
+        Ok((
+            Brain::new(self.servers.llama.base_url(), &self.config.name),
+            true,
+        ))
+    }
+
+    /// Uses the model named `name` (the terminal's `--model`) instead of the one in the menu.
+    pub fn use_model(&mut self, name: &str) -> Result<()> {
+        let wanted = name.to_lowercase();
+        let model = self
+            .config
+            .model_choices()
+            .into_iter()
+            .find(|m| m.name.to_lowercase().contains(&wanted))
+            .with_context(|| format!("no model in the settings is called {name:?}"))?;
+        info!("model: {}", model.name);
+        self.servers
+            .reconfigure(&self.config, &local_for(&self.config, &model));
+        self.claude = None;
+        self.model = model;
+        Ok(())
+    }
+
     fn is_private(&self, window: &ForegroundWindow) -> bool {
         window
             .names()
@@ -865,11 +937,15 @@ impl Assistant {
     /// Starts both servers without waiting for them; checks the paths first when they are not
     /// running yet.
     fn start_servers(&mut self) -> Result<()> {
-        if !self.servers.llama.is_running() || !self.servers.whisper.is_running() {
+        // A Claude model needs no local model until a private window asks for one.
+        let local = !self.model.is_claude();
+        if (local && !self.servers.llama.is_running()) || !self.servers.whisper.is_running() {
             self.config.check_paths(&self.model)?;
         }
         self.servers.whisper.start()?;
-        self.servers.llama.start()?;
+        if local {
+            self.servers.llama.start()?;
+        }
         if self.speaks()
             && let Some(kokoro) = &mut self.servers.kokoro
             && let Err(e) = kokoro.start()

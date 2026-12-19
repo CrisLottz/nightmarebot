@@ -1,0 +1,430 @@
+//! Claude through the Anthropic API: an optional model for the tray's Model menu, billed by use.
+//!
+//! What it sends: the request, the window's title and its list of controls (their names, kinds
+//! and the text in them) and, when that list is not enough, a screenshot of the window. Windows
+//! in the `private` list never reach it: they are answered by a local model (see `voice`).
+//!
+//! The API key is kept in the Windows Credential Manager (`wayfinder-cli cloud key`), never in
+//! the settings file; `ANTHROPIC_API_KEY` works too. Wayfinder adds up what each answer cost in
+//! `claude_spend.json` and stops asking Claude for the month at `[claude] monthly_limit_usd`.
+//! That count is worked out from the token counts the API returns; the account's own prepaid
+//! balance is the limit that cannot be passed.
+
+use std::sync::Mutex;
+use std::time::Instant;
+
+use anthropic::types::messages::{
+    Base64ImageSource, Base64ImageSourceMediaType, ContentBlockParam, ImageBlockParam,
+    JsonOutputFormat, MessageCreateParams, MessageParam, OutputConfig, StopReason,
+    ThinkingConfigAdaptive, ThinkingConfigDisabled, Usage,
+};
+use anyhow::{Context, Result, anyhow, bail};
+use log::info;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use windows::Win32::Foundation::HGLOBAL;
+use windows::Win32::Security::Credentials::{
+    CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW,
+    CredWriteW,
+};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard,
+};
+use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+use windows::Win32::System::Ole::CF_UNICODETEXT;
+use windows::core::{HSTRING, PWSTR};
+
+use crate::clock::Stamp;
+use crate::config::data_dir;
+
+/// The entry in the Windows Credential Manager that holds the API key.
+pub const CREDENTIAL: &str = "Wayfinder/Anthropic API key";
+
+/// A Claude model, ready to answer.
+pub struct Claude {
+    client: anthropic::Client,
+    /// The SDK is asynchronous; Wayfinder's requests run on plain threads and wait here.
+    runtime: tokio::runtime::Runtime,
+    model: String,
+    prices: Prices,
+    limit_usd: f64,
+    /// Requests from the tray and the terminal must not add to the month's count at once.
+    ledger: Mutex<()>,
+}
+
+/// US$ per million tokens.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Prices {
+    pub input: f64,
+    pub output: f64,
+}
+
+impl Claude {
+    /// `model` is the API's model name, such as `claude-haiku-5-5`; `prices` override the ones
+    /// Wayfinder knows (it refuses a model whose price it does not know, so the limit holds).
+    pub fn new(model: &str, prices: Option<Prices>, limit_usd: f64) -> Result<Self> {
+        let prices = prices.or_else(|| known_prices(model)).with_context(|| {
+            format!(
+                "Wayfinder does not know what {model} costs: set input_price and output_price \
+                     (US$ per million tokens) in its [[models]] entry"
+            )
+        })?;
+        let client = match stored_key() {
+            Some(key) => anthropic::Client::new(key)?,
+            None => anthropic::Client::from_env().map_err(|_| {
+                anyhow!(
+                    "there is no Claude API key: copy it and run `wayfinder-cli cloud key` \
+                     (or set ANTHROPIC_API_KEY)"
+                )
+            })?,
+        };
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("claude")
+            .enable_all()
+            .build()?;
+        Ok(Self {
+            client,
+            runtime,
+            model: model.to_string(),
+            prices,
+            limit_usd,
+            ledger: Mutex::new(()),
+        })
+    }
+
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    /// One question: `system`, then `parts` (text, and a PNG screenshot as a `data:` URL, in the
+    /// shape the local model server takes), answered as JSON that matches `schema`.
+    pub fn ask(&self, system: &str, parts: &[Value], schema: &str, think: bool) -> Result<String> {
+        let spent = Spend::load();
+        if spent.usd >= self.limit_usd {
+            bail!(
+                "Claude has used this month's limit (US${:.2} of US${:.2}, [claude] \
+                 monthly_limit_usd): choose a local model in the menu",
+                spent.usd,
+                self.limit_usd
+            );
+        }
+        let schema: Value = serde_json::from_str(schema).context("the answer's schema")?;
+        let mut content: Vec<ContentBlockParam> = Vec::new();
+        for part in parts {
+            match part["type"].as_str() {
+                Some("text") => content.push(part["text"].as_str().unwrap_or_default().into()),
+                Some("image_url") => {
+                    let url = part["image_url"]["url"].as_str().unwrap_or_default();
+                    let data = url
+                        .strip_prefix("data:image/png;base64,")
+                        .context("only PNG screenshots are sent to Claude")?;
+                    let source = Base64ImageSource::builder()
+                        .data(data)
+                        .media_type(Base64ImageSourceMediaType::Png)
+                        .build();
+                    content.push(ImageBlockParam::new(source).into());
+                }
+                other => bail!("a part of the question Claude does not take: {other:?}"),
+            }
+        }
+        let params = MessageCreateParams::new(
+            self.model.as_str(),
+            [MessageParam::user(content)],
+            if think { 4096 } else { 1024 },
+        )
+        .system(system)
+        .output_config(OutputConfig::new().format(JsonOutputFormat::new(for_claude(schema))));
+        // Thinking off answers fastest; a task that asks for thinking gets the adaptive kind.
+        let params = if think {
+            params.thinking(ThinkingConfigAdaptive::new())
+        } else {
+            params.thinking(ThinkingConfigDisabled::new())
+        };
+        let started = Instant::now();
+        let message = self
+            .runtime
+            .block_on(async { self.client.messages().create(&params).await })
+            .map_err(|e| anyhow!("Claude: {e}"))?;
+        let cost = self.cost(&message.usage);
+        let total = self.record(cost, &message.usage);
+        info!(
+            "{}: {} tokens in, {} out, US${cost:.5} ({}/month: US${total:.4}), {} ms",
+            self.model,
+            message.usage.input_tokens,
+            message.usage.output_tokens,
+            Stamp::now().month(),
+            started.elapsed().as_millis()
+        );
+        match message.stop_reason {
+            Some(StopReason::EndTurn) => Ok(message.text()),
+            Some(StopReason::Refusal) => bail!("Claude declined to answer"),
+            Some(StopReason::MaxTokens) => bail!("Claude's answer was cut off"),
+            other => bail!("Claude stopped early: {other:?}"),
+        }
+    }
+
+    /// What one answer cost, from the token counts the API returned.
+    fn cost(&self, usage: &Usage) -> f64 {
+        let written = usage.cache_creation_input_tokens.unwrap_or(0);
+        let read = usage.cache_read_input_tokens.unwrap_or(0);
+        let mut prices = self.prices;
+        // Claude Haiku 5.5 costs five times as much for a prompt over 100,000 tokens.
+        if self.model.starts_with("claude-haiku-5-5")
+            && usage.input_tokens + written + read > 100_000
+        {
+            prices = Prices {
+                input: prices.input * 5.0,
+                output: prices.output * 5.0,
+            };
+        }
+        let input = usage.input_tokens as f64 + written as f64 * 1.25 + read as f64 * 0.1;
+        (input * prices.input + usage.output_tokens as f64 * prices.output) / 1_000_000.0
+    }
+
+    /// Adds an answer to the month's count; returns the month's total.
+    fn record(&self, cost: f64, usage: &Usage) -> f64 {
+        let _one_at_a_time = self.ledger.lock();
+        let mut spend = Spend::load();
+        spend.usd += cost;
+        spend.requests += 1;
+        spend.input_tokens += usage.input_tokens.max(0) as u64;
+        spend.output_tokens += usage.output_tokens.max(0) as u64;
+        if let Err(e) = spend.save() {
+            log::warn!("could not save what Claude cost: {e:#}");
+        }
+        spend.usd
+    }
+}
+
+/// The prices Wayfinder knows, in US$ per million tokens (prompts up to 100,000 tokens).
+pub fn known_prices(model: &str) -> Option<Prices> {
+    let (input, output) = if model.starts_with("claude-haiku-5-5") {
+        (0.10, 0.50)
+    } else if model.starts_with("claude-sonnet-5") {
+        (2.0, 10.0)
+    } else if model.starts_with("claude-opus-5-5") {
+        (4.0, 20.0)
+    } else {
+        return None;
+    };
+    Some(Prices { input, output })
+}
+
+/// What Claude cost this month.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Spend {
+    /// `2026-12`: a new month starts again from zero.
+    pub month: String,
+    pub usd: f64,
+    pub requests: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
+impl Spend {
+    pub fn load() -> Self {
+        let month = Stamp::now().month();
+        let saved: Option<Spend> = data_dir()
+            .ok()
+            .and_then(|dir| std::fs::read_to_string(dir.join("claude_spend.json")).ok())
+            .and_then(|text| serde_json::from_str(&text).ok());
+        match saved {
+            Some(spend) if spend.month == month => spend,
+            _ => Self {
+                month,
+                ..Self::default()
+            },
+        }
+    }
+
+    fn save(&self) -> Result<()> {
+        let dir = data_dir()?;
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(
+            dir.join("claude_spend.json"),
+            serde_json::to_string_pretty(self)?,
+        )?;
+        Ok(())
+    }
+}
+
+/// The local model server's schema, made acceptable to the API (which answers 400 to what it
+/// does not support): no numeric or array-length limits (Wayfinder checks those itself),
+/// `additionalProperties: false` on every object, and a task step's element name as plain text
+/// instead of the list of the window's names. That keeps the schema the same on every step, so
+/// the API compiles it once and keeps it for a day instead of compiling a new one each step.
+pub fn for_claude(schema: Value) -> Value {
+    match schema {
+        Value::Object(object) => {
+            let names_or_null = object
+                .get("anyOf")
+                .and_then(Value::as_array)
+                .is_some_and(|a| {
+                    a.len() == 2
+                        && a.iter().any(|b| b.get("enum").is_some())
+                        && a.iter()
+                            .any(|b| b.get("type") == Some(&Value::from("null")))
+                });
+            if names_or_null {
+                return serde_json::json!({ "type": ["string", "null"] });
+            }
+            let mut out = Map::new();
+            for (key, value) in object {
+                match key.as_str() {
+                    "minimum" | "maximum" | "maxItems" | "minLength" | "maxLength" => {}
+                    "minItems" if value.as_u64().is_some_and(|n| n > 1) => {}
+                    _ => {
+                        out.insert(key, for_claude(value));
+                    }
+                }
+            }
+            if out.contains_key("properties") {
+                out.insert("additionalProperties".into(), Value::Bool(false));
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(for_claude).collect()),
+        other => other,
+    }
+}
+
+/// The key saved with `store_key`, if any.
+pub fn stored_key() -> Option<String> {
+    let target = HSTRING::from(CREDENTIAL);
+    let mut credential: *mut CREDENTIALW = std::ptr::null_mut();
+    unsafe {
+        CredReadW(&target, CRED_TYPE_GENERIC, None, &mut credential).ok()?;
+        let c = &*credential;
+        let bytes =
+            std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize).to_vec();
+        CredFree(credential as *const _);
+        String::from_utf8(bytes).ok()
+    }
+}
+
+/// Saves the API key in the Windows Credential Manager, for this Windows user only.
+pub fn store_key(key: &str) -> Result<()> {
+    let key = key.trim();
+    if !key.starts_with("sk-ant-") || key.chars().any(char::is_whitespace) || key.len() < 40 {
+        bail!("that does not look like an Anthropic API key (they start with sk-ant-)");
+    }
+    let target = HSTRING::from(CREDENTIAL);
+    let user = HSTRING::from("wayfinder");
+    let mut blob = key.as_bytes().to_vec();
+    let credential = CREDENTIALW {
+        Type: CRED_TYPE_GENERIC,
+        TargetName: PWSTR(target.as_ptr() as *mut _),
+        CredentialBlobSize: blob.len() as u32,
+        CredentialBlob: blob.as_mut_ptr(),
+        Persist: CRED_PERSIST_LOCAL_MACHINE,
+        UserName: PWSTR(user.as_ptr() as *mut _),
+        ..Default::default()
+    };
+    unsafe { CredWriteW(&credential, 0) }.context("saving the key in the Credential Manager")?;
+    Ok(())
+}
+
+/// Deletes the saved key; false when there was none.
+pub fn forget_key() -> bool {
+    let target = HSTRING::from(CREDENTIAL);
+    unsafe { CredDeleteW(&target, CRED_TYPE_GENERIC, None) }.is_ok()
+}
+
+/// The text on the clipboard, which is then emptied (for the API key, so it does not linger).
+pub fn take_clipboard_text() -> Result<String> {
+    unsafe {
+        OpenClipboard(None).context("opening the clipboard")?;
+        let text = (|| -> Result<String> {
+            let handle = GetClipboardData(CF_UNICODETEXT.0 as u32)
+                .context("the clipboard has no text: copy the key first")?;
+            let global = HGLOBAL(handle.0);
+            let pointer = GlobalLock(global) as *const u16;
+            if pointer.is_null() {
+                bail!("could not read the clipboard");
+            }
+            let mut len = 0;
+            while *pointer.add(len) != 0 {
+                len += 1;
+            }
+            let text = String::from_utf16_lossy(std::slice::from_raw_parts(pointer, len));
+            let _ = GlobalUnlock(global);
+            Ok(text)
+        })();
+        if text.is_ok() {
+            let _ = EmptyClipboard();
+        }
+        let _ = CloseClipboard();
+        text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn schemas_lose_what_the_api_refuses() {
+        let point = json!({
+            "type": "object",
+            "properties": {
+                "point": {
+                    "type": ["array", "null"],
+                    "items": { "type": "integer", "minimum": 0, "maximum": 1000 },
+                    "minItems": 2,
+                    "maxItems": 2
+                },
+                "reply": { "type": "string" }
+            },
+            "required": ["point", "reply"]
+        });
+        assert_eq!(
+            for_claude(point),
+            json!({
+                "type": "object",
+                "properties": {
+                    "point": { "type": ["array", "null"], "items": { "type": "integer" } },
+                    "reply": { "type": "string" }
+                },
+                "required": ["point", "reply"],
+                "additionalProperties": false
+            })
+        );
+    }
+
+    #[test]
+    fn a_step_names_its_element_in_plain_text() {
+        let step: Value = serde_json::from_str(
+            r#"{"type":"object","properties":{"reply":{"type":"string"},"action":{"enum":["click","type","press","done","stop"]},"name":{"anyOf":[{"enum":["Seven","Plus"]},{"type":"null"}]},"text":{"type":"string"}},"required":["reply","action","name","text"]}"#,
+        )
+        .unwrap();
+        let fixed = for_claude(step);
+        assert_eq!(
+            fixed["properties"]["name"],
+            json!({ "type": ["string", "null"] })
+        );
+        assert_eq!(
+            fixed["properties"]["action"]["enum"],
+            json!(["click", "type", "press", "done", "stop"])
+        );
+        assert_eq!(fixed["additionalProperties"], json!(false));
+        // The order of the properties is kept: what the step is comes before the action.
+        let keys: Vec<&String> = fixed["properties"].as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["reply", "action", "name", "text"]);
+    }
+
+    #[test]
+    fn prices_are_known_for_the_current_models() {
+        assert_eq!(known_prices("claude-haiku-5-5").unwrap().input, 0.10);
+        assert_eq!(known_prices("claude-sonnet-5-5").unwrap().output, 10.0);
+        assert!(known_prices("claude-something-else").is_none());
+    }
+
+    #[test]
+    fn keys_are_checked_before_saving() {
+        assert!(store_key("not a key").is_err());
+        assert!(store_key("sk-ant-short").is_err());
+    }
+}

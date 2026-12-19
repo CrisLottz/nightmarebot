@@ -56,6 +56,8 @@ pub struct Config {
     pub vm: VmConfig,
     /// Saying the answers out loud.
     pub voice: VoiceConfig,
+    /// Claude models in the Model menu (`claude` in a `[[models]]` entry).
+    pub claude: ClaudeConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -101,6 +103,22 @@ impl Default for VoiceConfig {
 impl VoiceConfig {
     pub fn uses_kokoro(&self) -> bool {
         self.speak && self.engine.eq_ignore_ascii_case("kokoro")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClaudeConfig {
+    /// Wayfinder stops asking Claude for the rest of the month once its answers have cost this
+    /// much, worked out from the token counts the API returns (US$).
+    pub monthly_limit_usd: f64,
+}
+
+impl Default for ClaudeConfig {
+    fn default() -> Self {
+        Self {
+            monthly_limit_usd: 4.5,
+        }
     }
 }
 
@@ -170,6 +188,13 @@ pub struct ModelChoice {
     pub mmproj: PathBuf,
     /// Extra `llama-server` arguments for this model only.
     pub extra_args: Vec<String>,
+    /// A Claude model through the Anthropic API, such as `claude-haiku-5-5`, instead of the files
+    /// above: paid by use, and never asked about a window in the `private` list (a local model
+    /// answers those).
+    pub claude: String,
+    /// What the Claude model costs, in US$ per million tokens, when Wayfinder does not know it.
+    pub input_price: Option<f64>,
+    pub output_price: Option<f64>,
 }
 
 impl Default for ModelChoice {
@@ -179,7 +204,25 @@ impl Default for ModelChoice {
             model: PathBuf::new(),
             mmproj: PathBuf::new(),
             extra_args: Vec::new(),
+            claude: String::new(),
+            input_price: None,
+            output_price: None,
         }
+    }
+}
+
+impl ModelChoice {
+    /// Whether this choice is a Claude model through the API rather than a local file.
+    pub fn is_claude(&self) -> bool {
+        !self.claude.trim().is_empty()
+    }
+
+    /// The prices set in the settings, when both are.
+    pub fn prices(&self) -> Option<crate::claude::Prices> {
+        Some(crate::claude::Prices {
+            input: self.input_price?,
+            output: self.output_price?,
+        })
     }
 }
 
@@ -229,6 +272,7 @@ impl Default for Config {
             wake: WakeConfig::default(),
             vm: VmConfig::default(),
             voice: VoiceConfig::default(),
+            claude: ClaudeConfig::default(),
         }
     }
 }
@@ -315,19 +359,33 @@ impl Config {
             name,
             model: self.llama.model.clone(),
             mmproj: self.llama.mmproj.clone(),
-            extra_args: Vec::new(),
+            ..ModelChoice::default()
         }]
+    }
+
+    /// The local model for `chosen`: itself, or, when it is a Claude model, the first local one
+    /// in the list (it answers about private windows). `None` when there is no local model.
+    pub fn local_model(&self, chosen: &ModelChoice) -> Option<ModelChoice> {
+        if !chosen.is_claude() {
+            return Some(chosen.clone());
+        }
+        self.model_choices().into_iter().find(|m| !m.is_claude())
     }
 
     /// Every path the model servers need for `model`, checked before starting them.
     pub fn check_paths(&self, model: &ModelChoice) -> Result<()> {
-        let required = [
-            ("llama.server", &self.llama.server),
-            ("model", &model.model),
-            ("mmproj", &model.mmproj),
+        let mut required = vec![
             ("whisper.server", &self.whisper.server),
             ("whisper.model", &self.whisper.model),
         ];
+        // A Claude model needs no local files of its own.
+        if !model.is_claude() {
+            required.extend([
+                ("llama.server", &self.llama.server),
+                ("model", &model.model),
+                ("mmproj", &model.mmproj),
+            ]);
+        }
         let missing: Vec<String> = required
             .iter()
             .filter(|(_, p)| p.as_os_str().is_empty() || !p.exists())

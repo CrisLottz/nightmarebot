@@ -41,6 +41,7 @@ pub struct Strings {
     pub wake_failed: &'static str,
     pub no_guest: &'static str,
     pub speak_answers: &'static str,
+    pub private_needs_local: &'static str,
     // The journal's digest.
     pub requests: &'static str,
     pub request_one: &'static str,
@@ -98,6 +99,7 @@ pub static EN: Strings = Strings {
     wake_failed: "The wake word is off",
     no_guest: "This VM has no Wayfinder agent: run wayfinder-guest.exe inside it",
     speak_answers: "Say the answers out loud",
+    private_needs_local: "This window is private and Claude never sees private windows: add a local model to the settings to ask about it.",
     requests: "requests",
     request_one: "request",
     answered: "answered",
@@ -154,6 +156,7 @@ pub static ES: Strings = Strings {
     wake_failed: "La palabra de activación está apagada",
     no_guest: "Esta VM no tiene el agente de Wayfinder: abre wayfinder-guest.exe dentro de ella",
     speak_answers: "Decir las respuestas en voz alta",
+    private_needs_local: "Esta ventana es privada y Claude nunca ve ventanas privadas: agrega un modelo local en la configuración para preguntar por ella.",
     requests: "peticiones",
     request_one: "petición",
     answered: "respondidas",

@@ -142,9 +142,9 @@ With `[voice] speak = true` it also says the answer, in the language you asked i
 | `engine` | What | Setup | A short answer |
 | --- | --- | --- | --- |
 | `windows` | The voices installed in Windows (Settings → Time & language → Speech), through WinRT | none; a language with no voice installed stays silent | about 0.2 s |
-| `kokoro` | [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) (Apache 2.0), a small neural voice that sounds far more natural, in English and Spanish among others | a Python with `kokoro-onnx`, and its two model files | about 2 s on 2 CPU threads |
+| `kokoro` | [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) (Apache 2.0), a small neural voice that sounds far more natural, in English and Spanish among others | a Python with `kokoro-onnx`, and its two model files | about 1.5 s a sentence on 2 CPU threads |
 
-Kokoro runs in a small local server (`tts/kokoro_server.py`, built into Wayfinder and written next to its data) that starts and stops with the model servers, listens on 127.0.0.1 only, runs at low priority and never logs what it says. With `onnxruntime-directml` in that Python it uses the GPU instead; on an 8 GB card that already holds the screen and speech models, the CPU leaves them their room. The answer is on screen first: the voice follows while you look.
+Kokoro runs in a small local server (`tts/kokoro_server.py`, built into Wayfinder and written next to its data) that starts and stops with the model servers, listens on 127.0.0.1 only, runs at low priority and never logs what it says. It runs on the CPU: Kokoro's model does not run on DirectML today (it stops at one of its layers), and if that Python has `onnxruntime-directml` the server finds out while loading and uses the CPU. The answer is on screen first and the voice follows a sentence at a time: the first sentence is heard about 1.5 s after the answer, and the next is made while it plays. `threads = 4` in `[voice]` makes each sentence about a quarter faster, for more CPU while it speaks.
 
 ```powershell
 .\target\release\wayfinder-cli.exe voices                         # the voices Windows has
@@ -227,7 +227,7 @@ Both are click-through, always-on-top layered windows that never take the focus.
 | Screen model | [Holo3.1-4B](https://huggingface.co/Hcompany) (Apache 2.0), a 4B vision model trained to use computers, in [llama.cpp](https://github.com/ggml-org/llama.cpp) `llama-server` | GPU (Vulkan, so AMD and NVIDIA alike), about 4 GB of VRAM |
 | Wake word | openWakeWord's melspectrogram and speech-embedding models (in tract), then a small network per name | CPU, about 4 ms every 80 ms |
 | Guest agent | `wayfinder-guest.exe` inside a Hyper-V VM: UI Automation there, over a Hyper-V socket | the VM's CPU, only when asked |
-| Voice | Windows' own voices, or [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) through kokoro-onnx (optional) | CPU, a moment per answer |
+| Voice | Windows' own voices, or [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) through kokoro-onnx (optional), a sentence at a time | CPU, about 1.5 s before the first sentence |
 | Claude (optional) | A Claude model through the Anthropic API, picked in the Model menu; never for private windows | Anthropic's servers, paid per question |
 | Speech | Whisper large-v3-turbo in [whisper.cpp](https://github.com/ggml-org/whisper.cpp) `whisper-server`, language detected per request; its encoder looks at 15 s of audio instead of 30, which halves the time per request (0.6 s for a short question) | GPU, about 1.6 GB of VRAM |
 

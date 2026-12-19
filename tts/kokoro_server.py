@@ -38,17 +38,28 @@ def load(models: Path, threads: int):
     import onnxruntime as ort
     from kokoro_onnx import Kokoro
 
-    options = ort.SessionOptions()
-    options.intra_op_num_threads = threads
-    options.inter_op_num_threads = 1
-    # The GPU when onnxruntime-directml is installed, else the CPU.
-    providers = [
-        p
-        for p in ("DmlExecutionProvider", "CPUExecutionProvider")
-        if p in ort.get_available_providers()
-    ]
-    session = ort.InferenceSession(str(models / "kokoro-v1.0.onnx"), options, providers=providers)
-    return Kokoro.from_session(session, str(models / "voices-v1.0.bin"))
+    def on(providers):
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = threads
+        options.inter_op_num_threads = 1
+        if "DmlExecutionProvider" in providers:
+            # DirectML refuses memory patterns and parallel execution.
+            options.enable_mem_pattern = False
+            options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        session = ort.InferenceSession(str(models / "kokoro-v1.0.onnx"), options, providers=providers)
+        kokoro = Kokoro.from_session(session, str(models / "voices-v1.0.bin"))
+        # The first sentence is the slowest: it is made here, while nobody waits for it.
+        kokoro.create("Ready.", voice="af_heart", speed=1.0, lang="en-us")
+        return kokoro
+
+    # The GPU when onnxruntime-directml is installed and can run the model, else the CPU.
+    # (kokoro-v1.0.onnx stops at a ConvTranspose layer on DirectML as of onnxruntime 1.24.)
+    if "DmlExecutionProvider" in ort.get_available_providers():
+        try:
+            return on(["DmlExecutionProvider", "CPUExecutionProvider"])
+        except Exception as e:
+            print(f"the GPU cannot run Kokoro ({type(e).__name__}); using the CPU", flush=True)
+    return on(["CPUExecutionProvider"])
 
 
 def to_wav(samples, rate: int) -> bytes:

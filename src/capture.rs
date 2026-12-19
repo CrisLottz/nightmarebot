@@ -1,16 +1,86 @@
-//! Screenshots of a screen rectangle, scaled down and encoded as PNG for the model.
+//! Screenshots of one window, scaled down and encoded as PNG for the model.
 //!
-//! GDI's `BitBlt` from the screen reads the composited desktop. It takes a few tens of
-//! milliseconds at 1080p, which is nothing next to the model's time, and needs no extra setup.
+//! The window paints itself into a bitmap (`PrintWindow` with full content), so the picture is
+//! of that window only, even when another window covers part of it: what is on top (a password
+//! manager, a chat) never reaches the model. Copying the screen instead (`BitBlt`) is the
+//! fallback for the rare window that paints nothing, and only while that window is in front.
 //! Wayfinder's own overlay never shows up: its windows are excluded from capture.
 
 use anyhow::{Result, bail};
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SRCCOPY, SelectObject,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, HBITMAP, HDC, ReleaseDC, SRCCOPY,
+    SelectObject,
+};
+use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetWindowRect, PW_RENDERFULLCONTENT,
 };
 
-use crate::uia::Rect;
+use crate::uia::{ForegroundWindow, Rect};
+
+/// Captures what `window` shows inside its visible frame, as the window paints it.
+pub fn capture_window(window: &ForegroundWindow) -> Result<Image> {
+    let hwnd = HWND(window.hwnd as *mut _);
+    let painted = unsafe { painted_by_window(hwnd, window.rect) };
+    match painted {
+        Ok(image) if !image.is_black() => Ok(image),
+        other => {
+            if unsafe { GetForegroundWindow() } != hwnd {
+                bail!(
+                    "\"{}\" did not paint itself for the screenshot; bring it to the front and try again",
+                    window.title
+                );
+            }
+            if let Err(e) = other {
+                log::warn!("the window did not paint itself ({e:#}); copying the screen");
+            }
+            capture(window.rect)
+        }
+    }
+}
+
+/// The window paints its whole rectangle (borders included) into a bitmap; the visible frame
+/// is cut out of it.
+unsafe fn painted_by_window(hwnd: HWND, visible: Rect) -> Result<Image> {
+    let mut full = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut full)? };
+    let full: Rect = full.into();
+    if full.is_empty() || visible.is_empty() {
+        bail!("the window has no size");
+    }
+    let (fw, fh) = (full.width(), full.height());
+    let bgra = unsafe {
+        with_bitmap(fw, fh, |memory, _| {
+            if !PrintWindow(hwnd, memory, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool() {
+                bail!("PrintWindow failed");
+            }
+            Ok(())
+        })?
+    };
+    // The visible frame inside the full rectangle, clamped to it.
+    let left = (visible.left - full.left).clamp(0, fw);
+    let top = (visible.top - full.top).clamp(0, fh);
+    let right = (visible.right - full.left).clamp(left, fw);
+    let bottom = (visible.bottom - full.top).clamp(top, fh);
+    let (w, h) = (right - left, bottom - top);
+    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+    for y in top..bottom {
+        let row = &bgra[((y * fw + left) * 4) as usize..((y * fw + right) * 4) as usize];
+        rgb.extend(
+            row.as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|&[b, g, r, _]| [r, g, b]),
+        );
+    }
+    Ok(Image {
+        width: w as u32,
+        height: h as u32,
+        rgb,
+    })
+}
 
 /// An RGB image, 3 bytes per pixel, rows top to bottom.
 #[derive(Debug, Clone)]
@@ -20,29 +90,54 @@ pub struct Image {
     pub rgb: Vec<u8>,
 }
 
-/// Captures a rectangle of the screen, in physical pixels.
-pub fn capture(rect: Rect) -> Result<Image> {
+/// Copies a rectangle of the screen, in physical pixels: whatever is on top there.
+fn capture(rect: Rect) -> Result<Image> {
     if rect.is_empty() {
         bail!("nothing to capture: the rectangle is empty");
     }
     let (w, h) = (rect.width(), rect.height());
+    let bgra = unsafe {
+        with_bitmap(w, h, |memory, screen| {
+            BitBlt(
+                memory,
+                0,
+                0,
+                w,
+                h,
+                Some(screen),
+                rect.left,
+                rect.top,
+                SRCCOPY,
+            )?;
+            Ok(())
+        })?
+    };
+    let rgb = bgra
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|&[b, g, r, _]| [r, g, b])
+        .collect();
+    Ok(Image {
+        width: w as u32,
+        height: h as u32,
+        rgb,
+    })
+}
+
+/// A `w`×`h` bitmap selected into a memory DC for `paint`, then read back as BGRA rows.
+unsafe fn with_bitmap(
+    w: i32,
+    h: i32,
+    paint: impl FnOnce(HDC, HDC) -> Result<()>,
+) -> Result<Vec<u8>> {
     let mut bgra = vec![0u8; (w * h * 4) as usize];
     unsafe {
         let screen = GetDC(None);
         let memory = CreateCompatibleDC(Some(screen));
-        let bitmap = CreateCompatibleBitmap(screen, w, h);
+        let bitmap: HBITMAP = CreateCompatibleBitmap(screen, w, h);
         let previous = SelectObject(memory, bitmap.into());
-        let copied = BitBlt(
-            memory,
-            0,
-            0,
-            w,
-            h,
-            Some(screen),
-            rect.left,
-            rect.top,
-            SRCCOPY,
-        );
+        let painted = paint(memory, screen);
         let mut info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -68,25 +163,20 @@ pub fn capture(rect: Rect) -> Result<Image> {
         let _ = DeleteObject(bitmap.into());
         let _ = DeleteDC(memory);
         ReleaseDC(None, screen);
-        copied?;
+        painted?;
         if lines != h {
-            bail!("the screen capture returned {lines} of {h} rows");
+            bail!("the capture returned {lines} of {h} rows");
         }
     }
-    let rgb = bgra
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .flat_map(|&[b, g, r, _]| [r, g, b])
-        .collect();
-    Ok(Image {
-        width: w as u32,
-        height: h as u32,
-        rgb,
-    })
+    Ok(bgra)
 }
 
 impl Image {
+    /// Some windows paint nothing for `PrintWindow`: all black.
+    pub fn is_black(&self) -> bool {
+        self.rgb.iter().all(|&v| v == 0)
+    }
+
     /// Scales the image down so its longest side is at most `max_side`, averaging the pixels each
     /// output pixel covers (a box filter keeps small text readable better than skipping pixels).
     pub fn fit(&self, max_side: u32) -> Image {

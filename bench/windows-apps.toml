@@ -1,0 +1,81 @@
+# Questions about Windows' own Calculator and Paint (with a new, empty picture), in English and
+# Spanish, for `wayfinder-cli bench`. Open both apps first; the names are those of an English
+# Windows.
+#
+#   wayfinder-cli bench bench/windows-apps.toml                 accessibility list, then screenshot
+#   wayfinder-cli bench bench/windows-apps.toml --screenshot    screenshot only
+
+[[question]]
+window = "Calculator"
+ask = "how do I switch to the scientific calculator?"
+answer = ["Open Navigation"]
+
+[[question]]
+window = "Calculator"
+ask = "¿cómo convierto de dólares a euros?"
+answer = ["Open Navigation"]
+
+[[question]]
+window = "Calculator"
+ask = "¿dónde saco la raíz cuadrada?"
+answer = ["Square root"]
+
+[[question]]
+window = "Calculator"
+ask = "where is the memory list?"
+answer = ["Memory"]
+
+[[question]]
+window = "Calculator"
+ask = "¿dónde veo el historial?"
+answer = ["History"]
+
+[[question]]
+window = "Untitled - Paint"
+ask = "how do I resize the image?"
+answer = ["Resize and skew"]
+
+[[question]]
+window = "Untitled - Paint"
+ask = "¿cómo relleno un área con un color?"
+answer = ["Fill"]
+
+[[question]]
+window = "Untitled - Paint"
+ask = "where do I add text?"
+answer = ["Text"]
+
+[[question]]
+window = "Untitled - Paint"
+ask = "¿dónde cambio el grosor del pincel?"
+answer = ["Size"]
+
+[[question]]
+window = "Untitled - Paint"
+ask = "¿cómo borro una parte del dibujo?"
+answer = ["Eraser"]
+
+[[question]]
+window = "Untitled - Paint"
+ask = "how do I rotate the picture?"
+answer = ["Rotate"]
+
+[[question]]
+window = "Untitled - Paint"
+ask = "¿dónde quito el fondo de una foto?"
+answer = ["Remove background"]
+
+[[question]]
+window = "Untitled - Paint"
+ask = "how do I pick a color from the image?"
+answer = ["Color picker"]
+
+[[question]]
+window = "Untitled - Paint"
+ask = "¿cómo dibujo una estrella?"
+answer = ["Four-point star", "Five-point star", "Six-point star"]
+
+[[question]]
+window = "Untitled - Paint"
+ask = "where do I turn on the gridlines?"
+answer = ["View"]

@@ -8,6 +8,7 @@ use std::fs::File;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -21,7 +22,7 @@ use windows::Win32::System::JobObjects::{
 };
 use windows::core::PCWSTR;
 
-use crate::config::{Config, data_dir};
+use crate::config::{Config, ModelChoice, data_dir};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const READY_TIMEOUT: Duration = Duration::from_secs(180);
@@ -34,16 +35,21 @@ pub struct Server {
     pub port: u16,
     health_path: &'static str,
     child: Option<Child>,
+    /// When the running child was started; `None` once it has answered its health check.
+    loading_since: Option<Instant>,
+    /// A server on the port that Wayfinder did not start (one started by hand): used as it is,
+    /// never stopped.
+    adopted: bool,
 }
 
 impl Server {
-    pub fn llama(config: &Config) -> Self {
+    pub fn llama(config: &Config, model: &ModelChoice) -> Self {
         let c = &config.llama;
         let mut args = vec![
             "-m".into(),
-            c.model.display().to_string(),
+            model.model.display().to_string(),
             "--mmproj".into(),
-            c.mmproj.display().to_string(),
+            model.mmproj.display().to_string(),
             "-ngl".into(),
             "999".into(),
             "-c".into(),
@@ -65,14 +71,8 @@ impl Server {
             c.port.to_string(),
         ];
         args.extend(c.extra_args.iter().cloned());
-        Self {
-            name: "llama-server",
-            exe: c.server.clone(),
-            args,
-            port: c.port,
-            health_path: "/health",
-            child: None,
-        }
+        args.extend(model.extra_args.iter().cloned());
+        Self::new("llama-server", c.server.clone(), args, c.port)
     }
 
     pub fn whisper(config: &Config) -> Self {
@@ -82,20 +82,39 @@ impl Server {
             c.model.display().to_string(),
             "-l".into(),
             "auto".into(),
+            // Only the detected language is needed, not the probability of every other one.
+            "-nlp".into(),
+            // Whisper encodes 30 s of audio for every request, however short. A request lasts
+            // at most `max_listen_seconds`, so the encoder is told to look at that much: measured
+            // with large-v3-turbo, 0.85 s per request instead of 1.7 s. Much less than 15 s
+            // makes Whisper repeat itself.
+            "-ac".into(),
+            audio_context(config.max_listen_seconds).to_string(),
             "--host".into(),
             "127.0.0.1".into(),
             "--port".into(),
             c.port.to_string(),
         ];
         args.extend(c.extra_args.iter().cloned());
+        Self::new("whisper-server", c.server.clone(), args, c.port)
+    }
+
+    fn new(name: &'static str, exe: PathBuf, args: Vec<String>, port: u16) -> Self {
         Self {
-            name: "whisper-server",
-            exe: c.server.clone(),
+            name,
+            exe,
             args,
-            port: c.port,
+            port,
             health_path: "/health",
             child: None,
+            loading_since: None,
+            adopted: false,
         }
+    }
+
+    /// Whether this server would run the same program with the same arguments as `other`.
+    pub fn same_as(&self, other: &Server) -> bool {
+        self.exe == other.exe && self.args == other.args && self.port == other.port
     }
 
     pub fn base_url(&self) -> String {
@@ -103,25 +122,41 @@ impl Server {
     }
 
     pub fn is_running(&mut self) -> bool {
+        if self.adopted {
+            return true;
+        }
         match &mut self.child {
             Some(child) => matches!(child.try_wait(), Ok(None)),
             None => false,
         }
     }
 
-    /// Starts the server if it is not running and waits until it answers its health check.
+    /// Running and answering requests.
+    pub fn is_ready(&mut self) -> bool {
+        self.is_running() && self.loading_since.is_none()
+    }
+
+    /// Starts the server and waits until it answers its health check.
     pub fn ensure_running(&mut self) -> Result<()> {
+        self.start()?;
+        self.wait_ready(&AtomicBool::new(false)).map(|_| ())
+    }
+
+    /// Starts the server if it is not running, without waiting for it to load: the model loads
+    /// while the user is still talking.
+    pub fn start(&mut self) -> Result<()> {
         if self.is_running() {
             return Ok(());
         }
         if healthy(&self.base_url(), self.health_path) {
-            bail!(
-                "something else is already listening on port {}: change `port` for {} in the config",
-                self.port,
-                self.name
+            warn!(
+                "a {} that Wayfinder did not start is already on port {}: using it as it is",
+                self.name, self.port
             );
+            self.adopted = true;
+            self.loading_since = None;
+            return Ok(());
         }
-        let started = Instant::now();
         let log_dir = data_dir()?.join("logs");
         std::fs::create_dir_all(&log_dir)?;
         let log = File::create(log_dir.join(format!("{}.log", self.name)))?;
@@ -137,13 +172,32 @@ impl Server {
             warn!("{} is not tied to Wayfinder's lifetime: {e:#}", self.name);
         }
         self.child = Some(child);
+        self.loading_since = Some(Instant::now());
+        info!("{} starting", self.name);
+        Ok(())
+    }
 
+    /// Waits until the server answers its health check, starting it first if needed. Returns
+    /// `false` when `cancel` was set before that.
+    pub fn wait_ready(&mut self, cancel: &AtomicBool) -> Result<bool> {
+        self.start()?;
+        let Some(started) = self.loading_since else {
+            return Ok(true);
+        };
         while started.elapsed() < READY_TIMEOUT {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(false);
+            }
             if !self.is_running() {
+                self.child = None;
+                self.loading_since = None;
                 bail!(
                     "{} exited while loading; see {}",
                     self.name,
-                    log_dir.join(format!("{}.log", self.name)).display()
+                    data_dir()?
+                        .join("logs")
+                        .join(format!("{}.log", self.name))
+                        .display()
                 );
             }
             if healthy(&self.base_url(), self.health_path) {
@@ -152,7 +206,8 @@ impl Server {
                     self.name,
                     started.elapsed().as_secs_f32()
                 );
-                return Ok(());
+                self.loading_since = None;
+                return Ok(true);
             }
             std::thread::sleep(Duration::from_millis(200));
         }
@@ -165,6 +220,8 @@ impl Server {
     }
 
     pub fn stop(&mut self) {
+        self.loading_since = None;
+        self.adopted = false;
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -189,8 +246,6 @@ fn healthy(base: &str, path: &str) -> bool {
 }
 
 /// Both servers plus the idle clock that unloads them.
-// The idle clock is driven by the resident app, which comes with the overlay.
-#[allow(dead_code)]
 pub struct Servers {
     pub llama: Server,
     pub whisper: Server,
@@ -199,27 +254,49 @@ pub struct Servers {
 }
 
 impl Servers {
-    pub fn new(config: &Config) -> Self {
+    pub fn new(config: &Config, model: &ModelChoice) -> Self {
         Self {
-            llama: Server::llama(config),
+            llama: Server::llama(config, model),
             whisper: Server::whisper(config),
             last_used: Instant::now(),
-            idle_limit: match config.idle_unload_minutes {
-                0 => None,
-                m => Some(Duration::from_secs(m * 60)),
-            },
+            idle_limit: idle_limit(config),
         }
     }
 
+    /// Takes a changed config or another model: a server whose program or arguments changed is
+    /// stopped, and starts again with the new ones on the next request.
+    pub fn reconfigure(&mut self, config: &Config, model: &ModelChoice) {
+        let llama = Server::llama(config, model);
+        if !self.llama.same_as(&llama) {
+            self.llama.stop();
+            self.llama = llama;
+        }
+        let whisper = Server::whisper(config);
+        if !self.whisper.same_as(&whisper) {
+            self.whisper.stop();
+            self.whisper = whisper;
+        }
+        self.idle_limit = idle_limit(config);
+    }
+
+    /// Whether either model is in memory, or loading.
+    pub fn any_running(&mut self) -> bool {
+        self.llama.is_running() || self.whisper.is_running()
+    }
+
+    /// Stops both servers now.
+    pub fn unload(&mut self) {
+        self.llama.stop();
+        self.whisper.stop();
+    }
+
     /// Marks a request: the idle clock starts again.
-    #[allow(dead_code)]
     pub fn touch(&mut self) {
         self.last_used = Instant::now();
     }
 
     /// Stops both servers when nothing has used them for `idle_unload_minutes`. Returns whether
     /// it stopped anything.
-    #[allow(dead_code)]
     pub fn unload_if_idle(&mut self) -> bool {
         let Some(limit) = self.idle_limit else {
             return false;
@@ -237,6 +314,20 @@ impl Servers {
             self.whisper.stop();
         }
         was_running
+    }
+}
+
+/// Whisper's audio context for requests up to `seconds` long, plus a second of margin: 50
+/// frames per second, rounded up to a multiple of 64, between 15 s and the full 30 s.
+pub fn audio_context(seconds: u64) -> u32 {
+    let frames = ((seconds.clamp(2, 30) + 1) * 50) as u32;
+    frames.div_ceil(64).saturating_mul(64).clamp(768, 1500)
+}
+
+fn idle_limit(config: &Config) -> Option<Duration> {
+    match config.idle_unload_minutes {
+        0 => None,
+        m => Some(Duration::from_secs(m * 60)),
     }
 }
 
@@ -269,4 +360,16 @@ fn assign(job: HANDLE, child: &Child) -> Result<()> {
     let process = HANDLE(child.as_raw_handle());
     unsafe { AssignProcessToJobObject(job, process)? };
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_audio_context_covers_the_longest_request() {
+        assert_eq!(audio_context(15), 832);
+        assert_eq!(audio_context(5), 768);
+        assert_eq!(audio_context(60), 1500);
+    }
 }

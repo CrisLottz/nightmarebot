@@ -27,6 +27,39 @@ pub struct Config {
     /// Windows Wayfinder must never read or touch: case-insensitive substrings of the window
     /// title or of the process name (`notepad.exe`).
     pub blocked_windows: Vec<String>,
+    /// The key that starts a request: modifiers and a key joined by `+`, as `Ctrl+Alt+Space`.
+    pub hotkey: String,
+    /// Part of the microphone's name; empty uses the default microphone.
+    pub microphone: String,
+    /// The longest a spoken request may last, in seconds.
+    pub max_listen_seconds: u64,
+    /// Models the tray menu can switch between. Empty: only `llama.model` and `llama.mmproj`.
+    pub models: Vec<ModelChoice>,
+    /// The menu's language: "en", "es", or empty for Windows' display language. Answers always
+    /// follow the language of the request.
+    pub ui_language: String,
+}
+
+/// A model `llama-server` can load: the GGUF and its vision projector.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelChoice {
+    pub name: String,
+    pub model: PathBuf,
+    pub mmproj: PathBuf,
+    /// Extra `llama-server` arguments for this model only.
+    pub extra_args: Vec<String>,
+}
+
+impl Default for ModelChoice {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            model: PathBuf::new(),
+            mmproj: PathBuf::new(),
+            extra_args: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,6 +95,11 @@ impl Default for Config {
             screenshot_max_side: 1280,
             point_seconds: 10.0,
             blocked_windows: Vec::new(),
+            hotkey: "Ctrl+Alt+Space".into(),
+            microphone: String::new(),
+            max_listen_seconds: 15,
+            models: Vec::new(),
+            ui_language: String::new(),
         }
     }
 }
@@ -130,12 +168,30 @@ impl Config {
         Self::parse(&text).with_context(|| format!("in {}", path.display()))
     }
 
-    /// Every path the model servers need, checked before starting them.
-    pub fn check_paths(&self) -> Result<()> {
+    /// The models to choose from: `models`, or the one in `[llama]` when that list is empty.
+    pub fn model_choices(&self) -> Vec<ModelChoice> {
+        if !self.models.is_empty() {
+            return self.models.clone();
+        }
+        let name = self
+            .llama
+            .model
+            .file_stem()
+            .map_or_else(|| "model".to_string(), |s| s.to_string_lossy().into_owned());
+        vec![ModelChoice {
+            name,
+            model: self.llama.model.clone(),
+            mmproj: self.llama.mmproj.clone(),
+            extra_args: Vec::new(),
+        }]
+    }
+
+    /// Every path the model servers need for `model`, checked before starting them.
+    pub fn check_paths(&self, model: &ModelChoice) -> Result<()> {
         let required = [
             ("llama.server", &self.llama.server),
-            ("llama.model", &self.llama.model),
-            ("llama.mmproj", &self.llama.mmproj),
+            ("model", &model.model),
+            ("mmproj", &model.mmproj),
             ("whisper.server", &self.whisper.server),
             ("whisper.model", &self.whisper.model),
         ];
@@ -164,9 +220,105 @@ impl Config {
     }
 }
 
+/// What the user picked in the tray menu, kept between runs in `%LOCALAPPDATA%\wayfinder\state.json`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct State {
+    /// The name of the chosen model.
+    pub model: String,
+}
+
+impl State {
+    pub fn load() -> Self {
+        data_dir()
+            .ok()
+            .and_then(|dir| std::fs::read_to_string(dir.join("state.json")).ok())
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let dir = data_dir()?;
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("state.json"), serde_json::to_string_pretty(self)?)?;
+        Ok(())
+    }
+
+    /// Which of `choices` was picked; the first one when none was, or it is gone.
+    pub fn model_index(&self, choices: &[ModelChoice]) -> usize {
+        choices
+            .iter()
+            .position(|c| c.name == self.model)
+            .unwrap_or(0)
+    }
+}
+
+/// Modifier flags for `RegisterHotKey`.
+pub const MOD_ALT: u32 = 0x1;
+pub const MOD_CONTROL: u32 = 0x2;
+pub const MOD_SHIFT: u32 = 0x4;
+pub const MOD_WIN: u32 = 0x8;
+
+/// Parses `Ctrl+Alt+Space` into `RegisterHotKey`'s modifier flags and virtual-key code.
+/// Keys: Space, A–Z, 0–9, F1–F24; at least one modifier.
+pub fn parse_hotkey(text: &str) -> Result<(u32, u32)> {
+    let mut modifiers = 0;
+    let mut key = None;
+    for part in text.split('+').map(|p| p.trim().to_lowercase()) {
+        match part.as_str() {
+            "ctrl" | "control" => modifiers |= MOD_CONTROL,
+            "alt" => modifiers |= MOD_ALT,
+            "shift" => modifiers |= MOD_SHIFT,
+            "win" | "windows" => modifiers |= MOD_WIN,
+            "space" => key = Some(0x20),
+            k if k.len() == 1 && k.chars().all(|c| c.is_ascii_alphanumeric()) => {
+                key = Some(k.to_ascii_uppercase().chars().next().unwrap() as u32)
+            }
+            k if k.starts_with('f')
+                && k[1..].parse::<u32>().is_ok_and(|n| (1..=24).contains(&n)) =>
+            {
+                key = Some(0x70 + k[1..].parse::<u32>()? - 1)
+            }
+            other => bail!("{other:?} in hotkey {text:?} is not a key Wayfinder knows"),
+        }
+    }
+    match key {
+        Some(_) if modifiers == 0 => bail!("hotkey {text:?} needs Ctrl, Alt, Shift or Win"),
+        Some(k) => Ok((modifiers, k)),
+        None => bail!("hotkey {text:?} has no key"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hotkeys_parse() {
+        assert_eq!(
+            parse_hotkey("Ctrl+Alt+Space").unwrap(),
+            (MOD_CONTROL | MOD_ALT, 0x20)
+        );
+        assert_eq!(
+            parse_hotkey("win + shift + k").unwrap(),
+            (MOD_WIN | MOD_SHIFT, b'K' as u32)
+        );
+        assert_eq!(parse_hotkey("Alt+F2").unwrap(), (MOD_ALT, 0x71));
+        assert!(parse_hotkey("Space").is_err());
+        assert!(parse_hotkey("Ctrl+Banana").is_err());
+    }
+
+    #[test]
+    fn without_a_models_list_the_llama_model_is_the_only_choice() {
+        let config = Config::parse("[llama]\nmodel = 'D:\\m\\Holo.Q6_K.gguf'\n").unwrap();
+        let choices = config.model_choices();
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].name, "Holo.Q6_K");
+        let state = State {
+            model: "gone".into(),
+        };
+        assert_eq!(state.model_index(&choices), 0);
+    }
 
     #[test]
     fn the_example_parses_and_keeps_the_defaults() {
@@ -198,7 +350,11 @@ mod tests {
 
     #[test]
     fn check_paths_lists_what_is_missing() {
-        let err = Config::default().check_paths().unwrap_err().to_string();
+        let config = Config::default();
+        let err = config
+            .check_paths(&config.model_choices()[0])
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("llama.server"));
         assert!(err.contains("whisper.model"));
     }

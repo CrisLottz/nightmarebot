@@ -1,0 +1,441 @@
+//! The microphone, and what Whisper needs from it.
+//!
+//! - The microphone is opened when a request starts and closed when it ends: the Windows
+//!   microphone indicator shows exactly when Wayfinder hears you, and never otherwise.
+//! - A small voice-activity detector ends the recording about a second after you stop talking.
+//! - Whisper expects 16 kHz mono; microphones give 44.1 or 48 kHz, often stereo.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+
+/// Whisper's sample rate.
+pub const RATE: u32 = 16_000;
+
+/// Records the microphone (or, for tests, plays a WAV file as if it were the microphone) into a
+/// buffer that the caller drains as it goes.
+pub struct Recorder {
+    _stream: Option<cpal::Stream>,
+    buffer: Arc<Mutex<Vec<f32>>>,
+    rate: u32,
+    /// A file played as the microphone: its samples and how far it has been played.
+    fake: Option<(Vec<f32>, Instant)>,
+    fake_pos: usize,
+}
+
+impl Recorder {
+    /// Opens the microphone whose name contains `device` (any case), or the default one.
+    /// With the environment variable `WAYFINDER_FAKE_MIC` set to a WAV file, that file is played
+    /// instead, in real time, so the whole pipeline can be tested without speaking.
+    pub fn start(device: &str) -> Result<Self> {
+        if let Some(path) = std::env::var_os("WAYFINDER_FAKE_MIC") {
+            let (samples, rate) = read_wav(Path::new(&path))?;
+            log::info!("playing {} as the microphone", Path::new(&path).display());
+            return Ok(Self {
+                _stream: None,
+                buffer: Arc::new(Mutex::new(Vec::new())),
+                rate,
+                fake: Some((samples, Instant::now())),
+                fake_pos: 0,
+            });
+        }
+        let host = cpal::default_host();
+        let wanted = device.trim().to_lowercase();
+        let chosen = if wanted.is_empty() {
+            None
+        } else {
+            host.input_devices()?.find(|d| {
+                d.description()
+                    .is_ok_and(|desc| desc.name().to_lowercase().contains(&wanted))
+            })
+        };
+        let device = match chosen {
+            Some(d) => d,
+            None => {
+                if !wanted.is_empty() {
+                    log::warn!("no microphone matches {device:?}; using the default one");
+                }
+                host.default_input_device()
+                    .context("there is no microphone")?
+            }
+        };
+        let supported = device.default_input_config()?;
+        let channels = supported.channels() as usize;
+        let rate = supported.sample_rate();
+        let config = supported.config();
+        let buffer = Arc::new(Mutex::new(Vec::with_capacity(rate as usize * 20)));
+        let sink = buffer.clone();
+        let on_error = |e| log::warn!("microphone: {e}");
+        let stream = match supported.sample_format() {
+            cpal::SampleFormat::F32 => device.build_input_stream(
+                config,
+                move |data: &[f32], _: &_| push(&sink, data, channels, |s| s),
+                on_error,
+                None,
+            )?,
+            cpal::SampleFormat::I16 => device.build_input_stream(
+                config,
+                move |data: &[i16], _: &_| push(&sink, data, channels, |s| s as f32 / 32768.0),
+                on_error,
+                None,
+            )?,
+            cpal::SampleFormat::I32 => device.build_input_stream(
+                config,
+                move |data: &[i32], _: &_| {
+                    push(&sink, data, channels, |s| s as f32 / 2_147_483_648.0)
+                },
+                on_error,
+                None,
+            )?,
+            cpal::SampleFormat::U16 => device.build_input_stream(
+                config,
+                move |data: &[u16], _: &_| {
+                    push(&sink, data, channels, |s| (s as f32 - 32768.0) / 32768.0)
+                },
+                on_error,
+                None,
+            )?,
+            other => bail!("the microphone gives {other:?} samples, which Wayfinder does not read"),
+        };
+        stream.play()?;
+        Ok(Self {
+            _stream: Some(stream),
+            buffer,
+            rate,
+            fake: None,
+            fake_pos: 0,
+        })
+    }
+
+    pub fn rate(&self) -> u32 {
+        self.rate
+    }
+
+    /// The mono samples recorded since the last call, at `rate()`.
+    pub fn drain(&mut self) -> Vec<f32> {
+        if let Some((samples, started)) = &self.fake {
+            let due = (started.elapsed().as_secs_f64() * self.rate as f64) as usize;
+            let end = due.min(samples.len());
+            let out = samples[self.fake_pos.min(end)..end].to_vec();
+            self.fake_pos = end;
+            // After the file, silence, as a quiet room would give.
+            if end == samples.len() && out.is_empty() {
+                return vec![0.0; (self.rate / 20) as usize];
+            }
+            return out;
+        }
+        std::mem::take(&mut *self.buffer.lock().unwrap())
+    }
+}
+
+/// The names of the microphones, the default one first.
+pub fn microphones() -> Result<Vec<String>> {
+    let host = cpal::default_host();
+    let name = |d: &cpal::Device| d.description().ok().map(|d| d.name().to_string());
+    let default = host.default_input_device().as_ref().and_then(name);
+    let mut names: Vec<String> = host.input_devices()?.filter_map(|d| name(&d)).collect();
+    if let Some(default) = default {
+        names.retain(|n| *n != default);
+        names.insert(0, default);
+    }
+    Ok(names)
+}
+
+fn push<T: Copy>(sink: &Mutex<Vec<f32>>, data: &[T], channels: usize, to_f32: impl Fn(T) -> f32) {
+    let mut buffer = sink.lock().unwrap();
+    for frame in data.chunks(channels.max(1)) {
+        let sum: f32 = frame.iter().map(|&s| to_f32(s)).sum();
+        buffer.push(sum / frame.len() as f32);
+    }
+}
+
+/// What the voice-activity detector says after each chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Voice {
+    /// Nothing said yet.
+    Waiting,
+    /// Speech has started.
+    Speaking,
+    /// Speech started and has been followed by enough silence: the request is over.
+    Done,
+}
+
+/// An energy-based voice-activity detector. It follows the room's noise floor and calls a
+/// 20 ms frame speech when it is 10 dB above that floor (and above -50 dBFS).
+pub struct Vad {
+    frame: usize,
+    pending: Vec<f32>,
+    floor_db: Option<f32>,
+    speech_run: u32,
+    silence_run: u32,
+    started_at: Option<usize>,
+    seen: usize,
+    end_frames: u32,
+}
+
+impl Vad {
+    /// `end_silence`: how much silence after speech ends the request.
+    pub fn new(rate: u32, end_silence: Duration) -> Self {
+        let frame = (rate / 50) as usize;
+        Self {
+            frame,
+            pending: Vec::new(),
+            floor_db: None,
+            speech_run: 0,
+            silence_run: 0,
+            started_at: None,
+            seen: 0,
+            end_frames: (end_silence.as_secs_f32() * 50.0).round().max(1.0) as u32,
+        }
+    }
+
+    /// Where speech started, in samples from the first one fed, once it has.
+    pub fn speech_start(&self) -> Option<usize> {
+        self.started_at
+    }
+
+    pub fn feed(&mut self, samples: &[f32]) -> Voice {
+        self.pending.extend_from_slice(samples);
+        let mut state = self.state();
+        while self.pending.len() >= self.frame {
+            let frame: Vec<f32> = self.pending.drain(..self.frame).collect();
+            let rms = (frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32).sqrt();
+            let db = 20.0 * (rms + 1e-9).log10();
+            let floor = *self.floor_db.get_or_insert(db);
+            let speech = db > (floor + 10.0).max(-50.0);
+            if speech {
+                self.speech_run += 1;
+                self.silence_run = 0;
+                if self.started_at.is_none() && self.speech_run >= 3 {
+                    // Speech began three frames ago.
+                    self.started_at = Some(self.seen.saturating_sub(2 * self.frame));
+                }
+            } else {
+                self.speech_run = 0;
+                // The floor follows quiet frames: down at once, up slowly.
+                self.floor_db = Some(if db < floor {
+                    db
+                } else {
+                    floor + 0.05 * (db - floor)
+                });
+                if self.started_at.is_some() {
+                    self.silence_run += 1;
+                }
+            }
+            self.seen += self.frame;
+            state = self.state();
+            if state == Voice::Done {
+                break;
+            }
+        }
+        state
+    }
+
+    fn state(&self) -> Voice {
+        match self.started_at {
+            None => Voice::Waiting,
+            Some(_) if self.silence_run >= self.end_frames => Voice::Done,
+            Some(_) => Voice::Speaking,
+        }
+    }
+}
+
+/// Resamples mono audio to 16 kHz: an 8th-order Butterworth low-pass at 7 kHz against
+/// aliasing, then linear interpolation. Plenty for speech recognition.
+pub fn to_16k(samples: &[f32], rate: u32) -> Vec<f32> {
+    if rate == RATE || samples.is_empty() {
+        return samples.to_vec();
+    }
+    let filtered = if rate > RATE {
+        // The Q of each section of an 8th-order Butterworth filter.
+        [0.509_796, 0.601_345, 0.899_976, 2.562_915]
+            .iter()
+            .fold(samples.to_vec(), |x, &q| {
+                biquad_lowpass(&x, rate as f32, 7_000.0, q)
+            })
+    } else {
+        samples.to_vec()
+    };
+    let step = rate as f64 / RATE as f64;
+    let n = (samples.len() as f64 / step).floor() as usize;
+    (0..n)
+        .map(|i| {
+            let pos = i as f64 * step;
+            let j = pos as usize;
+            let frac = (pos - j as f64) as f32;
+            let a = filtered[j];
+            let b = *filtered.get(j + 1).unwrap_or(&a);
+            a + (b - a) * frac
+        })
+        .collect()
+}
+
+/// One second-order low-pass section (the RBJ cookbook's).
+fn biquad_lowpass(x: &[f32], rate: f32, cutoff: f32, q: f32) -> Vec<f32> {
+    let w0 = std::f32::consts::TAU * cutoff / rate;
+    let (sin, cos) = w0.sin_cos();
+    let alpha = sin / (2.0 * q);
+    let a0 = 1.0 + alpha;
+    let b0 = (1.0 - cos) / 2.0 / a0;
+    let b1 = (1.0 - cos) / a0;
+    let b2 = b0;
+    let a1 = -2.0 * cos / a0;
+    let a2 = (1.0 - alpha) / a0;
+    let (mut x1, mut x2, mut y1, mut y2) = (0.0, 0.0, 0.0, 0.0);
+    x.iter()
+        .map(|&x0| {
+            let y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+            (x2, x1, y2, y1) = (x1, x0, y1, y0);
+            y0
+        })
+        .collect()
+}
+
+/// 16-bit PCM WAV, mono, at `RATE`.
+pub fn wav(samples: &[f32]) -> Vec<u8> {
+    let data_len = (samples.len() * 2) as u32;
+    let mut out = Vec::with_capacity(44 + data_len as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&RATE.to_le_bytes());
+    out.extend_from_slice(&(RATE * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    for s in samples {
+        out.extend_from_slice(&((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+    }
+    out
+}
+
+/// Reads a 16-bit PCM WAV file (any rate, mono or stereo) as mono samples and its rate.
+pub fn read_wav(path: &Path) -> Result<(Vec<f32>, u32)> {
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    parse_wav(&bytes).with_context(|| format!("{} is not a 16-bit PCM WAV file", path.display()))
+}
+
+fn parse_wav(bytes: &[u8]) -> Result<(Vec<f32>, u32)> {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        bail!("no RIFF/WAVE header");
+    }
+    let (mut channels, mut rate, mut bits) = (0u16, 0u32, 0u16);
+    let mut pos = 12;
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let len = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into()?) as usize;
+        let body = &bytes[pos + 8..(pos + 8 + len).min(bytes.len())];
+        if id == b"fmt " && body.len() >= 16 {
+            let format = u16::from_le_bytes([body[0], body[1]]);
+            channels = u16::from_le_bytes([body[2], body[3]]);
+            rate = u32::from_le_bytes(body[4..8].try_into()?);
+            bits = u16::from_le_bytes([body[14], body[15]]);
+            if format != 1 && format != 0xFFFE {
+                bail!("format {format} is not PCM");
+            }
+        } else if id == b"data" {
+            if bits != 16 || channels == 0 {
+                bail!("{bits}-bit audio with {channels} channels");
+            }
+            let samples: Vec<f32> = body
+                .chunks(2 * channels as usize)
+                .filter(|frame| frame.len() == 2 * channels as usize)
+                .map(|frame| {
+                    let sum: f32 = frame
+                        .chunks(2)
+                        .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
+                        .sum();
+                    sum / channels as f32
+                })
+                .collect();
+            return Ok((samples, rate));
+        }
+        pos += 8 + len + (len & 1);
+    }
+    bail!("no data chunk")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tone(freq: f32, rate: u32, seconds: f32, amplitude: f32) -> Vec<f32> {
+        (0..(rate as f32 * seconds) as usize)
+            .map(|i| amplitude * (std::f32::consts::TAU * freq * i as f32 / rate as f32).sin())
+            .collect()
+    }
+
+    fn noise(rate: u32, seconds: f32, amplitude: f32) -> Vec<f32> {
+        let mut x: u32 = 12345;
+        (0..(rate as f32 * seconds) as usize)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                amplitude * ((x as f32 / u32::MAX as f32) * 2.0 - 1.0)
+            })
+            .collect()
+    }
+
+    fn rms(x: &[f32]) -> f32 {
+        (x.iter().map(|s| s * s).sum::<f32>() / x.len() as f32).sqrt()
+    }
+
+    #[test]
+    fn speech_followed_by_silence_ends_the_request() {
+        let rate = 48_000;
+        let mut audio = noise(rate, 0.5, 0.001);
+        audio.extend(tone(300.0, rate, 1.0, 0.3));
+        audio.extend(noise(rate, 1.2, 0.001));
+        let mut vad = Vad::new(rate, Duration::from_millis(900));
+        let mut last = Voice::Waiting;
+        for chunk in audio.chunks(2400) {
+            last = vad.feed(chunk);
+            if last == Voice::Done {
+                break;
+            }
+        }
+        assert_eq!(last, Voice::Done);
+        let start = vad.speech_start().unwrap() as f32 / rate as f32;
+        assert!((0.45..0.55).contains(&start), "speech started at {start} s");
+    }
+
+    #[test]
+    fn a_quiet_room_never_counts_as_speech() {
+        let rate = 16_000;
+        let mut vad = Vad::new(rate, Duration::from_millis(900));
+        assert_eq!(vad.feed(&noise(rate, 3.0, 0.002)), Voice::Waiting);
+    }
+
+    #[test]
+    fn resampling_keeps_speech_and_removes_what_16k_cannot_hold() {
+        let low = to_16k(&tone(1_000.0, 48_000, 1.0, 0.5), 48_000);
+        assert_eq!(low.len(), 16_000);
+        assert!((rms(&low[1000..]) - 0.5 / 2f32.sqrt()).abs() < 0.02);
+        // 12 kHz cannot exist at 16 kHz; without the filter it would fold down to 4 kHz.
+        let high = to_16k(&tone(12_000.0, 48_000, 1.0, 0.5), 48_000);
+        assert!(
+            rms(&high[1000..]) < 0.02,
+            "aliased energy {}",
+            rms(&high[1000..])
+        );
+    }
+
+    #[test]
+    fn wav_round_trips() {
+        let samples = tone(440.0, RATE, 0.1, 0.5);
+        let bytes = wav(&samples);
+        assert_eq!(bytes.len(), 44 + samples.len() * 2);
+        let (back, rate) = parse_wav(&bytes).unwrap();
+        assert_eq!(rate, RATE);
+        assert_eq!(back.len(), samples.len());
+        assert!((back[100] - samples[100]).abs() < 1e-3);
+    }
+}

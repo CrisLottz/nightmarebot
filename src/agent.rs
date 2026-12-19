@@ -31,6 +31,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use crate::act::{self, Shortcut};
 use crate::apps;
 use crate::brain::{Brain, Language, Step};
+use crate::config::Pace;
 use crate::overlay::{Mark, Overlay, Status};
 use crate::screen;
 use crate::strings::Strings;
@@ -38,10 +39,6 @@ use crate::teach::{MAX_ELEMENTS, MIN_ELEMENTS};
 use crate::uia::{ForegroundWindow, Rect, UiElement};
 use crate::voice::Flags;
 
-/// How long the ring shows what is about to be used before it is used.
-const PREVIEW: Duration = Duration::from_millis(350);
-/// Time for the window to react before it is read again.
-const SETTLE: Duration = Duration::from_millis(600);
 /// A pause longer than this ends the run.
 const PAUSE_LIMIT: Duration = Duration::from_secs(180);
 /// The same step this many times in a row means it is stuck.
@@ -85,6 +82,8 @@ pub struct Task<'a> {
     pub notes: Vec<String>,
     /// Let the model reason before each step: slower, and far better at keeping track.
     pub think: bool,
+    /// How fast the steps go.
+    pub pace: Pace,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -205,10 +204,18 @@ fn steps_until_the_end(
 
         let anchor = Some(window.rect);
         let progress = format!("{n}. {}", step.reply);
-        if let Planned::Use { element, .. } = &planned
-            && let Some(o) = overlay
-        {
-            o.point(Mark::Area(element.rect), &element.name);
+        if let Some(o) = overlay {
+            if let Planned::Use { element, .. } = &planned {
+                o.point(Mark::Area(element.rect), &element.name);
+            }
+            // Wayfinder's cursor goes to what is about to be used, so it is seen coming.
+            if let Some(r) = planned.target() {
+                o.glide(
+                    (r.left + r.right) / 2,
+                    (r.top + r.bottom) / 2,
+                    task.pace.glide(),
+                );
+            }
         }
         let by_user = if let Some((rect, key)) = risky(&planned) {
             let what = match key {
@@ -227,7 +234,10 @@ fn steps_until_the_end(
             true
         } else {
             show(Status::Acting, &progress, anchor);
-            std::thread::sleep(PREVIEW);
+            if overlay.is_some() && planned.target().is_some() {
+                std::thread::sleep(task.pace.glide());
+            }
+            std::thread::sleep(task.pace.preview());
             if flags.cancel.load(Ordering::Relaxed) {
                 return Ok(Ending::Cancelled);
             }
@@ -251,7 +261,7 @@ fn steps_until_the_end(
         };
         let scrolled = matches!(planned, Planned::Scroll { .. });
         steps.push(planned.into_done(by_user));
-        std::thread::sleep(SETTLE);
+        std::thread::sleep(task.pace.settle());
         // "Scroll down", "baja la lista": one page is the task. (A small model keeps scrolling.)
         if scrolled && is_just_a_scroll(task.request) {
             return Ok(Ending::Done(step.reply.clone()));
@@ -329,6 +339,20 @@ enum Planned {
         to: OpenWindow,
     },
     Finished(Ending),
+}
+
+impl Planned {
+    /// Where on screen the step acts, when it acts on an element.
+    fn target(&self) -> Option<Rect> {
+        match self {
+            Planned::Use { element, .. } => Some(element.rect),
+            Planned::Scroll {
+                element: Some(element),
+                ..
+            } => Some(element.rect),
+            _ => None,
+        }
+    }
 }
 
 /// An open window a task may switch to: the same window as another when their handles are.

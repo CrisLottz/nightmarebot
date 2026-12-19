@@ -33,12 +33,12 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HTTRANSPARENT,
-    HWND_TOPMOST, KillTimer, MSG, PostThreadMessageW, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowDisplayAffinity, SetWindowPos,
-    ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_NCHITTEST,
-    WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+    HTTRANSPARENT, HWND_TOPMOST, KillTimer, MSG, PostThreadMessageW, RegisterClassExW, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowDisplayAffinity,
+    SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WM_APP,
+    WM_NCHITTEST, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::w;
 
@@ -60,6 +60,8 @@ const FRAME_MS: u32 = 33;
 const MAX_MARKS: usize = 6;
 /// How long kept drawings stay, unless cleared first.
 const PINNED_SECONDS: f32 = 120.0;
+/// How long Wayfinder's cursor stays where it arrived, unless it moves on.
+const CURSOR_REST: Duration = Duration::from_millis(2500);
 
 /// What the ring goes around.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -130,6 +132,11 @@ enum Command {
     },
     /// Takes the drawings off the screen, leaving the status pill.
     Clear,
+    Glide {
+        x: i32,
+        y: i32,
+        over: Duration,
+    },
     Status {
         status: Status,
         text: String,
@@ -189,6 +196,13 @@ impl Overlay {
             label: label.to_string(),
             keep: true,
         });
+    }
+
+    /// Moves Wayfinder's own cursor to `(x, y)` (screen pixels) over `over`, from where it is,
+    /// or from the mouse pointer when it is not shown: what a task is about to use, seen coming.
+    /// It is only drawn: the real pointer does not move.
+    pub fn glide(&self, x: i32, y: i32, over: Duration) {
+        self.send(Command::Glide { x, y, over });
     }
 
     /// Takes every drawing off the screen ("clear the drawings").
@@ -293,8 +307,47 @@ struct Ui {
     /// The number the next kept drawing gets.
     next_number: usize,
     pill_state: Option<PillState>,
+    cursor: Layer,
+    cursor_state: Option<CursorState>,
     timer: usize,
     quit_when_idle: bool,
+}
+
+/// Wayfinder's cursor on its way from `from` to `to`, both screen pixels.
+struct CursorState {
+    from: (f32, f32),
+    to: (f32, f32),
+    since: Instant,
+    over: Duration,
+    /// Where it was last drawn.
+    at: (f32, f32),
+    arrived: bool,
+    until: Instant,
+}
+
+impl CursorState {
+    /// Where it is now: eased in and out along the way.
+    fn now(&self) -> (f32, f32) {
+        let t = if self.over.is_zero() {
+            1.0
+        } else {
+            (self.since.elapsed().as_secs_f32() / self.over.as_secs_f32()).min(1.0)
+        };
+        let e = ease(t);
+        (
+            self.from.0 + (self.to.0 - self.from.0) * e,
+            self.from.1 + (self.to.1 - self.from.1) * e,
+        )
+    }
+}
+
+/// Smooth start and stop over `t` from 0 to 1.
+fn ease(t: f32) -> f32 {
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+    }
 }
 
 struct Layer {
@@ -396,6 +449,8 @@ impl Ui {
                 points: Vec::new(),
                 next_number: 1,
                 pill_state: None,
+                cursor: make()?,
+                cursor_state: None,
                 timer: 0,
                 quit_when_idle: false,
             })
@@ -420,7 +475,11 @@ impl Ui {
                     WM_TIMER => self.tick(),
                     _ => {}
                 }
-                if self.quit_when_idle && self.points.is_empty() && self.pill_state.is_none() {
+                if self.quit_when_idle
+                    && self.points.is_empty()
+                    && self.pill_state.is_none()
+                    && self.cursor_state.is_none()
+                {
                     return;
                 }
             }
@@ -464,7 +523,32 @@ impl Ui {
                 });
                 self.draw_point(self.points.len() - 1);
             }
-            Command::Clear => self.clear_points(),
+            Command::Clear => {
+                self.clear_points();
+                self.hide_cursor();
+            }
+            Command::Glide { x, y, over } => {
+                let from = match &self.cursor_state {
+                    Some(c) => c.at,
+                    None => {
+                        let mut p = POINT::default();
+                        match unsafe { GetCursorPos(&mut p) } {
+                            Ok(()) => (p.x as f32, p.y as f32),
+                            Err(_) => (x as f32, y as f32),
+                        }
+                    }
+                };
+                self.cursor_state = Some(CursorState {
+                    from,
+                    to: (x as f32, y as f32),
+                    since: now,
+                    over,
+                    at: from,
+                    arrived: false,
+                    until: now + over + CURSOR_REST,
+                });
+                self.draw_cursor();
+            }
             Command::Status {
                 status,
                 text,
@@ -482,6 +566,7 @@ impl Ui {
             }
             Command::Hide => {
                 self.clear_points();
+                self.hide_cursor();
                 self.pill_state = None;
                 self.pill.hide();
             }
@@ -490,6 +575,59 @@ impl Ui {
         }
         self.update_timer();
         true
+    }
+
+    fn hide_cursor(&mut self) {
+        self.cursor_state = None;
+        self.cursor.hide();
+    }
+
+    /// Draws Wayfinder's cursor where it is now: an arrow in the accent color, its tip on the spot.
+    fn draw_cursor(&mut self) {
+        let Some(state) = &mut self.cursor_state else {
+            return;
+        };
+        let (x, y) = state.now();
+        state.at = (x, y);
+        state.arrived = state.since.elapsed() >= state.over;
+        let spot = Rect {
+            left: x as i32,
+            top: y as i32,
+            right: x as i32 + 1,
+            bottom: y as i32 + 1,
+        };
+        let s = monitor_for(&spot).scale * 1.25;
+        let size = (30.0 * s).ceil() as u32;
+        let Some(mut pixmap) = Pixmap::new(size, size) else {
+            return;
+        };
+        let pad = 3.0 * s;
+        let mut pb = PathBuilder::new();
+        let shape = [
+            (0.0, 0.0),
+            (0.0, 17.0),
+            (4.5, 13.0),
+            (7.5, 20.0),
+            (10.5, 18.8),
+            (7.5, 12.2),
+            (13.0, 12.2),
+        ];
+        for (i, (px, py)) in shape.iter().enumerate() {
+            let (px, py) = (pad + px * s, pad + py * s);
+            if i == 0 {
+                pb.move_to(px, py);
+            } else {
+                pb.line_to(px, py);
+            }
+        }
+        pb.close();
+        if let Some(path) = pb.finish() {
+            stroke(&mut pixmap, &path, RING_SHADOW, 4.0 * s);
+            fill(&mut pixmap, &path, self.accent);
+            stroke(&mut pixmap, &path, TEXT, 1.4 * s);
+        }
+        let (left, top) = ((x - pad).round() as i32, (y - pad).round() as i32);
+        self.cursor.present(&pixmap, left, top);
     }
 
     fn clear_points(&mut self) {
@@ -501,6 +639,13 @@ impl Ui {
 
     fn tick(&mut self) {
         let now = Instant::now();
+        if let Some(c) = &self.cursor_state {
+            if now >= c.until {
+                self.hide_cursor();
+            } else if !c.arrived {
+                self.draw_cursor();
+            }
+        }
         let mut i = 0;
         while i < self.points.len() {
             let point = &mut self.points[i];
@@ -532,7 +677,8 @@ impl Ui {
 
     /// Frames run only while something is on screen.
     fn update_timer(&mut self) {
-        let busy = !self.points.is_empty() || self.pill_state.is_some();
+        let busy =
+            !self.points.is_empty() || self.pill_state.is_some() || self.cursor_state.is_some();
         unsafe {
             if busy && self.timer == 0 {
                 self.timer = SetTimer(None, 0, FRAME_MS, None);
@@ -764,6 +910,7 @@ impl Drop for Ui {
             for ring in &self.rings {
                 let _ = DestroyWindow(ring.hwnd);
             }
+            let _ = DestroyWindow(self.cursor.hwnd);
             let _ = DestroyWindow(self.pill.hwnd);
         }
     }
@@ -977,6 +1124,24 @@ fn present(hwnd: HWND, pixmap: &Pixmap, left: i32, top: i32) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cursor_eases_from_start_to_end() {
+        assert_eq!(ease(0.0), 0.0);
+        assert_eq!(ease(1.0), 1.0);
+        assert!((ease(0.5) - 0.5).abs() < 1e-6);
+        assert!(ease(0.1) < 0.1 && ease(0.9) > 0.9, "slow at both ends");
+        let c = CursorState {
+            from: (0.0, 0.0),
+            to: (100.0, 50.0),
+            since: Instant::now(),
+            over: Duration::ZERO,
+            at: (0.0, 0.0),
+            arrived: false,
+            until: Instant::now(),
+        };
+        assert_eq!(c.now(), (100.0, 50.0), "no time: it jumps");
+    }
 
     #[test]
     fn colors_are_read_as_hex() {

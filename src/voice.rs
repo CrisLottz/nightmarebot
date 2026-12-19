@@ -923,6 +923,7 @@ impl Assistant {
             max_steps: self.config.max_steps,
             notes,
             think: self.config.do_thinking,
+            pace: State::load().pace,
         };
         let config = &self.config;
         let journal = &self.journal;

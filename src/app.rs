@@ -47,7 +47,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::agent::Gate;
-use crate::config::{self, Config, State, data_dir};
+use crate::config::{self, Config, Pace, State, data_dir};
 use crate::overlay::{self, Overlay, Remote};
 use crate::strings::{self, Strings};
 use crate::uia::{self, ForegroundWindow, Rect};
@@ -98,6 +98,8 @@ const ID_CLEAR: usize = 12;
 /// "Language you speak": detect it, Spanish, English.
 const ID_SPEECH: usize = 20;
 const SPEECH_CHOICES: [&str; 3] = ["", "es", "en"];
+/// "Speed of the steps": deliberate, balanced, fast.
+const ID_PACE: usize = 30;
 const ID_MODEL: usize = 100;
 
 /// The hidden window, as a raw handle the worker and the hook can post to.
@@ -775,6 +777,12 @@ fn show_menu(hwnd: HWND) {
             let _ = DestroyMenu(models);
             return;
         };
+        let Ok(paces) = CreatePopupMenu() else {
+            let _ = DestroyMenu(menu);
+            let _ = DestroyMenu(models);
+            let _ = DestroyMenu(languages);
+            return;
+        };
         let item = |m: HMENU, flags, id: usize, text: &str| {
             let _ = AppendMenuW(m, flags, id, &HSTRING::from(text));
         };
@@ -809,6 +817,16 @@ fn show_menu(hwnd: HWND) {
             item(languages, MF_STRING | check, ID_SPEECH + i, label);
         }
         item(menu, MF_POPUP, languages.0 as usize, ui.speech_language);
+        let pace = State::load().pace;
+        for (i, choice) in Pace::ALL.iter().enumerate() {
+            let check = if pace == *choice {
+                MF_CHECKED
+            } else {
+                Default::default()
+            };
+            item(paces, MF_STRING | check, ID_PACE + i, ui.paces[i]);
+        }
+        item(menu, MF_POPUP, paces.0 as usize, ui.action_speed);
         let loaded = if LOADED.load(Ordering::Relaxed) {
             Default::default()
         } else {
@@ -977,6 +995,18 @@ fn show_menu(hwnd: HWND) {
             };
             if let Err(e) = state.save() {
                 warn!("could not save the spoken language: {e:#}");
+            }
+        }
+        id if (ID_PACE..ID_PACE + Pace::ALL.len()).contains(&id) => {
+            let pace = Pace::ALL[id - ID_PACE];
+            info!("speed of the steps: {pace:?}");
+            if let Err(e) = (State {
+                pace,
+                ..State::load()
+            })
+            .save()
+            {
+                warn!("could not save the speed of the steps: {e:#}");
             }
         }
         id if id >= ID_MODEL && id - ID_MODEL < choices.len() => {

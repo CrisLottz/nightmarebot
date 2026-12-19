@@ -24,6 +24,7 @@ pub mod intent;
 pub mod journal;
 pub mod lessons;
 pub mod overlay;
+pub mod preferences;
 pub mod screen;
 pub mod servers;
 pub mod speech;

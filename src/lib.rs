@@ -4,6 +4,8 @@
 //! - `wayfinder.exe`, the resident app: tray icon, hotkey, voice ([`app`]);
 //! - `wayfinder-cli.exe`, the same pipeline driven from a terminal, for testing and measuring.
 
+pub mod act;
+pub mod agent;
 pub mod app;
 pub mod audio;
 pub mod autostart;

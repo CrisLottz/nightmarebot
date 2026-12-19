@@ -30,6 +30,8 @@ pub enum How {
     Clicked,
     Corrected,
     Observed,
+    /// "Do it" finished the task this way (`path`).
+    Done,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -50,6 +52,9 @@ pub struct Lesson {
     pub hits: u32,
     pub first: String,
     pub last: String,
+    /// For "do it": the steps that worked, wrong turns left out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path: Vec<String>,
 }
 
 impl Lesson {
@@ -157,6 +162,7 @@ impl Lessons {
                     hits: 1,
                     first: at.clone(),
                     last: at,
+                    path: Vec::new(),
                 });
                 self.items.len() - 1
             }
@@ -169,6 +175,68 @@ impl Lessons {
             return self.items.iter().find(|l| **l == keep).expect("just kept");
         }
         &self.items[index]
+    }
+
+    /// Records how "do it" finished a task. The same task again replaces the path.
+    pub fn learn_path(
+        &mut self,
+        app: &str,
+        request: &str,
+        path: Vec<String>,
+        now: Stamp,
+    ) -> &Lesson {
+        let app = app.to_lowercase();
+        let key = key(request);
+        let at = now.full();
+        match self
+            .items
+            .iter()
+            .position(|l| l.app == app && l.key == key && l.how == How::Done)
+        {
+            Some(i) => {
+                let l = &mut self.items[i];
+                if l.path == path {
+                    l.hits += 1;
+                } else {
+                    l.path = path;
+                    l.hits = 1;
+                }
+                l.last = at;
+                &self.items[i]
+            }
+            None => {
+                self.items.push(Lesson {
+                    app,
+                    request: request.to_string(),
+                    key,
+                    name: String::new(),
+                    kind: String::new(),
+                    reply: String::new(),
+                    label: String::new(),
+                    how: How::Done,
+                    hits: 1,
+                    first: at.clone(),
+                    last: at,
+                    path,
+                });
+                self.items.last().expect("just pushed")
+            }
+        }
+    }
+
+    /// Paths that finished similar tasks in `app`, most similar first.
+    pub fn paths_for(&self, app: &str, request: &str) -> Vec<&Lesson> {
+        let app = app.to_lowercase();
+        let wanted = key(request);
+        let mut found: Vec<(f32, &Lesson)> = self
+            .items
+            .iter()
+            .filter(|l| l.app == app && !l.path.is_empty())
+            .map(|l| (similarity(&l.key, &wanted), l))
+            .filter(|(s, _)| *s >= HINT_SIMILARITY)
+            .collect();
+        found.sort_by(|a, b| b.0.total_cmp(&a.0));
+        found.into_iter().map(|(_, l)| l).take(2).collect()
     }
 
     /// What memory knows about `request` in `app`, given the elements on screen now.
@@ -463,6 +531,28 @@ mod tests {
             lessons.recall("paint.exe", ask, &screen),
             Recall::Known(..)
         ));
+    }
+
+    #[test]
+    fn a_task_remembers_its_latest_path() {
+        let mut lessons = Lessons::default();
+        let task = "cambia a modo científico";
+        let path = vec!["click button \"Open Navigation\"".to_string()];
+        lessons.learn_path("calc.exe", task, path.clone(), now());
+        lessons.learn_path("calc.exe", task, path.clone(), now());
+        assert_eq!(lessons.items[0].hits, 2);
+        lessons.learn_path("calc.exe", task, vec!["press Tab".into()], now());
+        assert_eq!(lessons.items.len(), 1);
+        assert_eq!(lessons.items[0].hits, 1);
+        assert_eq!(
+            lessons
+                .paths_for("CALC.EXE", "cambia al modo científico")
+                .len(),
+            1
+        );
+        assert!(lessons.paths_for("paint.exe", task).is_empty());
+        // A path is not an element to point at.
+        assert_eq!(lessons.recall("calc.exe", task, &[]), Recall::Nothing);
     }
 
     #[test]

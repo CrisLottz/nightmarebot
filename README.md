@@ -26,7 +26,9 @@ The icon's menu:
 - **Free the memory now**: unloads both models at once, before a game for instance. They also unload by themselves after 30 idle minutes (`idle_unload_minutes`).
 - **Open settings**, **Open logs**, **Open what it learned**, **Start with Windows** (a value under your user's `Run` key; no admin rights).
 
-The icon's colour says what it is doing: pink waiting, red listening, amber thinking.
+To have it **do** the task instead, press **Ctrl+Alt+Shift+Space** (`do_hotkey`), or start the request with "do it…" / "hazlo…" ("hazlo: cambia a modo científico"). Just "do it" after an answer does what it just showed you. See [Do it](#do-it).
+
+The icon's colour says what it is doing: pink waiting, red listening, amber thinking, teal doing.
 
 ## How it finds things
 
@@ -45,6 +47,40 @@ Para calcular la raíz cuadrada, haz clic en el botón 'Raíz cuadrada'.
   label: Raíz cuadrada
   where: element 18, button "Square root" at Rect { left: 181, top: 509, right: 262, bottom: 579 }
 ```
+
+## Do it
+
+Wayfinder can carry a task out in the window, one step at a time: it reads the window's controls, the model picks the next step (click a control, type into a field, press a key, or say it is done), the ring shows what it is about to use for a moment, and it uses it.
+
+Controls are used through UI Automation (Invoke, Select, Toggle, Expand, SetValue), so it needs no mouse and works on a window that is not in front. A real click is sent only for a control that offers none of those, and only if nothing covers it.
+
+```text
+> wayfinder-cli do "calculate 12 times 7" --window Calculator
+  1. click button "One"
+  2. click button "Two"
+  3. click button "Multiply by"
+  4. click button "Seven"
+  5. click button "Equals"
+  Done("Calculation complete. The result is 84.")
+  total: 29.7 s
+```
+
+**The safety gate does not depend on the model:**
+
+- **You can take over at any time.** A key, a click, the wheel or moving the mouse pauses the task (shortcuts with Ctrl, Alt or Win do not, so the hotkeys work). The hotkey goes on; **Esc** stops at any moment.
+- **Risky steps are yours.** A control whose name means sending, deleting, paying, buying, closing, accepting, signing, installing or confirming ("Send", "Eliminar", "Don't save", "Yes" in a confirmation dialog…), in English or Spanish, and the Enter key, are never used by Wayfinder. It points at the control and waits up to a minute for **your own physical click** on it (or the key); anything else you do stops the task. Input sent by programs, Wayfinder's included, cannot confirm.
+- It stays in the app it started in (following that app's dialogs), never types into a password field, never reads blocked windows, stops after `max_steps` (12) and stops when it repeats the same step.
+
+The model reasons before each step (`do_thinking`). On a 4B model that is the difference between "12 × 7" done right and the model losing count (it typed 7 × 123456… without it); it costs about 5 s a step instead of 3. Measured on Windows Calculator with Holo3.1-4B:
+
+| Task | Steps | Time | Result |
+| --- | --- | --- | --- |
+| calculate 12 times 7 | 5 | 30 s | 84 |
+| calcula 45 menos 8 | 5 | 33 s | 37 |
+| switch to scientific mode | 2 | 18 s | done |
+| vuelve al modo estándar | 4 | 52 s | done, with two needless clicks on the way |
+
+When a task finishes, the steps that worked are kept as a lesson, without the wrong turns (a menu opened and closed again), and a similar task later gets them as a hint. `wayfinder-cli do` runs a task from a terminal; there, risky steps simply stop, because only the tray app can wait for your own click.
 
 ## How it learns
 
@@ -137,6 +173,7 @@ cargo build --release
 .\target\release\wayfinder-cli.exe ask "where do I change the theme?"       # the foreground window, after 3 s
 .\target\release\wayfinder-cli.exe ask "¿dónde veo el historial?" --window Calculator
 .\target\release\wayfinder-cli.exe listen --window Calculator                # spoken
+.\target\release\wayfinder-cli.exe do "switch to scientific mode" --window Calculator
 .\target\release\wayfinder-cli.exe uia --window Calculator                   # what the accessibility tree gives
 .\target\release\wayfinder-cli.exe mics                                      # microphone names for the settings
 .\target\release\wayfinder-cli.exe lessons                                   # what it learned
@@ -151,7 +188,7 @@ cargo build --release
 
 1. **Teach me** — overlay that points with a ring and a label, hotkey, voice questions. *Done.*
    - **Lessons and session log** — learns from your clicks and corrections; a digest of each session for your notes. *Done.*
-2. **Do it** — clicks and typing, with safety rails: a physical mouse or key press pauses it, Esc twice stops it, risky steps need a confirmation that only a real click can give, and its own overlay is hidden from its screenshots.
+2. **Do it** — clicks and typing through UI Automation, behind a safety gate: your input pauses it, Esc stops it, risky steps are left to your own click. *Done.* Next: tasks in windows without accessible controls (from a screenshot).
 3. **Wake word** — a tiny on-device model that only knows "Wayfinder", so nothing else you say is ever processed.
 4. **Hyper-V guests** — a small agent inside a Hyper-V VM, reached over a Hyper-V socket, so Wayfinder can work inside the VM too.
 5. **Spoken replies** and a heavier model for harder tasks.

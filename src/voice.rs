@@ -13,12 +13,14 @@
 //! Esc cancels at any point: it sets `Flags::cancel`, which every wait here checks.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use log::info;
 
+use crate::agent::{self, DoneStep, Ending, Gate, NoGate, Task};
 use crate::audio::{self, Recorder, Vad, Voice};
 use crate::brain::{Brain, Language, guess_language};
 use crate::clock::Stamp;
@@ -50,12 +52,18 @@ pub struct Flags {
     pub cancel: AtomicBool,
     /// The hotkey again while listening: the request is complete, stop recording now.
     pub stop_listening: AtomicBool,
+    /// "Do it": the user took over (physical input); the hotkey clears it.
+    pub paused: AtomicBool,
+    /// "Do it": the user's answer to a risky step: 0 waiting, 1 they did it, 2 they did not.
+    pub confirm: AtomicU8,
 }
 
 impl Flags {
     pub fn reset(&self) {
         self.cancel.store(false, Ordering::Relaxed);
         self.stop_listening.store(false, Ordering::Relaxed);
+        self.paused.store(false, Ordering::Relaxed);
+        self.confirm.store(0, Ordering::Relaxed);
     }
 
     fn cancelled(&self) -> bool {
@@ -70,6 +78,8 @@ pub enum Phase {
     Idle = 0,
     Listening = 1,
     Thinking = 2,
+    /// "Do it" is carrying out a task.
+    Doing = 3,
 }
 
 impl Phase {
@@ -77,9 +87,17 @@ impl Phase {
         match value {
             1 => Phase::Listening,
             2 => Phase::Thinking,
+            3 => Phase::Doing,
             _ => Phase::Idle,
         }
     }
+}
+
+/// What a request is for: show where something is, or carry the task out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Teach,
+    Do,
 }
 
 #[derive(Debug)]
@@ -99,6 +117,16 @@ pub enum Outcome {
         /// The element pointed at, when it came from the accessibility list.
         target: Option<String>,
     },
+    /// "Do it" ran a task.
+    Did {
+        request: String,
+        language: Language,
+        ending: Ending,
+        steps: Vec<DoneStep>,
+        took: Duration,
+    },
+    /// "Do it" without a task, and nothing shown before to do.
+    NoTask,
     NothingHeard,
     Cancelled,
     Blocked,
@@ -143,6 +171,8 @@ pub struct Assistant {
     pub resident: bool,
     pub lessons: Lessons,
     pub journal: Journal,
+    /// The user's side of "do it"; the terminal has none.
+    pub gate: Arc<dyn Gate>,
     overlay: Option<Overlay>,
     last: Option<Last>,
 }
@@ -168,6 +198,7 @@ impl Assistant {
             resident: false,
             lessons: Lessons::load(),
             journal,
+            gate: Arc::new(NoGate),
             overlay,
             last: None,
         }
@@ -211,11 +242,12 @@ impl Assistant {
         window: ForegroundWindow,
         flags: &Flags,
         phase: &dyn Fn(Phase),
+        mode: Mode,
     ) -> Result<Outcome> {
         let anchor = Some(window.rect);
         let (title, process) = (window.title.clone(), window.app.clone());
         let started = Stamp::now();
-        let result = self.ask_inner(window, flags, phase);
+        let result = self.ask_inner(window, flags, phase, mode);
         phase(Phase::Idle);
         self.write_journal(&result, &title, &process, started);
         self.finish(result, flags, anchor)
@@ -238,6 +270,23 @@ impl Assistant {
         self.finish(result, flags, anchor)
     }
 
+    /// A typed "do it" task about `window`.
+    pub fn do_typed(
+        &mut self,
+        task: &str,
+        window: ForegroundWindow,
+        flags: &Flags,
+    ) -> Result<Outcome> {
+        let anchor = Some(window.rect);
+        let result = if self.blocked(&window) {
+            Ok(Outcome::Blocked)
+        } else {
+            self.start_servers()
+                .and_then(|_| self.do_task(task, guess_language(task), window, flags, &|_| {}))
+        };
+        self.finish(result, flags, anchor)
+    }
+
     fn finish(
         &mut self,
         result: Result<Outcome>,
@@ -249,7 +298,8 @@ impl Assistant {
             Ok(Outcome::Cancelled) => self.hide(),
             Ok(Outcome::Blocked) => self.show(Status::Error, ui.blocked, anchor),
             Ok(Outcome::NothingHeard) => self.show(Status::Error, ui.not_heard, anchor),
-            Ok(Outcome::Answered { .. }) => {}
+            Ok(Outcome::NoTask) => self.show(Status::Error, ui.what_to_do, anchor),
+            Ok(Outcome::Answered { .. } | Outcome::Did { .. }) => {}
             Err(e) if !flags.cancelled() => self.show(Status::Error, &format!("{e:#}"), anchor),
             Err(_) => self.hide(),
         }
@@ -289,7 +339,35 @@ impl Assistant {
                 took.as_millis() as u64,
                 *correction,
             ),
-            Ok(Outcome::NothingHeard) => {
+            Ok(Outcome::Did {
+                request,
+                ending,
+                steps,
+                took,
+                ..
+            }) => {
+                let say = strings::interface(&self.config.ui_language);
+                let (ended, target) = match ending {
+                    Ending::Done(_) => (
+                        Ended::Done,
+                        format!(
+                            "{}: {}",
+                            say.done_in.replace("{n}", &steps.len().to_string()),
+                            steps_summary(steps)
+                        ),
+                    ),
+                    Ending::Stopped(why) => (Ended::Stopped, short(why, 80)),
+                    Ending::Cancelled => (Ended::Cancelled, String::new()),
+                };
+                (
+                    ended,
+                    request.clone(),
+                    target,
+                    took.as_millis() as u64,
+                    false,
+                )
+            }
+            Ok(Outcome::NothingHeard | Outcome::NoTask) => {
                 (Ended::NothingHeard, String::new(), String::new(), 0, false)
             }
             Ok(Outcome::Cancelled) => (Ended::Cancelled, String::new(), String::new(), 0, false),
@@ -318,6 +396,7 @@ impl Assistant {
         window: ForegroundWindow,
         flags: &Flags,
         phase: &dyn Fn(Phase),
+        mode: Mode,
     ) -> Result<Outcome> {
         if self.blocked(&window) {
             return Ok(Outcome::Blocked);
@@ -367,6 +446,29 @@ impl Assistant {
         let lang =
             Language::from_whisper(&heard.language).unwrap_or_else(|| guess_language(&heard.text));
 
+        // "Do it": by its hotkey, or by starting with "hazlo…" / "do it…". Just "hazlo" does what
+        // was shown last in this window.
+        let task = match (agent::do_prefix(&heard.text), mode) {
+            (Some(task), _) => Some(task),
+            (None, Mode::Do) => Some(heard.text.clone()),
+            (None, Mode::Teach) => None,
+        };
+        if let Some(task) = task {
+            let (task, lang) = if task.trim().is_empty() {
+                match self
+                    .last
+                    .as_ref()
+                    .filter(|l| l.hwnd == window.hwnd && l.at.elapsed() < CORRECTION_WINDOW)
+                {
+                    Some(last) => (last.request.clone(), last.lang),
+                    None => return Ok(Outcome::NoTask),
+                }
+            } else {
+                (task, lang)
+            };
+            return self.do_task(&task, lang, window, flags, phase);
+        }
+
         // "No, it's in the View menu" right after an answer in the same window: ask the same
         // request again, with what the user said, and without the elements they rejected.
         if lessons::is_correction(&heard.text)
@@ -385,6 +487,107 @@ impl Assistant {
             return self.point(&last.request, last.lang, window, flags, Some(fix));
         }
         self.point(&heard.text, lang, window, flags, None)
+    }
+
+    /// Carries out `task` in `window`, step by step, behind the safety gate (see `agent`).
+    fn do_task(
+        &mut self,
+        task: &str,
+        lang: Language,
+        window: ForegroundWindow,
+        flags: &Flags,
+        phase: &dyn Fn(Phase),
+    ) -> Result<Outcome> {
+        let anchor = Some(window.rect);
+        let say = strings::for_language(lang);
+        self.last = None;
+        if !self.servers.llama.is_ready() {
+            self.show(Status::Loading, &format!("{}: {task}", say.loading), anchor);
+            if !self.servers.llama.wait_ready(&flags.cancel)? {
+                return Ok(Outcome::Cancelled);
+            }
+        }
+        phase(Phase::Doing);
+        self.show(Status::Acting, &format!("{}: {task}", say.doing), anchor);
+        let mut notes = Vec::new();
+        if self.config.learn {
+            for l in self.lessons.paths_for(&window.app, task) {
+                notes.push(format!(
+                    "Last time, \"{}\" was done in this app with: {}.",
+                    l.request,
+                    l.path.join(", then ")
+                ));
+            }
+        }
+        let app = window.app.clone();
+        let private = self.journal.is_private(&window.title, &window.app);
+        let job = Task {
+            request: task,
+            lang,
+            window,
+            max_steps: self.config.max_steps,
+            notes,
+            think: self.config.do_thinking,
+        };
+        let brain = Brain::new(self.servers.llama.base_url(), &self.config.name);
+        let config = &self.config;
+        let blocked = |w: &ForegroundWindow| {
+            config.is_blocked(&w.title, &w.process) || config.is_blocked(&w.title, &w.app)
+        };
+        let report = agent::run(
+            &brain,
+            &job,
+            flags,
+            self.gate.as_ref(),
+            self.overlay.as_ref(),
+            say,
+            &blocked,
+        );
+        self.servers.touch();
+        let report = report?;
+        let mut ending = report.ending;
+        // The terminal cannot wait for the user's own click.
+        if !self.resident && ending == Ending::Stopped(say.not_confirmed.into()) {
+            ending = Ending::Stopped(say.terminal_cannot_confirm.into());
+        }
+        info!(
+            "\"{task}\": {ending:?} after {} steps in {:.1} s",
+            report.steps.len(),
+            report.took.as_secs_f32()
+        );
+        let anchor = uia::window_rect(job.window.hwnd).or(anchor);
+        match &ending {
+            Ending::Done(reply) => self.show(Status::Answer, reply, anchor),
+            Ending::Stopped(why) => self.show(Status::Error, why, anchor),
+            Ending::Cancelled => self.hide(),
+        }
+        if matches!(ending, Ending::Done(_)) && self.config.learn {
+            let path = agent::useful_path(&report.steps);
+            if !path.is_empty() {
+                let lesson = self
+                    .lessons
+                    .learn_path(&app, task, path, Stamp::now())
+                    .clone();
+                if let Err(e) = self.lessons.save() {
+                    log::warn!("could not save the lessons: {e:#}");
+                }
+                if !private && lesson.hits == 1 {
+                    self.journal.learned(format!(
+                        "{} · «{}» → {}",
+                        app_name(&app),
+                        lesson.request,
+                        steps_summary(&report.steps)
+                    ));
+                }
+            }
+        }
+        Ok(Outcome::Did {
+            request: task.to_string(),
+            language: lang,
+            ending,
+            steps: report.steps,
+            took: report.took,
+        })
     }
 
     /// Finds what `request` needs in `window` and points at it.
@@ -578,7 +781,7 @@ impl Assistant {
         if newly_certain && !last.private {
             let ui = strings::interface(&self.config.ui_language);
             let why = match lesson.how {
-                How::Clicked => ui.how_clicked,
+                How::Clicked | How::Done => ui.how_clicked,
                 How::Corrected => ui.how_corrected,
                 How::Observed => ui.how_observed,
             };
@@ -659,6 +862,29 @@ impl Assistant {
         if let Some(o) = &self.overlay {
             o.hide();
         }
+    }
+}
+
+/// The steps of a task for the journal: controls by name, content by kind, never typed text.
+fn steps_summary(steps: &[DoneStep]) -> String {
+    let mut parts: Vec<String> = steps
+        .iter()
+        .take(6)
+        .map(|s| match s.action.as_str() {
+            "press" => s.name.clone(),
+            _ => journal::target(s.kind, &s.name),
+        })
+        .collect();
+    if steps.len() > 6 {
+        parts.push("…".into());
+    }
+    parts.join(" → ")
+}
+
+fn short(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", &text[..i]),
+        None => text.to_string(),
     }
 }
 

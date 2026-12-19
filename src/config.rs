@@ -29,6 +29,14 @@ pub struct Config {
     pub blocked_windows: Vec<String>,
     /// The key that starts a request: modifiers and a key joined by `+`, as `Ctrl+Alt+Space`.
     pub hotkey: String,
+    /// The key that starts a "do it" request: Wayfinder carries the task out instead of pointing.
+    /// Empty: only by saying "do it…" / "hazlo…".
+    pub do_hotkey: String,
+    /// The most steps one "do it" request may take.
+    pub max_steps: usize,
+    /// Let the model reason before each "do it" step. Measured on a 4B model: without it, it lost
+    /// track of multi-step tasks (12 × 7 became 7 × 123456…); with it, about 5 s a step instead of 3.
+    pub do_thinking: bool,
     /// Part of the microphone's name; empty uses the default microphone.
     pub microphone: String,
     /// The longest a spoken request may last, in seconds.
@@ -129,6 +137,9 @@ impl Default for Config {
             point_seconds: 10.0,
             blocked_windows: Vec::new(),
             hotkey: "Ctrl+Alt+Space".into(),
+            do_hotkey: "Ctrl+Alt+Shift+Space".into(),
+            max_steps: 12,
+            do_thinking: true,
             microphone: String::new(),
             max_listen_seconds: 15,
             models: Vec::new(),

@@ -73,6 +73,10 @@ pub enum Status {
     Thinking,
     Answer,
     Error,
+    /// "Do it" is carrying out a step.
+    Acting,
+    /// Waiting for the user: a risky step to do themselves, or a pause.
+    Confirm,
 }
 
 impl Status {
@@ -82,10 +86,15 @@ impl Status {
             Status::Loading => [138, 160, 255, 255],
             Status::Thinking => [255, 176, 32, 255],
             Status::Answer => ACCENT,
+            Status::Acting => [64, 200, 170, 255],
+            Status::Confirm => [255, 120, 40, 255],
         }
     }
     fn animated(self) -> bool {
-        matches!(self, Status::Listening | Status::Loading | Status::Thinking)
+        matches!(
+            self,
+            Status::Listening | Status::Loading | Status::Thinking | Status::Acting
+        )
     }
 }
 

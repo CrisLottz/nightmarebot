@@ -12,9 +12,9 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use log::{error, info, warn};
@@ -25,7 +25,7 @@ use windows::Win32::Foundation::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, VK_ESCAPE,
+    GetAsyncKeyState, HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, VK_ESCAPE,
 };
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY,
@@ -40,16 +40,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOWNORMAL, SetForegroundWindow, SetTimer, SetWindowsHookExW, TPM_BOTTOMALIGN,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, UnhookWindowsHookEx,
     WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN,
     WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
+use crate::agent::Gate;
 use crate::config::{self, Config, State, data_dir};
 use crate::overlay::{self, Overlay, Remote};
 use crate::strings::{self, Strings};
-use crate::uia::{self, ForegroundWindow};
-use crate::voice::{Assistant, CLICK_WINDOW, Flags, Outcome, Phase};
+use crate::uia::{self, ForegroundWindow, Rect};
+use crate::voice::{Assistant, CLICK_WINDOW, Flags, Mode, Outcome, Phase};
 use crate::{autostart, icon};
 
 const WM_TRAY: u32 = WM_APP + 1;
@@ -60,6 +62,21 @@ const WM_WATCH: u32 = WM_APP + 4;
 /// From the mouse hook: a physical click, at (wparam, lparam).
 const WM_CLICKED: u32 = WM_APP + 5;
 const WATCH_TIMER: usize = 1;
+/// From the worker: watch the user's input for "do it" (wparam 1) or stop (0).
+const WM_GATE: u32 = WM_APP + 6;
+/// From the input hooks: the user took over during "do it".
+const WM_PAUSE: u32 = WM_APP + 7;
+/// From the input hooks: the user's answer to a risky step (wparam 1 yes, 2 no).
+const WM_CONFIRM: u32 = WM_APP + 8;
+const DO_HOTKEY_ID: i32 = 2;
+
+/// What the "do it" gate watches for: nothing, input that pauses the run, or the user's own
+/// action on a risky step.
+const GATE_OFF: u8 = 0;
+const GATE_RUN: u8 = 1;
+const GATE_CONFIRM: u8 = 2;
+/// A physical mouse movement farther than this from where the run started pauses it.
+const TAKE_OVER_PIXELS: i64 = 30;
 const HOTKEY_ID: i32 = 1;
 
 const ID_UNLOAD: usize = 1;
@@ -77,12 +94,21 @@ static PHASE: AtomicU8 = AtomicU8::new(Phase::Idle as u8);
 static LOADED: AtomicBool = AtomicBool::new(false);
 static HOOK: AtomicIsize = AtomicIsize::new(0);
 static MOUSE_HOOK: AtomicIsize = AtomicIsize::new(0);
+static GATE_HOOK: AtomicIsize = AtomicIsize::new(0);
+static GATE: AtomicU8 = AtomicU8::new(GATE_OFF);
+static PAUSE_SENT: AtomicBool = AtomicBool::new(false);
+static ORIGIN_X: AtomicI32 = AtomicI32::new(0);
+static ORIGIN_Y: AtomicI32 = AtomicI32::new(0);
+/// The risky step's control, which the user's own click confirms; no rectangle: a key confirms.
+static CONFIRM_HAS_RECT: AtomicBool = AtomicBool::new(false);
+static CONFIRM_RECT: [AtomicI32; 4] = [const { AtomicI32::new(0) }; 4];
+static CONFIRM_KEY: AtomicU32 = AtomicU32::new(0);
 /// The hook swallowed an Esc press, so it swallows its release as well.
 static ESC_DOWN: AtomicBool = AtomicBool::new(false);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 enum Job {
-    Ask(ForegroundWindow),
+    Ask(ForegroundWindow, Mode),
     /// The user's physical click after an answer.
     Click(i32, i32),
     Reload,
@@ -98,7 +124,7 @@ struct App {
     flags: Arc<Flags>,
     overlay: Option<Remote>,
     config_path: PathBuf,
-    icons: [HICON; 3],
+    icons: [HICON; 4],
     tip: String,
 }
 
@@ -155,6 +181,7 @@ pub fn run(config_path: PathBuf) -> Result<()> {
         icon::make(icon::IDLE)?,
         icon::make(icon::LISTENING)?,
         icon::make(icon::THINKING)?,
+        icon::make(icon::DOING)?,
     ];
     let tip = tooltip(&config);
     APP.with(|app| {
@@ -191,6 +218,29 @@ pub fn run(config_path: PathBuf) -> Result<()> {
         }
         Err(e) => balloon(&config.name, &format!("{}: {e:#}", ui.config_problem)),
     }
+    if !config.do_hotkey.trim().is_empty() {
+        match config::parse_hotkey(&config.do_hotkey) {
+            Ok((modifiers, key)) => {
+                let registered = unsafe {
+                    RegisterHotKey(
+                        Some(hwnd),
+                        DO_HOTKEY_ID,
+                        HOT_KEY_MODIFIERS(modifiers) | MOD_NOREPEAT,
+                        key,
+                    )
+                };
+                if registered.is_err() {
+                    balloon(
+                        &config.name,
+                        &format!("{} {}", ui.hotkey_taken, config.do_hotkey),
+                    );
+                } else {
+                    info!("ready: {} does a task", config.do_hotkey);
+                }
+            }
+            Err(e) => balloon(&config.name, &format!("{}: {e:#}", ui.config_problem)),
+        }
+    }
     if let Err(e) = &loaded {
         balloon(&config.name, &format!("{}: {e:#}", ui.config_problem));
     }
@@ -203,6 +253,7 @@ pub fn run(config_path: PathBuf) -> Result<()> {
         }
     }
     set_hook(false);
+    set_gate_hook(false);
     // The worker stops the model servers; it may be waiting on one for a moment.
     let (done_tx, done_rx) = channel();
     std::thread::spawn(move || {
@@ -258,7 +309,21 @@ fn create_window() -> Result<HWND> {
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
-        WM_HOTKEY => on_hotkey(),
+        WM_HOTKEY => on_hotkey(if wparam.0 as i32 == DO_HOTKEY_ID {
+            Mode::Do
+        } else {
+            Mode::Teach
+        }),
+        WM_GATE => set_gate_hook(wparam.0 == 1),
+        WM_PAUSE => {
+            if phase() == Phase::Doing {
+                info!("the user took over: paused");
+                with_app(|app| app.flags.paused.store(true, Ordering::Relaxed));
+            }
+        }
+        WM_CONFIRM => {
+            with_app(|app| app.flags.confirm.store(wparam.0 as u8, Ordering::Relaxed));
+        }
         WM_TRAY => {
             let event = (lparam.0 as u32) & 0xFFFF;
             if event == WM_RBUTTONUP || event == WM_LBUTTONUP {
@@ -283,7 +348,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     LRESULT(0)
 }
 
-fn on_hotkey() {
+fn on_hotkey(mode: Mode) {
     match phase() {
         Phase::Idle => {
             let window = match uia::foreground_window() {
@@ -301,7 +366,7 @@ fn on_hotkey() {
             PHASE.store(Phase::Listening as u8, Ordering::Relaxed);
             with_app(|app| {
                 app.flags.reset();
-                let _ = app.jobs.send(Job::Ask(window));
+                let _ = app.jobs.send(Job::Ask(window, mode));
             });
             on_phase();
         }
@@ -310,6 +375,176 @@ fn on_hotkey() {
             with_app(|app| app.flags.stop_listening.store(true, Ordering::Relaxed));
         }
         Phase::Thinking => {}
+        // While doing a task, the hotkey pauses it, or goes on after a pause.
+        Phase::Doing => {
+            with_app(|app| {
+                let paused = app.flags.paused.load(Ordering::Relaxed);
+                if paused {
+                    remember_origin();
+                    info!("going on");
+                } else {
+                    PAUSE_SENT.store(true, Ordering::Relaxed);
+                    info!("paused by the hotkey");
+                }
+                app.flags.paused.store(!paused, Ordering::Relaxed);
+            });
+        }
+    }
+}
+
+/// The "do it" gate, as the worker sees it.
+struct AppGate;
+
+impl Gate for AppGate {
+    fn watch(&self, on: bool) {
+        if on {
+            remember_origin();
+            GATE.store(GATE_RUN, Ordering::Relaxed);
+        } else {
+            GATE.store(GATE_OFF, Ordering::Relaxed);
+        }
+        unsafe {
+            let _ = PostMessageW(Some(main_hwnd()), WM_GATE, WPARAM(on as usize), LPARAM(0));
+        }
+    }
+
+    fn confirm(&self, flags: &Flags, rect: Option<Rect>, key: Option<u16>) -> bool {
+        flags.confirm.store(0, Ordering::Relaxed);
+        CONFIRM_HAS_RECT.store(rect.is_some(), Ordering::Relaxed);
+        if let Some(r) = rect {
+            for (slot, value) in CONFIRM_RECT.iter().zip([r.left, r.top, r.right, r.bottom]) {
+                slot.store(value, Ordering::Relaxed);
+            }
+        }
+        CONFIRM_KEY.store(u32::from(key.unwrap_or(0)), Ordering::Relaxed);
+        GATE.store(GATE_CONFIRM, Ordering::Relaxed);
+        let since = Instant::now();
+        let yes = loop {
+            match flags.confirm.load(Ordering::Relaxed) {
+                1 => break true,
+                2 => break false,
+                _ => {}
+            }
+            if flags.cancel.load(Ordering::Relaxed) || since.elapsed() > CONFIRM_LIMIT {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        };
+        remember_origin();
+        GATE.store(GATE_RUN, Ordering::Relaxed);
+        yes
+    }
+}
+
+/// How long a risky step waits for the user.
+const CONFIRM_LIMIT: Duration = Duration::from_secs(60);
+
+/// Where the pointer is now: moving it farther than `TAKE_OVER_PIXELS` from here pauses the run.
+fn remember_origin() {
+    let mut point = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut point);
+    }
+    ORIGIN_X.store(point.x, Ordering::Relaxed);
+    ORIGIN_Y.store(point.y, Ordering::Relaxed);
+    PAUSE_SENT.store(false, Ordering::Relaxed);
+}
+
+fn set_gate_hook(on: bool) {
+    let current = GATE_HOOK.load(Ordering::Relaxed);
+    unsafe {
+        if on && current == 0 {
+            let module = GetModuleHandleW(None).ok();
+            match SetWindowsHookExW(
+                WH_MOUSE_LL,
+                Some(gate_mouse_hook),
+                module.map(Into::into),
+                0,
+            ) {
+                Ok(hook) => GATE_HOOK.store(hook.0 as isize, Ordering::Relaxed),
+                Err(e) => warn!("the mouse will not pause tasks: {e}"),
+            }
+        } else if !on && current != 0 {
+            let _ = UnhookWindowsHookEx(HHOOK(current as *mut _));
+            GATE_HOOK.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+fn post(message: u32, wparam: usize) {
+    unsafe {
+        let _ = PostMessageW(Some(main_hwnd()), message, WPARAM(wparam), LPARAM(0));
+    }
+}
+
+/// The user taking over: a physical click, wheel, or a real movement of the mouse pauses a task.
+/// On a risky step, the user's own left click on the control confirms it (and goes through to
+/// the app); any other click is a no. Input sent by programs is never seen as the user's.
+unsafe extern "system" fn gate_mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+        let message = wparam.0 as u32;
+        let button = matches!(
+            message,
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+        );
+        if info.flags & LLMHF_INJECTED != 0 {
+            // Wayfinder's own fallback click moved the pointer: measure the user's moves from there.
+            if message == WM_MOUSEMOVE {
+                ORIGIN_X.store(info.pt.x, Ordering::Relaxed);
+                ORIGIN_Y.store(info.pt.y, Ordering::Relaxed);
+            }
+        } else {
+            match GATE.load(Ordering::Relaxed) {
+                GATE_RUN => {
+                    let moved = message == WM_MOUSEMOVE && {
+                        let dx = i64::from(info.pt.x - ORIGIN_X.load(Ordering::Relaxed));
+                        let dy = i64::from(info.pt.y - ORIGIN_Y.load(Ordering::Relaxed));
+                        dx * dx + dy * dy > TAKE_OVER_PIXELS * TAKE_OVER_PIXELS
+                    };
+                    let wheel = matches!(message, WM_MOUSEWHEEL | WM_MOUSEHWHEEL);
+                    if (button || wheel || moved) && !PAUSE_SENT.swap(true, Ordering::Relaxed) {
+                        post(WM_PAUSE, 0);
+                    }
+                }
+                GATE_CONFIRM if button => {
+                    let r = &CONFIRM_RECT;
+                    let inside = CONFIRM_HAS_RECT.load(Ordering::Relaxed)
+                        && info.pt.x >= r[0].load(Ordering::Relaxed)
+                        && info.pt.y >= r[1].load(Ordering::Relaxed)
+                        && info.pt.x <= r[2].load(Ordering::Relaxed)
+                        && info.pt.y <= r[3].load(Ordering::Relaxed);
+                    let yes = message == WM_LBUTTONDOWN && inside;
+                    post(WM_CONFIRM, if yes { 1 } else { 2 });
+                }
+                _ => {}
+            }
+        }
+    }
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+/// A physical key during "do it": a key on its own pauses the task (a shortcut with Ctrl, Alt or
+/// Win does not, so the hotkeys work); on a risky step that waits for a key, that key confirms it
+/// and any other is a no.
+fn gate_key(vk: u32) {
+    const MODIFIERS: [u16; 9] = [0x10, 0x11, 0x12, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5];
+    if MODIFIERS.contains(&(vk as u16)) || vk == 0x5B || vk == 0x5C {
+        return;
+    }
+    let down = |vk: i32| unsafe { GetAsyncKeyState(vk) } < 0;
+    match GATE.load(Ordering::Relaxed) {
+        GATE_RUN => {
+            let shortcut = down(0x11) || down(0x12) || down(0x5B) || down(0x5C);
+            if !shortcut && !PAUSE_SENT.swap(true, Ordering::Relaxed) {
+                post(WM_PAUSE, 0);
+            }
+        }
+        GATE_CONFIRM => {
+            let key = CONFIRM_KEY.load(Ordering::Relaxed);
+            post(WM_CONFIRM, if key != 0 && vk == key { 1 } else { 2 });
+        }
+        _ => {}
     }
 }
 
@@ -411,6 +646,13 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     if code == HC_ACTION as i32 {
         let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
         let physical = (info.flags & LLKHF_INJECTED).0 == 0;
+        let message = wparam.0 as u32;
+        if physical
+            && info.vkCode != VK_ESCAPE.0 as u32
+            && (message == WM_KEYDOWN || message == WM_SYSKEYDOWN)
+        {
+            gate_key(info.vkCode);
+        }
         if info.vkCode == VK_ESCAPE.0 as u32 && physical {
             let message = wparam.0 as u32;
             if message == WM_KEYDOWN || message == WM_SYSKEYDOWN {
@@ -682,6 +924,7 @@ fn work(
     let _ = remote.send(overlay.as_ref().map(Overlay::remote));
     let mut assistant = Assistant::new(config_path, config, overlay);
     assistant.resident = true;
+    assistant.gate = Arc::new(AppGate);
 
     loop {
         let job = match jobs.recv_timeout(Duration::from_secs(20)) {
@@ -698,8 +941,8 @@ fn work(
             Err(RecvTimeoutError::Disconnected) => break,
         };
         match job {
-            Job::Ask(window) => {
-                ask(&mut assistant, window, &flags);
+            Job::Ask(window, mode) => {
+                ask(&mut assistant, window, &flags, mode);
                 if assistant.awaiting_click() {
                     unsafe {
                         let _ = PostMessageW(Some(main_hwnd()), WM_WATCH, WPARAM(0), LPARAM(0));
@@ -724,7 +967,7 @@ fn work(
     assistant.servers.unload();
 }
 
-fn ask(assistant: &mut Assistant, window: ForegroundWindow, flags: &Flags) {
+fn ask(assistant: &mut Assistant, window: ForegroundWindow, flags: &Flags, mode: Mode) {
     if let Err(e) = assistant.reload() {
         let ui: &Strings = strings::interface(&assistant.config.ui_language);
         if let Some(o) = assistant.overlay() {
@@ -737,7 +980,7 @@ fn ask(assistant: &mut Assistant, window: ForegroundWindow, flags: &Flags) {
         post_phase(Phase::Idle);
         return;
     }
-    match assistant.ask(window, flags, &post_phase) {
+    match assistant.ask(window, flags, &post_phase, mode) {
         Ok(Outcome::Answered {
             request,
             reply,
@@ -747,6 +990,17 @@ fn ask(assistant: &mut Assistant, window: ForegroundWindow, flags: &Flags) {
         }) => info!(
             "\"{request}\" → {place} in {} ms: {reply}",
             took.as_millis()
+        ),
+        Ok(Outcome::Did {
+            request,
+            ending,
+            steps,
+            took,
+            ..
+        }) => info!(
+            "\"{request}\" → {ending:?} after {} steps in {:.1} s",
+            steps.len(),
+            took.as_secs_f32()
         ),
         Ok(other) => info!("request ended: {other:?}"),
         Err(e) => error!("request failed: {e:#}"),

@@ -30,6 +30,10 @@ pub enum Ended {
     NothingHeard,
     Cancelled,
     Failed,
+    /// "Do it" finished the task.
+    Done,
+    /// "Do it" stopped before the end.
+    Stopped,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -186,7 +190,7 @@ pub fn render(session: &[Entry], learned: &[String], s: &Strings) -> String {
     out.push_str("\n\n");
 
     let count = |r: Ended| session.iter().filter(|e| e.result == r).count();
-    let answered = count(Ended::Answered) + count(Ended::Remembered);
+    let answered = count(Ended::Answered) + count(Ended::Remembered) + count(Ended::Done);
     let timed: Vec<u64> = session
         .iter()
         .filter(|e| matches!(e.result, Ended::Answered | Ended::Remembered))
@@ -204,6 +208,7 @@ pub fn render(session: &[Entry], learned: &[String], s: &Strings) -> String {
         (Ended::NothingHeard, s.not_heard_short),
         (Ended::Cancelled, s.cancelled_short),
         (Ended::Failed, s.failed_short),
+        (Ended::Stopped, s.stopped),
     ] {
         let n = count(r);
         if n > 0 {
@@ -233,6 +238,8 @@ pub fn render(session: &[Entry], learned: &[String], s: &Strings) -> String {
                 Ended::NothingHeard => line.push_str(&format!(" → {}", s.not_heard_short)),
                 Ended::Cancelled => line.push_str(&format!(" → {}", s.cancelled_one)),
                 Ended::Failed => line.push_str(&format!(" → {}", s.failed_one)),
+                Ended::Done => line.push_str(&format!(" → {}", e.target)),
+                Ended::Stopped => line.push_str(&format!(" → {}: {}", s.stopped, e.target)),
             }
             if e.correction {
                 line.push_str(&format!(" ({})", s.correction));

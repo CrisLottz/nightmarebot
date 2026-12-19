@@ -1,0 +1,574 @@
+//! What is on screen, read from Windows UI Automation (the accessibility tree).
+//!
+//! Apps describe their buttons, fields, links and menus to screen readers through UI Automation:
+//! each element has a name, a type and its exact rectangle on screen. Reading that tree is fast and
+//! exact, so the model can pick "element 12" instead of guessing pixels from a screenshot.
+//!
+//! The whole subtree of the foreground window comes back in **one** cross-process call
+//! (`ElementFromHandleBuildCache` with a cache request for the subtree): asking for each property of
+//! each element separately would mean thousands of calls into the other app.
+
+use std::time::Instant;
+
+use anyhow::{Context, Result};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+};
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation8, IUIAutomation, IUIAutomationElement, TreeScope_Subtree,
+    UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_IsEnabledPropertyId,
+    UIA_IsOffscreenPropertyId, UIA_NamePropertyId,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+    IsWindowVisible,
+};
+use windows::core::{BOOL, PWSTR};
+
+/// A rectangle in physical screen pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Rect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl Rect {
+    pub fn width(&self) -> i32 {
+        self.right - self.left
+    }
+    pub fn height(&self) -> i32 {
+        self.bottom - self.top
+    }
+    pub fn is_empty(&self) -> bool {
+        self.width() <= 0 || self.height() <= 0
+    }
+    pub fn center(&self) -> (i32, i32) {
+        ((self.left + self.right) / 2, (self.top + self.bottom) / 2)
+    }
+    pub fn intersects(&self, other: &Rect) -> bool {
+        self.left < other.right
+            && other.left < self.right
+            && self.top < other.bottom
+            && other.top < self.bottom
+    }
+}
+
+impl From<RECT> for Rect {
+    fn from(r: RECT) -> Self {
+        Self {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        }
+    }
+}
+
+/// The foreground window: what the user is looking at.
+#[derive(Debug, Clone)]
+pub struct ForegroundWindow {
+    pub hwnd: isize,
+    pub title: String,
+    /// The process file name, such as `Obsidian.exe`.
+    pub process: String,
+    pub rect: Rect,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UiElement {
+    /// Number shown to the model; the model answers with it.
+    pub id: usize,
+    pub name: String,
+    pub kind: &'static str,
+    pub rect: Rect,
+}
+
+#[derive(Debug, Clone)]
+pub struct UiSnapshot {
+    pub window: ForegroundWindow,
+    pub elements: Vec<UiElement>,
+    /// Elements in the tree before filtering.
+    pub total: usize,
+    pub took_ms: u128,
+}
+
+/// An element as read from the tree, before filtering.
+#[derive(Debug, Clone)]
+pub struct RawElement {
+    pub name: String,
+    pub control_type: i32,
+    pub rect: Rect,
+    pub offscreen: bool,
+}
+
+pub fn foreground_window() -> Result<ForegroundWindow> {
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_invalid() {
+        anyhow::bail!("there is no foreground window");
+    }
+    describe(hwnd)
+}
+
+/// The first visible top-level window whose title contains `needle` (ignoring case).
+pub fn find_window(needle: &str) -> Result<ForegroundWindow> {
+    struct Search {
+        needle: String,
+        found: Option<HWND>,
+    }
+    unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> BOOL {
+        unsafe {
+            let search = &mut *(data.0 as *mut Search);
+            if IsWindowVisible(hwnd).as_bool() {
+                let mut buf = [0u16; 512];
+                let len = GetWindowTextW(hwnd, &mut buf);
+                let title = String::from_utf16_lossy(&buf[..len.max(0) as usize]).to_lowercase();
+                if !title.is_empty() && title.contains(&search.needle) {
+                    search.found = Some(hwnd);
+                    return BOOL(0); // stop
+                }
+            }
+            BOOL(1)
+        }
+    }
+    let mut search = Search {
+        needle: needle.to_lowercase(),
+        found: None,
+    };
+    unsafe {
+        // EnumWindows reports an "error" when the callback stops it early; the result is in `found`.
+        let _ = EnumWindows(Some(visit), LPARAM(&mut search as *mut Search as isize));
+    }
+    match search.found {
+        Some(hwnd) => describe(hwnd),
+        None => anyhow::bail!("no visible window has {needle:?} in its title"),
+    }
+}
+
+fn describe(hwnd: HWND) -> Result<ForegroundWindow> {
+    unsafe {
+        let mut buf = [0u16; 512];
+        let len = GetWindowTextW(hwnd, &mut buf);
+        let title = String::from_utf16_lossy(&buf[..len.max(0) as usize]);
+
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let process = process_name(pid).unwrap_or_default();
+
+        let mut rect = RECT::default();
+        // The extended frame bounds exclude the invisible resize border and shadow.
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut rect as *mut _ as *mut _,
+            size_of::<RECT>() as u32,
+        )
+        .is_err()
+        {
+            GetWindowRect(hwnd, &mut rect)?;
+        }
+        Ok(ForegroundWindow {
+            hwnd: hwnd.0 as isize,
+            title,
+            process,
+            rect: rect.into(),
+        })
+    }
+}
+
+fn process_name(pid: u32) -> Result<String> {
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?;
+        let mut buf = [0u16; 1024];
+        let mut size = buf.len() as u32;
+        let result = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut size,
+        );
+        let _ = windows::Win32::Foundation::CloseHandle(handle);
+        result?;
+        let path = String::from_utf16_lossy(&buf[..size as usize]);
+        Ok(path.rsplit('\\').next().unwrap_or(&path).to_string())
+    }
+}
+
+/// Reads the accessibility tree of a window. Call it from a thread that is not running a window
+/// message loop of NightmareBot's own (UI Automation may call back into the window's thread).
+pub fn snapshot(window: ForegroundWindow, max_elements: usize) -> Result<UiSnapshot> {
+    let started = Instant::now();
+    let raw = unsafe { read_tree(HWND(window.hwnd as *mut _)) }?;
+    let total = raw.len();
+    let elements = select_elements(raw, &window.rect, max_elements);
+    Ok(UiSnapshot {
+        window,
+        elements,
+        total,
+        took_ms: started.elapsed().as_millis(),
+    })
+}
+
+unsafe fn read_tree(hwnd: HWND) -> Result<Vec<RawElement>> {
+    unsafe {
+        // Returns S_FALSE when this thread already joined the multithreaded apartment: both are fine.
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let automation: IUIAutomation =
+            CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+                .context("creating the UI Automation client")?;
+        let request = automation.CreateCacheRequest()?;
+        for property in [
+            UIA_NamePropertyId,
+            UIA_ControlTypePropertyId,
+            UIA_BoundingRectanglePropertyId,
+            UIA_IsOffscreenPropertyId,
+            UIA_IsEnabledPropertyId,
+        ] {
+            request.AddProperty(property)?;
+        }
+        request.SetTreeScope(TreeScope_Subtree)?;
+        request.SetTreeFilter(&automation.ControlViewCondition()?)?;
+        let root = automation
+            .ElementFromHandleBuildCache(hwnd, &request)
+            .context("reading the window's accessibility tree")?;
+
+        let mut out = Vec::new();
+        walk(&root, 0, &mut out)?;
+        Ok(out)
+    }
+}
+
+unsafe fn walk(
+    element: &IUIAutomationElement,
+    depth: usize,
+    out: &mut Vec<RawElement>,
+) -> Result<()> {
+    unsafe {
+        out.push(RawElement {
+            name: element
+                .CachedName()
+                .map(|b| String::from_utf16_lossy(&b))
+                .unwrap_or_default(),
+            control_type: element.CachedControlType().map(|t| t.0).unwrap_or(0),
+            rect: element
+                .CachedBoundingRectangle()
+                .map(Rect::from)
+                .unwrap_or_default(),
+            offscreen: element
+                .CachedIsOffscreen()
+                .map(|b| b.as_bool())
+                .unwrap_or(false),
+        });
+        // Deep trees are rare and almost never useful; this also guards against cycles.
+        if depth > 60 {
+            return Ok(());
+        }
+        let Ok(children) = element.GetCachedChildren() else {
+            return Ok(());
+        };
+        for i in 0..children.Length().unwrap_or(0) {
+            if let Ok(child) = children.GetElement(i) {
+                walk(&child, depth + 1, out)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// UI Automation control type ids (UIA_*ControlTypeId) and the short names shown to the model.
+pub fn kind_name(control_type: i32) -> &'static str {
+    match control_type {
+        50000 => "button",
+        50001 => "calendar",
+        50002 => "checkbox",
+        50003 => "combobox",
+        50004 => "edit",
+        50005 => "link",
+        50006 => "image",
+        50007 => "listitem",
+        50008 => "list",
+        50009 => "menu",
+        50010 => "menubar",
+        50011 => "menuitem",
+        50012 => "progressbar",
+        50013 => "radio",
+        50014 => "scrollbar",
+        50015 => "slider",
+        50016 => "spinner",
+        50017 => "statusbar",
+        50018 => "tablist",
+        50019 => "tab",
+        50020 => "text",
+        50021 => "toolbar",
+        50022 => "tooltip",
+        50023 => "tree",
+        50024 => "treeitem",
+        50025 => "custom",
+        50026 => "group",
+        50027 => "thumb",
+        50028 => "grid",
+        50029 => "row",
+        50030 => "document",
+        50031 => "splitbutton",
+        50032 => "window",
+        50033 => "pane",
+        50034 => "header",
+        50035 => "headeritem",
+        50036 => "table",
+        50037 => "titlebar",
+        50038 => "separator",
+        50039 => "zoom",
+        50040 => "appbar",
+        _ => "other",
+    }
+}
+
+/// Elements a user can act on: the model always sees these first.
+fn is_interactive(control_type: i32) -> bool {
+    matches!(
+        control_type,
+        50000
+            | 50002
+            | 50003
+            | 50004
+            | 50005
+            | 50007
+            | 50011
+            | 50013
+            | 50015
+            | 50016
+            | 50019
+            | 50024
+            | 50031
+            | 50035
+    )
+}
+
+/// Keeps the elements worth showing to the model: visible, inside the window, and either
+/// interactive or named. Interactive ones come first when the list must be cut; the order of the
+/// tree (roughly top to bottom) is kept.
+pub fn select_elements(raw: Vec<RawElement>, window: &Rect, max: usize) -> Vec<UiElement> {
+    let mut seen = std::collections::HashSet::new();
+    let visible: Vec<RawElement> = raw
+        .into_iter()
+        .filter(|e| !e.offscreen && !e.rect.is_empty() && e.rect.intersects(window))
+        .filter(|e| is_interactive(e.control_type) || !e.name.trim().is_empty())
+        // Containers whose only content is their name add nothing.
+        .filter(|e| !matches!(e.control_type, 50026 | 50032 | 50033 | 50037))
+        .filter(|e| seen.insert((e.name.clone(), e.control_type, e.rect.left, e.rect.top)))
+        .collect();
+
+    let keep: Vec<bool> = if visible.len() <= max {
+        vec![true; visible.len()]
+    } else {
+        let interactive = visible
+            .iter()
+            .filter(|e| is_interactive(e.control_type))
+            .count();
+        let mut room_for_text = max.saturating_sub(interactive);
+        let mut room_for_interactive = max;
+        visible
+            .iter()
+            .map(|e| {
+                if is_interactive(e.control_type) {
+                    if room_for_interactive > 0 {
+                        room_for_interactive -= 1;
+                        true
+                    } else {
+                        false
+                    }
+                } else if room_for_text > 0 {
+                    room_for_text -= 1;
+                    true
+                } else {
+                    false
+                }
+            })
+            .collect()
+    };
+
+    visible
+        .into_iter()
+        .zip(keep)
+        .filter(|(_, k)| *k)
+        .enumerate()
+        .map(|(i, (e, _))| UiElement {
+            id: i + 1,
+            name: shorten(e.name.trim(), 80),
+            kind: kind_name(e.control_type),
+            rect: e.rect,
+        })
+        .collect()
+}
+
+fn shorten(text: &str, max_chars: usize) -> String {
+    let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max_chars {
+        flat
+    } else {
+        let mut cut: String = flat.chars().take(max_chars - 1).collect();
+        cut.push('…');
+        cut
+    }
+}
+
+impl UiSnapshot {
+    /// One line per element for the model. Positions are the element's center in thousandths of
+    /// the window (0–1000 on each axis), which tells the model where things are without pixels.
+    pub fn to_prompt(&self) -> String {
+        let w = &self.window.rect;
+        let mut out = String::new();
+        for e in &self.elements {
+            let (cx, cy) = e.rect.center();
+            let x = ((cx - w.left) as i64 * 1000 / w.width().max(1) as i64).clamp(0, 1000);
+            let y = ((cy - w.top) as i64 * 1000 / w.height().max(1) as i64).clamp(0, 1000);
+            if e.name.is_empty() {
+                out.push_str(&format!("[{}] {} at ({x},{y})\n", e.id, e.kind));
+            } else {
+                out.push_str(&format!(
+                    "[{}] {} \"{}\" at ({x},{y})\n",
+                    e.id, e.kind, e.name
+                ));
+            }
+        }
+        out
+    }
+
+    pub fn element(&self, id: usize) -> Option<&UiElement> {
+        self.elements.iter().find(|e| e.id == id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raw(name: &str, control_type: i32, rect: (i32, i32, i32, i32)) -> RawElement {
+        RawElement {
+            name: name.into(),
+            control_type,
+            rect: Rect {
+                left: rect.0,
+                top: rect.1,
+                right: rect.2,
+                bottom: rect.3,
+            },
+            offscreen: false,
+        }
+    }
+
+    const WINDOW: Rect = Rect {
+        left: 0,
+        top: 0,
+        right: 1000,
+        bottom: 800,
+    };
+
+    #[test]
+    fn hidden_empty_and_outside_elements_are_dropped() {
+        let mut hidden = raw("Hidden", 50000, (10, 10, 50, 30));
+        hidden.offscreen = true;
+        let elements = select_elements(
+            vec![
+                raw("Save", 50000, (10, 10, 60, 30)),
+                hidden,
+                raw("Zero", 50000, (10, 10, 10, 30)),
+                raw("Far away", 50000, (2000, 10, 2050, 30)),
+                raw("", 50020, (10, 40, 60, 60)),
+                raw("Main window", 50032, (0, 0, 1000, 800)),
+            ],
+            &WINDOW,
+            100,
+        );
+        let names: Vec<&str> = elements.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["Save"]);
+        assert_eq!(elements[0].id, 1);
+    }
+
+    #[test]
+    fn unnamed_buttons_stay_because_they_are_interactive() {
+        let elements = select_elements(vec![raw("", 50000, (10, 10, 40, 40))], &WINDOW, 10);
+        assert_eq!(elements.len(), 1);
+        assert_eq!(elements[0].kind, "button");
+    }
+
+    #[test]
+    fn interactive_elements_win_when_the_list_is_cut() {
+        let mut input = Vec::new();
+        for i in 0..5 {
+            input.push(raw(
+                &format!("Paragraph {i}"),
+                50020,
+                (0, i * 20, 500, i * 20 + 15),
+            ));
+        }
+        input.push(raw("Settings", 50000, (900, 10, 940, 40)));
+        let elements = select_elements(input, &WINDOW, 3);
+        assert_eq!(elements.len(), 3);
+        assert!(elements.iter().any(|e| e.name == "Settings"));
+        // Tree order is kept: the two paragraphs that fit come before the button.
+        assert_eq!(elements.last().unwrap().name, "Settings");
+        assert_eq!(elements.iter().map(|e| e.id).collect::<Vec<_>>(), [1, 2, 3]);
+    }
+
+    #[test]
+    fn duplicates_are_listed_once() {
+        let elements = select_elements(
+            vec![
+                raw("OK", 50000, (10, 10, 60, 30)),
+                raw("OK", 50000, (10, 10, 60, 30)),
+            ],
+            &WINDOW,
+            10,
+        );
+        assert_eq!(elements.len(), 1);
+    }
+
+    #[test]
+    fn long_names_are_flattened_and_cut() {
+        assert_eq!(shorten("a\n  b\tc", 80), "a b c");
+        let long = "x".repeat(100);
+        assert_eq!(shorten(&long, 10).chars().count(), 10);
+        assert!(shorten(&long, 10).ends_with('…'));
+    }
+
+    #[test]
+    fn the_prompt_uses_thousandths_of_the_window() {
+        let snapshot = UiSnapshot {
+            window: ForegroundWindow {
+                hwnd: 0,
+                title: "App".into(),
+                process: "app.exe".into(),
+                rect: Rect {
+                    left: 100,
+                    top: 100,
+                    right: 1100,
+                    bottom: 600,
+                },
+            },
+            elements: vec![UiElement {
+                id: 1,
+                name: "Settings".into(),
+                kind: "button",
+                rect: Rect {
+                    left: 1000,
+                    top: 100,
+                    right: 1100,
+                    bottom: 150,
+                },
+            }],
+            total: 1,
+            took_ms: 0,
+        };
+        assert_eq!(
+            snapshot.to_prompt(),
+            "[1] button \"Settings\" at (950,50)\n"
+        );
+    }
+}

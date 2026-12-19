@@ -2,7 +2,7 @@
 //!
 //! GDI's `BitBlt` from the screen reads the composited desktop. It takes a few tens of
 //! milliseconds at 1080p, which is nothing next to the model's time, and needs no extra setup.
-//! NightmareBot's own overlay never shows up: its windows are excluded from capture.
+//! Wayfinder's own overlay never shows up: its windows are excluded from capture.
 
 use anyhow::{Result, bail};
 use windows::Win32::Graphics::Gdi::{

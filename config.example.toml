@@ -1,5 +1,8 @@
-# NightmareBot settings. The real file lives in %APPDATA%\nightmarebot\config.toml.
+# Wayfinder settings. The real file lives in %APPDATA%\wayfinder\config.toml.
 # Every line is optional except the paths: anything left out takes the default shown here.
+
+# What the assistant is called. Name it whatever you like.
+name = "Wayfinder"
 
 # Minutes without a request before the model servers stop, to free VRAM and RAM (0 = never).
 idle_unload_minutes = 30
@@ -7,10 +10,10 @@ idle_unload_minutes = 30
 # Longest side, in pixels, of the screenshot sent to the model. Fewer pixels, faster answers.
 screenshot_max_side = 1280
 
-# Seconds the ring stays around what NightmareBot points at.
+# Seconds the ring stays around what Wayfinder points at.
 point_seconds = 10
 
-# Windows NightmareBot never reads or touches: substrings of the window title or the process name.
+# Windows Wayfinder never reads or touches: substrings of the window title or the process name.
 # For example: ["KeePass", "Bitwarden", "1Password", "online banking"]
 blocked_windows = []
 
@@ -29,5 +32,5 @@ server = ""   # e.g. 'C:\tools\whisper.cpp\whisper-server.exe'
 model = ""    # e.g. 'C:\tools\whisper.cpp\models\ggml-large-v3-turbo.bin'
 port = 8232
 # Names Whisper should expect: apps, people, projects.
-vocabulary = ["NightmareBot", "Obsidian", "GitHub", "Visual Studio Code"]
+vocabulary = ["Wayfinder", "Obsidian", "GitHub", "Visual Studio Code"]
 extra_args = []

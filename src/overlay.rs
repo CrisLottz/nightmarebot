@@ -1,4 +1,4 @@
-//! What NightmareBot draws on screen:
+//! What Wayfinder draws on screen:
 //!
 //! - a **ring** around what it points at, pulsing for a moment so the eye finds it, with a short
 //!   label next to it;
@@ -6,7 +6,7 @@
 //!
 //! Both are layered windows: transparent per pixel, always on top, never focused and click-through
 //! (`WS_EX_TRANSPARENT`), so they never get in the way of the mouse. They are also excluded from
-//! screen capture (`WDA_EXCLUDEFROMCAPTURE`): NightmareBot's own screenshots, screen recordings
+//! screen capture (`WDA_EXCLUDEFROMCAPTURE`): Wayfinder's own screenshots, screen recordings
 //! and screen sharing see the screen without them, so the model never reads its own ring back as
 //! part of an app.
 //!
@@ -266,7 +266,7 @@ impl Ui {
     fn new(options: &Options) -> Result<Self> {
         unsafe {
             let instance = GetModuleHandleW(None)?;
-            let class = w!("NightmareBotOverlay");
+            let class = w!("WayfinderOverlay");
             let wc = WNDCLASSEXW {
                 cbSize: size_of::<WNDCLASSEXW>() as u32,
                 lpfnWndProc: Some(wndproc),
@@ -285,7 +285,7 @@ impl Ui {
                         | WS_EX_TOOLWINDOW
                         | WS_EX_NOACTIVATE,
                     class,
-                    w!("NightmareBot"),
+                    w!("Wayfinder"),
                     WS_POPUP,
                     0,
                     0,

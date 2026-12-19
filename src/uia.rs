@@ -201,12 +201,12 @@ fn process_name(pid: u32) -> Result<String> {
 }
 
 /// Reads the accessibility tree of a window. Call it from a thread that is not running a window
-/// message loop of NightmareBot's own (UI Automation may call back into the window's thread).
+/// message loop of Wayfinder's own (UI Automation may call back into the window's thread).
 pub fn snapshot(window: ForegroundWindow, max_elements: usize) -> Result<UiSnapshot> {
     let started = Instant::now();
     let raw = unsafe { read_tree(HWND(window.hwnd as *mut _)) }?;
     let total = raw.len();
-    let elements = select_elements(raw, &window.rect, max_elements);
+    let elements = select_elements(raw, &window.rect, &window.title, max_elements);
     Ok(UiSnapshot {
         window,
         elements,
@@ -353,12 +353,21 @@ fn is_interactive(control_type: i32) -> bool {
 /// Keeps the elements worth showing to the model: visible, inside the window, and either
 /// interactive or named. Interactive ones come first when the list must be cut; the order of the
 /// tree (roughly top to bottom) is kept.
-pub fn select_elements(raw: Vec<RawElement>, window: &Rect, max: usize) -> Vec<UiElement> {
+pub fn select_elements(
+    raw: Vec<RawElement>,
+    window: &Rect,
+    title: &str,
+    max: usize,
+) -> Vec<UiElement> {
     let mut seen = std::collections::HashSet::new();
+    let title = title.trim().to_lowercase();
     let visible: Vec<RawElement> = raw
         .into_iter()
         .filter(|e| !e.offscreen && !e.rect.is_empty() && e.rect.intersects(window))
         .filter(|e| is_interactive(e.control_type) || !e.name.trim().is_empty())
+        // The title bar's text repeats the window title, which the prompt already gives; as an
+        // element it only distracts a small model (measured: it was picked instead of a menu).
+        .filter(|e| is_interactive(e.control_type) || e.name.trim().to_lowercase() != title)
         // Containers whose only content is their name add nothing.
         .filter(|e| !matches!(e.control_type, 50026 | 50032 | 50033 | 50037))
         .filter(|e| seen.insert((e.name.clone(), e.control_type, e.rect.left, e.rect.top)))
@@ -484,6 +493,7 @@ mod tests {
                 raw("Main window", 50032, (0, 0, 1000, 800)),
             ],
             &WINDOW,
+            "Notes",
             100,
         );
         let names: Vec<&str> = elements.iter().map(|e| e.name.as_str()).collect();
@@ -493,7 +503,8 @@ mod tests {
 
     #[test]
     fn unnamed_buttons_stay_because_they_are_interactive() {
-        let elements = select_elements(vec![raw("", 50000, (10, 10, 40, 40))], &WINDOW, 10);
+        let elements =
+            select_elements(vec![raw("", 50000, (10, 10, 40, 40))], &WINDOW, "Notes", 10);
         assert_eq!(elements.len(), 1);
         assert_eq!(elements[0].kind, "button");
     }
@@ -509,7 +520,7 @@ mod tests {
             ));
         }
         input.push(raw("Settings", 50000, (900, 10, 940, 40)));
-        let elements = select_elements(input, &WINDOW, 3);
+        let elements = select_elements(input, &WINDOW, "Notes", 3);
         assert_eq!(elements.len(), 3);
         assert!(elements.iter().any(|e| e.name == "Settings"));
         // Tree order is kept: the two paragraphs that fit come before the button.
@@ -525,9 +536,26 @@ mod tests {
                 raw("OK", 50000, (10, 10, 60, 30)),
             ],
             &WINDOW,
+            "Notes",
             10,
         );
         assert_eq!(elements.len(), 1);
+    }
+
+    #[test]
+    fn title_bar_text_that_repeats_the_title_is_dropped() {
+        let elements = select_elements(
+            vec![
+                raw("Calculator", 50020, (10, 0, 90, 20)),
+                raw("Calculator", 50000, (100, 0, 190, 20)),
+                raw("Display is 0", 50020, (10, 40, 300, 80)),
+            ],
+            &WINDOW,
+            "Calculator",
+            10,
+        );
+        let kinds: Vec<&str> = elements.iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, ["button", "text"]);
     }
 
     #[test]

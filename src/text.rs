@@ -1,5 +1,5 @@
 //! Text for the overlay, drawn with the fonts Windows already has (Segoe UI), so no font is
-//! shipped with NightmareBot. Characters Segoe UI lacks (☰ and other symbols) come from Segoe UI
+//! shipped with Wayfinder. Characters Segoe UI lacks (☰ and other symbols) come from Segoe UI
 //! Symbol.
 
 use std::path::PathBuf;

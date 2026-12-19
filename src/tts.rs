@@ -9,15 +9,21 @@
 //! - `kokoro`: Kokoro-82M (Apache 2.0), a small neural voice that sounds far more natural, in
 //!   English and Spanish among others. `kokoro_server.py` runs it with a Python that has
 //!   kokoro-onnx; it starts and stops with the model servers, on the CPU at low priority (about
-//!   1.5 s for a sentence with 2 threads) or on the GPU when onnxruntime-directml is installed.
+//!   1.5 s for a sentence with 2 threads, 1.2 s with 4). With onnxruntime-directml it tries the
+//!   GPU first, but Kokoro's model does not run on DirectML today.
 //!
 //! A thread of its own makes and plays the sound, so the next request never waits for it; a newer
 //! reply replaces one not yet said, and a new request stops the one being said. The sound plays
 //! from memory with `PlaySound`.
+//!
+//! Kokoro takes time in proportion to the text, so a reply is said in parts: its sentences, the
+//! long ones cut at a comma. The first part plays as soon as it is made and the next is made
+//! while it plays, so the voice starts after one sentence's wait instead of the whole reply's.
 
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -53,6 +59,8 @@ pub fn kokoro_script() -> Result<PathBuf> {
 
 /// The sound playing now: `PlaySound` reads it from memory while it plays.
 static PLAYING: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+/// Counts the calls to `stop`: a reply asked for before the last one is not said, or not finished.
+static STOPS: AtomicU64 = AtomicU64::new(0);
 
 /// Plays a WAV file held in memory, without waiting for it to end.
 pub fn play(wav: Vec<u8>) {
@@ -80,8 +88,9 @@ pub fn play_and_wait(wav: &[u8]) {
     }
 }
 
-/// Stops what is being said.
+/// Stops what is being said, and the parts of it not yet said.
 pub fn stop() {
+    STOPS.fetch_add(1, Ordering::SeqCst);
     let _playing = PLAYING.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
         let _ = PlaySoundW(PCWSTR::null(), None, SND_FLAGS(0));
@@ -207,6 +216,8 @@ enum Say {
         lang: Language,
         settings: VoiceConfig,
         kokoro_url: String,
+        /// `STOPS` when it was asked for: a `stop` since then cancels it.
+        stops: u64,
     },
 }
 
@@ -241,6 +252,7 @@ impl Speaker {
             lang,
             settings: settings.clone(),
             kokoro_url,
+            stops: STOPS.load(Ordering::SeqCst),
         });
     }
 }
@@ -250,7 +262,15 @@ fn speak_replies(rx: Receiver<Say>) {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
     let mut warned = false;
-    while let Ok(mut next) = rx.recv() {
+    let mut pending: Option<Say> = None;
+    loop {
+        let mut next = match pending.take() {
+            Some(next) => next,
+            None => match rx.recv() {
+                Ok(next) => next,
+                Err(_) => return,
+            },
+        };
         // Only the latest reply is worth saying.
         while let Ok(newer) = rx.try_recv() {
             next = newer;
@@ -260,38 +280,183 @@ fn speak_replies(rx: Receiver<Say>) {
             lang,
             settings,
             kokoro_url,
+            stops,
         } = next;
-        let started = Instant::now();
-        let wav = if settings.engine.eq_ignore_ascii_case("kokoro") {
-            let voice = match lang {
-                Language::English => &settings.english,
-                Language::Spanish => &settings.spanish,
-            };
-            kokoro_wav(&kokoro_url, &text, lang, voice, settings.speed).map(Some)
-        } else {
-            let voice = match lang {
-                Language::English => &settings.english,
-                Language::Spanish => &settings.spanish,
-            };
-            windows_wav(&text, lang, voice, settings.speed)
+        let stopped = || STOPS.load(Ordering::SeqCst) != stops;
+        if stopped() {
+            continue;
+        }
+        let kokoro = settings.engine.eq_ignore_ascii_case("kokoro");
+        let voice = match lang {
+            Language::English => &settings.english,
+            Language::Spanish => &settings.spanish,
         };
-        match wav {
-            Ok(Some(wav)) => {
-                info!("reply voiced in {} ms", started.elapsed().as_millis());
-                play(wav);
+        let make = |part: &str| {
+            if kokoro {
+                kokoro_wav(&kokoro_url, part, lang, voice, settings.speed).map(Some)
+            } else {
+                windows_wav(part, lang, voice, settings.speed)
             }
-            Ok(None) => {
-                if !warned {
-                    warn!(
-                        "Windows has no {lang:?} voice to say the reply with: add one in Settings → \
-                         Time & language → Speech, or use the Kokoro voice"
-                    );
-                    warned = true;
+        };
+        // Windows' voices take a few milliseconds for any length: one part is enough.
+        let parts = if kokoro {
+            parts(&text)
+        } else {
+            vec![text.clone()]
+        };
+        let started = Instant::now();
+        let mut made = parts.first().map(|part| make(part));
+        let mut index = 0;
+        while let Some(result) = made.take() {
+            let wav = match result {
+                Ok(Some(wav)) => wav,
+                Ok(None) => {
+                    if !warned {
+                        warn!(
+                            "Windows has no {lang:?} voice to say the reply with: add one in \
+                             Settings → Time & language → Speech, or use the Kokoro voice"
+                        );
+                        warned = true;
+                    }
+                    break;
+                }
+                Err(e) => {
+                    warn!("could not say the reply: {e:#}");
+                    break;
+                }
+            };
+            if stopped() {
+                break;
+            }
+            if index == 0 {
+                info!(
+                    "reply voiced in {} ms (part 1 of {})",
+                    started.elapsed().as_millis(),
+                    parts.len()
+                );
+            }
+            // A little past its length, so the next part does not cut off its last sound.
+            let ends = Instant::now() + wav_length(&wav) + Duration::from_millis(80);
+            play(wav);
+            index += 1;
+            let Some(part) = parts.get(index) else {
+                break;
+            };
+            made = Some(make(part));
+            // Wait for this part to end; a stop or a newer reply cuts the rest.
+            loop {
+                if stopped() {
+                    break;
+                }
+                let now = Instant::now();
+                if now >= ends {
+                    break;
+                }
+                match rx.recv_timeout((ends - now).min(Duration::from_millis(50))) {
+                    Ok(newer) => {
+                        pending = Some(newer);
+                        break;
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return,
                 }
             }
-            Err(e) => warn!("could not say the reply: {e:#}"),
+            if pending.is_some() || stopped() {
+                break;
+            }
         }
     }
+}
+
+/// The reply cut into the parts the voice makes one at a time: its sentences, a long one cut at
+/// a comma, and a very short one joined to the next, as a voice reads better with some context.
+pub fn parts(text: &str) -> Vec<String> {
+    /// A sentence longer than this many words is cut at a comma.
+    const LONG: usize = 16;
+    /// Fewer words than this are joined to the next part.
+    const SHORT: usize = 4;
+    let words = |s: &str| s.split_whitespace().count();
+
+    let mut sentences = Vec::new();
+    let mut current = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        current.push(c);
+        // "1.5" and "file.txt" do not end a sentence: only a mark followed by a space does.
+        if matches!(c, '.' | '!' | '?' | '…' | ';')
+            && chars.peek().is_none_or(|next| next.is_whitespace())
+        {
+            sentences.push(std::mem::take(&mut current));
+        }
+    }
+    sentences.push(current);
+
+    let mut pieces: Vec<String> = Vec::new();
+    for sentence in sentences {
+        let mut rest = sentence.trim();
+        while words(rest) > LONG {
+            let cut = rest
+                .match_indices(", ")
+                .map(|(i, _)| i + 1)
+                .find(|&i| words(&rest[..i]) >= 6 && words(&rest[i..]) >= SHORT);
+            let Some(cut) = cut else { break };
+            pieces.push(rest[..cut].trim().to_string());
+            rest = rest[cut..].trim();
+        }
+        if !rest.is_empty() {
+            pieces.push(rest.to_string());
+        }
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    let mut short = String::new();
+    for piece in pieces {
+        let joined = if short.is_empty() {
+            piece
+        } else {
+            format!("{short} {piece}")
+        };
+        if words(&joined) < SHORT {
+            short = joined;
+        } else {
+            short.clear();
+            parts.push(joined);
+        }
+    }
+    if !short.is_empty() {
+        match parts.last_mut() {
+            Some(last) => {
+                last.push(' ');
+                last.push_str(&short);
+            }
+            None => parts.push(short),
+        }
+    }
+    parts
+}
+
+/// How long a WAV file plays, from its format and data chunks; zero when it cannot be read.
+pub fn wav_length(wav: &[u8]) -> Duration {
+    let mut bytes_per_second = 0u32;
+    let mut at = 12;
+    while at + 8 <= wav.len() {
+        let id = &wav[at..at + 4];
+        let size = u32::from_le_bytes([wav[at + 4], wav[at + 5], wav[at + 6], wav[at + 7]]);
+        let body = at + 8;
+        if id == b"fmt " && body + 12 <= wav.len() {
+            bytes_per_second =
+                u32::from_le_bytes([wav[body + 8], wav[body + 9], wav[body + 10], wav[body + 11]]);
+        } else if id == b"data" {
+            if bytes_per_second == 0 {
+                break;
+            }
+            // A stream written before its length was known says 0 or more than there is.
+            let size = (size as usize).min(wav.len() - body);
+            return Duration::from_secs_f64(size as f64 / bytes_per_second as f64);
+        }
+        at = body + size as usize + (size as usize & 1);
+    }
+    Duration::ZERO
 }
 
 /// The reply as it should sound: the quotes around control names and the symbols a voice would
@@ -320,6 +485,54 @@ mod tests {
         );
         assert_eq!(speakable("Use \"History\"."), "Use History.");
         assert_eq!(speakable("  "), "");
+    }
+
+    #[test]
+    fn replies_are_said_a_sentence_at_a_time() {
+        assert_eq!(
+            parts("Version 1.5 is ready now. Open the Start menu and type Settings."),
+            [
+                "Version 1.5 is ready now.",
+                "Open the Start menu and type Settings."
+            ]
+        );
+        // A very short sentence goes with the next one, and a last short one with the one before.
+        assert_eq!(
+            parts("Listo. Abre el menú Inicio y busca Configuración. Eso es."),
+            ["Listo. Abre el menú Inicio y busca Configuración. Eso es."]
+        );
+        // A long sentence is cut at a comma.
+        let long = concat!(
+            "Open Settings from the Start menu, then go to Personalization and choose ",
+            "Background, where you can pick a picture or a solid color for the desktop."
+        );
+        let cut = parts(long);
+        assert_eq!(cut.len(), 3, "{cut:?}");
+        assert_eq!(cut[0], "Open Settings from the Start menu,");
+        assert_eq!(
+            cut.join(" "),
+            long.split_whitespace().collect::<Vec<_>>().join(" ")
+        );
+        assert!(parts("").is_empty());
+        assert_eq!(parts("Hola"), ["Hola"]);
+    }
+
+    #[test]
+    fn a_wav_says_how_long_it_plays() {
+        // 24 kHz, mono, 16-bit: 48,000 bytes a second; 24,000 bytes of data are half a second.
+        let mut wav = b"RIFF\0\0\0\0WAVEfmt ".to_vec();
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&24_000u32.to_le_bytes());
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&24_000u32.to_le_bytes());
+        wav.resize(wav.len() + 24_000, 0);
+        assert_eq!(wav_length(&wav), Duration::from_millis(500));
+        assert_eq!(wav_length(b"not a wav"), Duration::ZERO);
     }
 
     #[test]

@@ -63,6 +63,14 @@ extra_args = []
 # model = 'D:\Models\holo-3.1-4b\Holo-3.1-4B.Q6_K.gguf'
 # mmproj = 'D:\Models\holo-3.1-4b\Holo-3.1-4B.mmproj-q8_0.gguf'
 
+# Calling it by name. While on, the microphone stays open (its indicator in the taskbar stays on)
+# and only a tiny model that knows these names hears it; nothing is recorded, sent or transcribed
+# until you say one. "wayfinder" is built in; train others with train/wake.py. The icon's menu
+# turns it off and on.
+[wake]
+enabled = false
+words = ["wayfinder"]
+
 # The session log. Every request goes to %LOCALAPPDATA%\wayfinder\journal\; with `dir` set, a digest
 # of each session is also added to a monthly Markdown note there (an Obsidian vault folder, say).
 [journal]

@@ -36,6 +36,9 @@ pub struct Strings {
     pub hotkey_taken: &'static str,
     pub config_problem: &'static str,
     pub open_lessons: &'static str,
+    /// The menu item that turns the wake word on and off: "Listen for “Wayfinder”".
+    pub listen_for: &'static str,
+    pub wake_failed: &'static str,
     // The journal's digest.
     pub requests: &'static str,
     pub request_one: &'static str,
@@ -89,6 +92,8 @@ pub static EN: Strings = Strings {
     hotkey_taken: "Another program already uses this hotkey. Choose another one in the settings (hotkey) and restart Wayfinder:",
     config_problem: "There is a problem in the settings",
     open_lessons: "Open what it learned",
+    listen_for: "Listen for",
+    wake_failed: "The wake word is off",
     requests: "requests",
     request_one: "request",
     answered: "answered",
@@ -141,6 +146,8 @@ pub static ES: Strings = Strings {
     hotkey_taken: "Otro programa ya usa este atajo. Elige otro en la configuración (hotkey) y reinicia Wayfinder:",
     config_problem: "Hay un problema en la configuración",
     open_lessons: "Abrir lo aprendido",
+    listen_for: "Escuchar",
+    wake_failed: "La palabra de activación está apagada",
     requests: "peticiones",
     request_one: "petición",
     answered: "respondidas",

@@ -8,23 +8,24 @@ Everything runs on your own computer: the speech recognition, the model that rea
 
 *Asked "¿dónde saco la raíz cuadrada?" and then "how do I switch to the scientific calculator?": a ring and a label on what to use, and the answer under the window, about 2 seconds each, all on the local GPU.*
 
-**Status: work in progress.** *Teach me* works: press the hotkey, ask out loud, and it points at what to use; it never clicks. *Do it*, the wake word and Hyper-V guests come next.
+**Status: work in progress.** *Teach me*, *Do it* and the wake word work: call it by name or press the hotkey, ask out loud, and it points at what to use or does it for you. Hyper-V guests come next.
 
 ## Using it
 
 `wayfinder.exe` lives in the taskbar's hidden icons. Bring the window you have a question about to the front, then:
 
-1. Press **Ctrl+Alt+Space** (`hotkey` in the settings) and ask: "where do I change the theme?", "¿dónde veo el historial?".
+1. Press **Ctrl+Alt+Space** (`hotkey` in the settings) and ask: "where do I change the theme?", "¿dónde veo el historial?". Or, with the [wake word](#the-wake-word) on, just say it: "Wayfinder, where do I change the theme?".
 2. It stops listening a moment after you stop talking (or press the hotkey again), writes down what you said and finds it.
 3. A ring goes around what to use, with the answer under the window. **Esc** cancels at any time.
 
-The microphone is opened when you press the hotkey and closed as soon as you stop talking, so the Windows microphone indicator shows exactly when Wayfinder hears you. The models load on the first request (about 20 s) and stay loaded; after that a spoken request takes about 3 s from the end of your sentence to the ring.
+The microphone is opened when you press the hotkey and closed as soon as you stop talking, so the Windows microphone indicator shows exactly when Wayfinder hears you (with the wake word on, it stays open: see below). The models load on the first request (about 20 s) and stay loaded; after that a spoken request takes about 3 s from the end of your sentence to the ring.
 
 The icon's menu:
 
 - **Model**: switch between the models listed in the settings (for example a computer-use model and a general one). The new one loads on the next request.
 - **Free the memory now**: unloads both models at once, before a game for instance. They also unload by themselves after 30 idle minutes (`idle_unload_minutes`).
 - **Open settings**, **Open logs**, **Open what it learned**, **Start with Windows** (a value under your user's `Run` key; no admin rights).
+- **Listen for "Wayfinder"**: the wake word, on and off (when the settings enable it).
 
 To have it **do** the task instead, press **Ctrl+Alt+Shift+Space** (`do_hotkey`), or start the request with "do it…" / "hazlo…" ("hazlo: cambia a modo científico"). Just "do it" after an answer does what it just showed you. See [Do it](#do-it).
 
@@ -82,6 +83,37 @@ The model reasons before each step (`do_thinking`). On a 4B model that is the di
 
 When a task finishes, the steps that worked are kept as a lesson, without the wrong turns (a menu opened and closed again), and a similar task later gets them as a hint. `wayfinder-cli do` runs a task from a terminal; there, risky steps simply stop, because only the tray app can wait for your own click.
 
+## The wake word
+
+With `enabled = true` under `[wake]` in the settings, say "Wayfinder" and then your request, in one breath or after a pause: "Wayfinder, ¿dónde veo el historial?". What you say after the name goes to the request exactly as if you had pressed the hotkey; "Wayfinder, hazlo…" does the task.
+
+**Only the name is listened for.** While the wake word is on, the microphone stays open (the Windows indicator stays on) and its sound goes to one place: a small network that knows one word. It keeps the last two seconds in memory to score them every 80 ms. Nothing is written, sent or transcribed until it hears the name. The icon's menu turns it off for as long as you like.
+
+**What runs:** openWakeWord's two shared feature models — a melspectrogram and Google's speech embedding, 2.4 MB, downloaded on first use and checked against their SHA-256 — run inside Wayfinder through [tract](https://github.com/sonos/tract), in pure Rust. They feed a network of about 100,000 weights per name. All of it takes about 4 ms of one core every 80 ms.
+
+**How well**, measured by `train/wake.py` on recordings the model never heard: voices and sentences kept out of training, and the last quarter of the real sound:
+
+| | Built-in "Wayfinder" |
+| --- | --- |
+| Names heard (with talk before and after the name, room noise, reverb) | 98% |
+| False wakes in 2.7 hours of real conversation and music | 0 |
+| False wakes in 12 minutes of speech full of similar words ("way", "finder", "pathfinder", "wonder", "find her"…) | 0 |
+
+Those voices are synthetic. A real voice, a real room and a real microphone are harder: if it misses you, record your own voice (below).
+
+**Your voice, your names.** The built-in model was trained on synthetic voices only: 54 Kokoro voices and 40 voices mixed from two of them, in English and Spanish, with room noise, reverb and speech around the name. Thirty recordings of your own voice make it much better at hearing you:
+
+```powershell
+.\target\release\wayfinder-cli.exe wake record wayfinder     # say it 30 times, talk for 40 s, then 15 s of room
+python train\wake.py --phrase "Wayfinder" --samples "$env:LOCALAPPDATA\wayfinder\wake\samples\wayfinder"
+```
+
+Your recordings and the model trained on them stay in `%LOCALAPPDATA%\wayfinder\wake\`, which also holds your own models: a file there replaces the built-in model of the same name. Any other name works the same way: `python train\wake.py --phrase "Hey Computer" --name computer`, then `words = ["wayfinder", "computer"]`. Training needs Python with `numpy onnxruntime soundfile kokoro-onnx`, and takes about half an hour on a 6-core CPU at low priority.
+
+`wayfinder-cli wake listen` shows the scores live, and `wayfinder-cli wake test <file.wav>` says where in a recording each name is heard.
+
+**License of the built-in model.** Besides the synthetic voices, the built-in model learned what is *not* the name from openWakeWord's 11 hours of real conversation and music features, which are CC BY-NC-SA 4.0. So `wake/wayfinder.json` is CC BY-NC-SA 4.0 too: free for personal and non-commercial use. The code stays MIT. `train/wake.py --no-real` trains without those features, with many more false wakes.
+
 ## How it learns
 
 Wayfinder gets better at the apps you use without retraining anything: it keeps short lessons on your computer, in `%LOCALAPPDATA%\wayfinder\lessons.json`, plain JSON you can read, edit or delete.
@@ -137,6 +169,7 @@ Both are click-through, always-on-top layered windows that never take the focus.
 | --- | --- | --- |
 | Wayfinder | Rust; UI Automation, screen capture, the model servers' lifecycle | CPU, a few MB |
 | Screen model | [Holo3.1-4B](https://huggingface.co/Hcompany) (Apache 2.0), a 4B vision model trained to use computers, in [llama.cpp](https://github.com/ggml-org/llama.cpp) `llama-server` | GPU (Vulkan, so AMD and NVIDIA alike), about 4 GB of VRAM |
+| Wake word | openWakeWord's melspectrogram and speech-embedding models (in tract), then a small network per name | CPU, about 4 ms every 80 ms |
 | Speech | Whisper large-v3-turbo in [whisper.cpp](https://github.com/ggml-org/whisper.cpp) `whisper-server`, language detected per request; its encoder looks at 15 s of audio instead of 30, which halves the time per request (0.6 s for a short question) | GPU, about 1.6 GB of VRAM |
 
 The model servers are started on first use as hidden child processes inside a Windows job object, so they can never outlive Wayfinder, and they are stopped after 30 idle minutes (configurable) to give the memory back.
@@ -177,6 +210,7 @@ cargo build --release
 .\target\release\wayfinder-cli.exe uia --window Calculator                   # what the accessibility tree gives
 .\target\release\wayfinder-cli.exe mics                                      # microphone names for the settings
 .\target\release\wayfinder-cli.exe lessons                                   # what it learned
+.\target\release\wayfinder-cli.exe wake listen                               # the wake word's scores, live
 .\target\release\wayfinder-cli.exe bench bench\windows-apps.toml --screenshot
 ```
 
@@ -189,7 +223,7 @@ cargo build --release
 1. **Teach me** — overlay that points with a ring and a label, hotkey, voice questions. *Done.*
    - **Lessons and session log** — learns from your clicks and corrections; a digest of each session for your notes. *Done.*
 2. **Do it** — clicks and typing through UI Automation, behind a safety gate: your input pauses it, Esc stops it, risky steps are left to your own click. *Done.* Next: tasks in windows without accessible controls (from a screenshot).
-3. **Wake word** — a tiny on-device model that only knows "Wayfinder", so nothing else you say is ever processed.
+3. **Wake word** — a tiny on-device model that only knows "Wayfinder", so nothing else you say is ever processed; your own voice and names trained locally. *Done.*
 4. **Hyper-V guests** — a small agent inside a Hyper-V VM, reached over a Hyper-V socket, so Wayfinder can work inside the VM too.
 5. **Spoken replies** and a heavier model for harder tasks.
 
@@ -203,4 +237,4 @@ cargo test
 
 ## License
 
-MIT
+MIT, except the built-in wake-word model `wake/wayfinder.json`, which is CC BY-NC-SA 4.0 (see [The wake word](#the-wake-word)).

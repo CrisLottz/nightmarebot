@@ -50,6 +50,28 @@ pub struct Config {
     pub learn: bool,
     /// The session log and its digest.
     pub journal: JournalConfig,
+    /// Calling it by name.
+    pub wake: WakeConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WakeConfig {
+    /// Listen for the names. The microphone then stays open (its indicator stays on), and only
+    /// the wake-word model hears it until a name is said.
+    pub enabled: bool,
+    /// The names: "wayfinder" is built in; others are models trained with `train/wake.py`, in
+    /// `%LOCALAPPDATA%\wayfinder\wake\<name>.json`.
+    pub words: Vec<String>,
+}
+
+impl Default for WakeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            words: vec!["wayfinder".into()],
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -146,6 +168,7 @@ impl Default for Config {
             ui_language: String::new(),
             learn: true,
             journal: JournalConfig::default(),
+            wake: WakeConfig::default(),
         }
     }
 }
@@ -276,6 +299,8 @@ impl Config {
 pub struct State {
     /// The name of the chosen model.
     pub model: String,
+    /// The wake word was turned off in the menu (it is on whenever the settings enable it).
+    pub wake_off: bool,
 }
 
 impl State {
@@ -366,6 +391,7 @@ mod tests {
         assert_eq!(choices[0].name, "Holo.Q6_K");
         let state = State {
             model: "gone".into(),
+            ..Default::default()
         };
         assert_eq!(state.model_index(&choices), 0);
     }

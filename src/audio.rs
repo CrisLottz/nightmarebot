@@ -202,6 +202,20 @@ impl Vad {
         self.started_at
     }
 
+    /// The room's noise level as followed so far, in dBFS.
+    pub fn floor_db(&self) -> Option<f32> {
+        self.floor_db
+    }
+
+    /// Starts from a known noise level instead of taking the first frame's: a recording that
+    /// begins in the middle of speech still tells speech from the room.
+    pub fn with_floor(mut self, floor_db: Option<f32>) -> Self {
+        if floor_db.is_some() {
+            self.floor_db = floor_db;
+        }
+        self
+    }
+
     pub fn feed(&mut self, samples: &[f32]) -> Voice {
         self.pending.extend_from_slice(samples);
         let mut state = self.state();
@@ -276,6 +290,107 @@ pub fn to_16k(samples: &[f32], rate: u32) -> Vec<f32> {
             a + (b - a) * frac
         })
         .collect()
+}
+
+/// `to_16k` for a stream that comes in pieces: the filters and the position carry over from
+/// one piece to the next, so the joins are seamless.
+pub struct Resampler {
+    rate: u32,
+    sections: Vec<Biquad>,
+    /// Where the next output sample falls, counted from the last input sample of the previous
+    /// piece (index 0).
+    at: f64,
+    last: Option<f32>,
+}
+
+impl Resampler {
+    pub fn new(rate: u32) -> Self {
+        let sections = if rate > RATE {
+            [0.509_796, 0.601_345, 0.899_976, 2.562_915]
+                .iter()
+                .map(|&q| Biquad::lowpass(rate as f32, 7_000.0, q))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Self {
+            rate,
+            sections,
+            at: 0.0,
+            last: None,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::new(self.rate);
+    }
+
+    pub fn push(&mut self, samples: &[f32]) -> Vec<f32> {
+        if self.rate == RATE || samples.is_empty() {
+            return samples.to_vec();
+        }
+        let mut y = samples.to_vec();
+        for s in &mut self.sections {
+            s.run(&mut y);
+        }
+        // The previous piece's last sample, then this piece.
+        let seq: Vec<f32> = self.last.into_iter().chain(y.iter().copied()).collect();
+        let step = self.rate as f64 / RATE as f64;
+        let mut out = Vec::with_capacity((samples.len() as f64 / step) as usize + 1);
+        while self.at + 1.0 < seq.len() as f64 {
+            let j = self.at as usize;
+            let frac = (self.at - j as f64) as f32;
+            out.push(seq[j] + (seq[j + 1] - seq[j]) * frac);
+            self.at += step;
+        }
+        self.at -= (seq.len() - 1) as f64;
+        self.last = seq.last().copied();
+        out
+    }
+}
+
+/// A second-order section that keeps its state between pieces.
+struct Biquad {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    x1: f32,
+    x2: f32,
+    y1: f32,
+    y2: f32,
+}
+
+impl Biquad {
+    fn lowpass(rate: f32, cutoff: f32, q: f32) -> Self {
+        let w0 = std::f32::consts::TAU * cutoff / rate;
+        let (sin, cos) = w0.sin_cos();
+        let alpha = sin / (2.0 * q);
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: (1.0 - cos) / 2.0 / a0,
+            b1: (1.0 - cos) / a0,
+            b2: (1.0 - cos) / 2.0 / a0,
+            a1: -2.0 * cos / a0,
+            a2: (1.0 - alpha) / a0,
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
+        }
+    }
+
+    fn run(&mut self, x: &mut [f32]) {
+        for v in x {
+            let x0 = *v;
+            let y0 = self.b0 * x0 + self.b1 * self.x1 + self.b2 * self.x2
+                - self.a1 * self.y1
+                - self.a2 * self.y2;
+            (self.x2, self.x1, self.y2, self.y1) = (self.x1, x0, self.y1, y0);
+            *v = y0;
+        }
+    }
 }
 
 /// One second-order low-pass section (the RBJ cookbook's).
@@ -370,6 +485,42 @@ fn parse_wav(bytes: &[u8]) -> Result<(Vec<f32>, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resampling_in_pieces_matches_resampling_at_once() {
+        let rate = 48_000;
+        let x: Vec<f32> = (0..rate)
+            .map(|i| {
+                let t = i as f32 / rate as f32;
+                (std::f32::consts::TAU * 440.0 * t).sin() * 0.5
+                    + (std::f32::consts::TAU * 9_000.0 * t).sin() * 0.2
+            })
+            .collect();
+        let whole = to_16k(&x, rate as u32);
+        let mut r = Resampler::new(rate as u32);
+        let mut pieces = Vec::new();
+        let mut at = 0;
+        for size in [1, 7, 480, 1919, 3000].iter().cycle() {
+            if at >= x.len() {
+                break;
+            }
+            let end = (at + size).min(x.len());
+            pieces.extend(r.push(&x[at..end]));
+            at = end;
+        }
+        assert!(
+            whole.len().abs_diff(pieces.len()) <= 1,
+            "{} vs {}",
+            whole.len(),
+            pieces.len()
+        );
+        let worst = whole
+            .iter()
+            .zip(&pieces)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(worst < 1e-4, "{worst}");
+    }
 
     fn tone(freq: f32, rate: u32, seconds: f32, amplitude: f32) -> Vec<f32> {
         (0..(rate as f32 * seconds) as usize)

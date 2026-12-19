@@ -15,7 +15,7 @@ use wayfinder::servers::Servers;
 use wayfinder::teach::{self, Sight};
 use wayfinder::uia::{self, Rect};
 use wayfinder::voice::{self, Assistant, Flags, Mode, Outcome, Phase};
-use wayfinder::{audio, capture};
+use wayfinder::{audio, capture, wake};
 
 const USAGE: &str = "\
 wayfinder-cli — Wayfinder from a terminal (the resident app is wayfinder.exe)
@@ -32,6 +32,10 @@ Usage:
   wayfinder-cli lessons                 list what Wayfinder learned from your clicks and corrections
   wayfinder-cli forget                  delete everything it learned
   wayfinder-cli servers                 start the model servers, wait for Enter, stop them
+  wayfinder-cli wake listen             listen for the wake words and say when one is heard
+  wayfinder-cli wake test <file.wav>…   score recordings with the wake words: where each is heard
+  wayfinder-cli wake record <name>      record your voice for a wake word, to train it with
+                                        train/wake.py (it stays on this computer)
 
 Options:
   --delay S        seconds to wait first, so you can bring the window you want to the front (default 3)
@@ -40,7 +44,8 @@ Options:
   --no-overlay     answer in the terminal only, without drawing on screen
   --visible-to-capture
                    let screenshots and screen recordings see the overlay (for recording demos)
-  --times N        listen: take N requests in a row (a correction needs the request before it)
+  --times N        listen: take N requests in a row (a correction needs the request before it);
+                   wake record: how many times to say the name (default 30)
   --config <path>  settings file (default %APPDATA%\\wayfinder\\config.toml)
 
 `listen` plays the WAV file in WAYFINDER_FAKE_MIC instead of the microphone when it is set
@@ -183,6 +188,22 @@ fn run(raw: Vec<String>) -> Result<()> {
             }
             println!("Forgot everything it learned ({}).", path.display());
             Ok(())
+        }
+        "wake" => {
+            let config = Config::load(&config_path)?;
+            match args.positional.first().map(String::as_str) {
+                Some("listen") => cmd_wake_listen(&config),
+                Some("test") => cmd_wake_test(&config, &args.positional[1..]),
+                Some("record") => {
+                    let name = args
+                        .positional
+                        .get(1)
+                        .context("wake record needs the word's name, e.g. wayfinder")?;
+                    let count = if args.times > 1 { args.times } else { 30 };
+                    cmd_wake_record(&config, name, count)
+                }
+                _ => bail!("wake needs listen, test or record\n\n{USAGE}"),
+            }
         }
         "" | "help" => {
             print!("{USAGE}");
@@ -421,6 +442,227 @@ fn cmd_bench(config: &Config, file: &str, sight: Sight) -> Result<()> {
     let n = questions.question.len().max(1);
     println!("\nscore {right}/{n}   average {} ms", total_ms / n as u128);
     Ok(())
+}
+
+/// The configured wake words and the feature models, downloaded if needed.
+fn wake_detector(config: &Config) -> Result<wake::Detector> {
+    let dir = wake::folder()?;
+    wake::ensure_feature_models(&dir)?;
+    let models = std::sync::Arc::new(wake::FeatureModels::load(&dir)?);
+    let words = config
+        .wake
+        .words
+        .iter()
+        .map(|w| wake::Word::find(w))
+        .collect::<Result<Vec<_>>>()?;
+    if words.is_empty() {
+        bail!("no wake words in the settings ([wake] words)");
+    }
+    Ok(wake::Detector::new(models, words))
+}
+
+fn cmd_wake_test(config: &Config, files: &[String]) -> Result<()> {
+    if files.is_empty() {
+        bail!("wake test needs one or more WAV files");
+    }
+    let mut detector = wake_detector(config)?;
+    for file in files {
+        detector.reset();
+        let (samples, rate) = audio::read_wav(std::path::Path::new(file))?;
+        let sound = audio::to_16k(&samples, rate);
+        let mut peaks = vec![0.0f32; detector.words.len()];
+        let mut heard = Vec::new();
+        let started = Instant::now();
+        for (i, piece) in sound.chunks(wake::CHUNK).enumerate() {
+            let trace = std::env::var_os("WAYFINDER_WAKE_TRACE").is_some();
+            if let Some(h) = detector.feed(piece, |scores| {
+                if trace {
+                    println!("  step {scores:?}");
+                }
+                for (p, s) in peaks.iter_mut().zip(scores) {
+                    *p = p.max(*s);
+                }
+            })? {
+                let at = ((i + 1) * wake::CHUNK) as f32 / audio::RATE as f32;
+                heard.push(format!(
+                    "{:.2} s «{}» ({:.2})",
+                    at, detector.words[h.word].phrase, h.score
+                ));
+            }
+        }
+        let seconds = sound.len() as f32 / audio::RATE as f32;
+        println!(
+            "{file}: {seconds:.1} s in {} ms",
+            started.elapsed().as_millis()
+        );
+        for (w, p) in detector.words.iter().zip(&peaks) {
+            println!(
+                "  «{}»: highest score {p:.3} (wakes at {:.2})",
+                w.phrase, w.threshold
+            );
+        }
+        if heard.is_empty() {
+            println!("  heard no name");
+        }
+        for h in heard {
+            println!("  heard at {h}");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_wake_listen(config: &Config) -> Result<()> {
+    let mut detector = wake_detector(config)?;
+    let mut recorder = audio::Recorder::start(&config.microphone)?;
+    let mut resampler = audio::Resampler::new(recorder.rate());
+    let names: Vec<&str> = detector.words.iter().map(|w| w.phrase.as_str()).collect();
+    println!(
+        "Listening for {} (Ctrl+C to stop). The line shows the highest score of each second.",
+        names.join(", ")
+    );
+    let mut peaks = vec![0.0f32; detector.words.len()];
+    let mut tick = Instant::now();
+    loop {
+        std::thread::sleep(Duration::from_millis(40));
+        let sound = resampler.push(&recorder.drain());
+        if let Some(h) = detector.feed(&sound, |scores| {
+            for (p, s) in peaks.iter_mut().zip(scores) {
+                *p = p.max(*s);
+            }
+        })? {
+            println!(
+                "\n>>> heard «{}» ({:.2})",
+                detector.words[h.word].phrase, h.score
+            );
+        }
+        if tick.elapsed() >= Duration::from_secs(1) {
+            let line: Vec<String> = detector
+                .words
+                .iter()
+                .zip(&peaks)
+                .map(|(w, p)| format!("{} {p:.2}", w.name))
+                .collect();
+            print!("\r{}   ", line.join("  "));
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+            peaks.iter_mut().for_each(|p| *p = 0.0);
+            tick = Instant::now();
+        }
+    }
+}
+
+fn cmd_wake_record(config: &Config, name: &str, count: usize) -> Result<()> {
+    use std::io::Write;
+    let key = name.trim().to_lowercase();
+    let dir = wake::folder()?.join("samples").join(&key);
+    std::fs::create_dir_all(&dir)?;
+    let phrase = wake::display_name(&key);
+    let first = (1..)
+        .find(|i| !dir.join(format!("wake-{i:02}.wav")).exists())
+        .unwrap_or(1);
+    let enter = || {
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+    };
+    println!(
+        "Recording your voice for «{phrase}» into {}.\nIt stays on this computer: only train/wake.py reads it.\n",
+        dir.display()
+    );
+    println!(
+        "1/3  Say «{phrase}» {count} times, once at each prompt. Vary it: nearer and farther from \
+         the microphone, louder and softer, faster and slower. Press Enter to start."
+    );
+    enter();
+    let mut i = 0;
+    while i < count {
+        print!("  [{}/{count}] say it now… ", i + 1);
+        let _ = std::io::stdout().flush();
+        match record_once(&config.microphone)? {
+            Some(sound) => {
+                let file = dir.join(format!("wake-{:02}.wav", first + i));
+                std::fs::write(&file, audio::wav(&sound))?;
+                println!("ok ({:.1} s)", sound.len() as f32 / audio::RATE as f32);
+                i += 1;
+                std::thread::sleep(Duration::from_millis(400));
+            }
+            None => println!("heard nothing; again"),
+        }
+    }
+    println!(
+        "\n2/3  Now talk normally for 40 seconds without saying «{phrase}»: read something \
+         aloud, describe your day. Press Enter to start."
+    );
+    enter();
+    let talk = record_for(&config.microphone, Duration::from_secs(40))?;
+    std::fs::write(next_file(&dir, "talk"), audio::wav(&talk))?;
+    println!(
+        "\n3/3  Last: 15 seconds of the room as it usually sounds, without talking. Press Enter \
+         to start."
+    );
+    enter();
+    let room = record_for(&config.microphone, Duration::from_secs(15))?;
+    std::fs::write(next_file(&dir, "room"), audio::wav(&room))?;
+    println!(
+        "\nDone. Train the model with your voice (it replaces the built-in one, if any):\n  \
+         python train/wake.py --phrase \"{phrase}\" --name {key} --samples \"{}\"",
+        dir.display()
+    );
+    Ok(())
+}
+
+fn next_file(dir: &std::path::Path, stem: &str) -> PathBuf {
+    (1..)
+        .map(|i| dir.join(format!("{stem}-{i:02}.wav")))
+        .find(|p| !p.exists())
+        .unwrap()
+}
+
+/// One utterance, 16 kHz, with a quarter second around it; `None` when nothing was said.
+fn record_once(microphone: &str) -> Result<Option<Vec<f32>>> {
+    let mut recorder = audio::Recorder::start(microphone)?;
+    let rate = recorder.rate();
+    let mut vad = audio::Vad::new(rate, Duration::from_millis(500));
+    let mut recorded = Vec::new();
+    let started = Instant::now();
+    loop {
+        std::thread::sleep(Duration::from_millis(40));
+        let chunk = recorder.drain();
+        recorded.extend_from_slice(&chunk);
+        match vad.feed(&chunk) {
+            audio::Voice::Done => break,
+            audio::Voice::Waiting if started.elapsed() > Duration::from_secs(5) => {
+                return Ok(None);
+            }
+            _ if started.elapsed() > Duration::from_secs(6) => break,
+            _ => {}
+        }
+    }
+    let Some(start) = vad.speech_start() else {
+        return Ok(None);
+    };
+    let margin = rate as usize / 4;
+    let from = start.saturating_sub(margin);
+    // The detector ends after half a second of silence: keep a quarter of it.
+    let end = recorded.len().saturating_sub(rate as usize / 4).max(from);
+    Ok(Some(audio::to_16k(&recorded[from..end], rate)))
+}
+
+fn record_for(microphone: &str, length: Duration) -> Result<Vec<f32>> {
+    let mut recorder = audio::Recorder::start(microphone)?;
+    let rate = recorder.rate();
+    let mut recorded = Vec::new();
+    let started = Instant::now();
+    while started.elapsed() < length {
+        std::thread::sleep(Duration::from_millis(100));
+        recorded.extend_from_slice(&recorder.drain());
+        print!(
+            "\r  {:>2} s",
+            (length - started.elapsed().min(length)).as_secs()
+        );
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+    }
+    println!("\r  ok    ");
+    Ok(audio::to_16k(&recorded, rate))
 }
 
 #[cfg(test)]

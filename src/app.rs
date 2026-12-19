@@ -52,7 +52,7 @@ use crate::overlay::{self, Overlay, Remote};
 use crate::strings::{self, Strings};
 use crate::uia::{self, ForegroundWindow, Rect};
 use crate::voice::{Assistant, CLICK_WINDOW, Flags, Mode, Outcome, Phase};
-use crate::{autostart, icon};
+use crate::{autostart, icon, wake};
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_PHASE: u32 = WM_APP + 2;
@@ -68,6 +68,10 @@ const WM_GATE: u32 = WM_APP + 6;
 const WM_PAUSE: u32 = WM_APP + 7;
 /// From the input hooks: the user's answer to a risky step (wparam 1 yes, 2 no).
 const WM_CONFIRM: u32 = WM_APP + 8;
+/// The wake-word listener heard a name (wparam: which).
+const WM_WAKE: u32 = WM_APP + 9;
+/// The wake-word listener stopped; the reason is in `WAKE_ERROR`.
+const WM_WAKE_FAILED: u32 = WM_APP + 10;
 const DO_HOTKEY_ID: i32 = 2;
 
 /// What the "do it" gate watches for: nothing, input that pauses the run, or the user's own
@@ -85,6 +89,7 @@ const ID_LOGS: usize = 3;
 const ID_AUTOSTART: usize = 4;
 const ID_QUIT: usize = 5;
 const ID_LESSONS: usize = 6;
+const ID_WAKE: usize = 7;
 const ID_MODEL: usize = 100;
 
 /// The hidden window, as a raw handle the worker and the hook can post to.
@@ -126,7 +131,11 @@ struct App {
     config_path: PathBuf,
     icons: [HICON; 4],
     tip: String,
+    wake: Arc<wake::Shared>,
+    listener: Option<wake::Listener>,
 }
+
+static WAKE_ERROR: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -166,14 +175,16 @@ pub fn run(config_path: PathBuf) -> Result<()> {
 
     let (jobs, rx) = channel();
     let flags = Arc::new(Flags::default());
+    let wake = Arc::new(wake::Shared::default());
     let (remote_tx, remote_rx) = channel();
     let worker = {
         let flags = flags.clone();
         let path = config_path.clone();
         let config = config.clone();
+        let wake = wake.clone();
         std::thread::Builder::new()
             .name("worker".into())
-            .spawn(move || work(path, config, rx, flags, remote_tx))?
+            .spawn(move || work(path, config, rx, flags, wake, remote_tx))?
     };
     let overlay = remote_rx.recv().unwrap_or(None);
 
@@ -193,9 +204,14 @@ pub fn run(config_path: PathBuf) -> Result<()> {
             config_path: config_path.clone(),
             icons,
             tip,
+            wake,
+            listener: None,
         })
     });
     add_tray_icon();
+    if config.wake.enabled && !State::load().wake_off {
+        start_wake(&config);
+    }
 
     match config::parse_hotkey(&config.hotkey) {
         Ok((modifiers, key)) => {
@@ -254,6 +270,9 @@ pub fn run(config_path: PathBuf) -> Result<()> {
     }
     set_hook(false);
     set_gate_hook(false);
+    if let Some(listener) = with_app(|app| app.listener.take()).flatten() {
+        listener.stop();
+    }
     // The worker stops the model servers; it may be waiting on one for a moment.
     let (done_tx, done_rx) = channel();
     std::thread::spawn(move || {
@@ -324,6 +343,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_CONFIRM => {
             with_app(|app| app.flags.confirm.store(wparam.0 as u8, Ordering::Relaxed));
         }
+        WM_WAKE => on_wake(),
+        WM_WAKE_FAILED => {
+            with_app(|app| app.listener.take());
+            let reason = WAKE_ERROR.lock().unwrap().clone();
+            if let Some(path) = with_app(|app| app.config_path.clone()) {
+                let config = Config::load(&path).unwrap_or_default();
+                let ui = strings::interface(&config.ui_language);
+                balloon(&config.name, &format!("{}: {reason}", ui.wake_failed));
+            }
+        }
         WM_TRAY => {
             let event = (lparam.0 as u32) & 0xFFFF;
             if event == WM_RBUTTONUP || event == WM_LBUTTONUP {
@@ -348,27 +377,68 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     LRESULT(0)
 }
 
+/// Starts a request about the foreground window; false when there is no window to work on.
+fn start_request(mode: Mode) -> bool {
+    let window = match uia::foreground_window() {
+        Ok(w) => w,
+        Err(e) => {
+            warn!("no window to work on: {e:#}");
+            return false;
+        }
+    };
+    if window.hwnd == MAIN.load(Ordering::Relaxed) {
+        return false; // our own hidden window, right after the menu
+    }
+    // A click from here on is not about the previous answer.
+    watch_clicks(false);
+    PHASE.store(Phase::Listening as u8, Ordering::Relaxed);
+    with_app(|app| {
+        app.flags.reset();
+        let _ = app.jobs.send(Job::Ask(window, mode));
+    });
+    on_phase();
+    true
+}
+
+/// A name was heard: the same as the hotkey when nothing is going on.
+fn on_wake() {
+    if phase() != Phase::Idle || !start_request(Mode::Teach) {
+        with_app(|app| app.wake.close_tap());
+    }
+}
+
+fn start_wake(config: &Config) {
+    let Some(shared) = with_app(|app| app.wake.clone()) else {
+        return;
+    };
+    let started = wake::Listener::start(
+        config,
+        shared,
+        |word| unsafe {
+            let _ = PostMessageW(Some(main_hwnd()), WM_WAKE, WPARAM(word), LPARAM(0));
+        },
+        |reason| {
+            *WAKE_ERROR.lock().unwrap() = reason;
+            unsafe {
+                let _ = PostMessageW(Some(main_hwnd()), WM_WAKE_FAILED, WPARAM(0), LPARAM(0));
+            }
+        },
+    );
+    match started {
+        Ok((listener, _)) => {
+            with_app(|app| app.listener = Some(listener));
+        }
+        Err(e) => {
+            let ui = strings::interface(&config.ui_language);
+            balloon(&config.name, &format!("{}: {e:#}", ui.wake_failed));
+        }
+    }
+}
+
 fn on_hotkey(mode: Mode) {
     match phase() {
         Phase::Idle => {
-            let window = match uia::foreground_window() {
-                Ok(w) => w,
-                Err(e) => {
-                    warn!("no window to work on: {e:#}");
-                    return;
-                }
-            };
-            if window.hwnd == MAIN.load(Ordering::Relaxed) {
-                return; // our own hidden window, right after the menu
-            }
-            // A click from here on is not about the previous answer.
-            watch_clicks(false);
-            PHASE.store(Phase::Listening as u8, Ordering::Relaxed);
-            with_app(|app| {
-                app.flags.reset();
-                let _ = app.jobs.send(Job::Ask(window, mode));
-            });
-            on_phase();
+            start_request(mode);
         }
         // The hotkey again: the request is complete.
         Phase::Listening => {
@@ -552,6 +622,7 @@ fn gate_key(vk: u32) {
 fn on_phase() {
     let phase = phase();
     set_hook(phase != Phase::Idle);
+    with_app(|app| app.wake.set_busy(phase != Phase::Idle));
     with_app(|app| {
         let icon = app.icons[phase as usize];
         modify_icon(app.hwnd, icon, &app.tip);
@@ -682,6 +753,7 @@ fn show_menu(hwnd: HWND) {
     let choices = config.model_choices();
     let current = State::load().model_index(&choices);
     let autostart_on = autostart::is_enabled();
+    let listening = with_app(|app| app.listener.is_some()).unwrap_or(false);
 
     let chosen = unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
@@ -718,6 +790,25 @@ fn show_menu(hwnd: HWND) {
         item(menu, MF_STRING, ID_CONFIG, ui.open_config);
         item(menu, MF_STRING, ID_LOGS, ui.open_logs);
         item(menu, MF_STRING, ID_LESSONS, ui.open_lessons);
+        if config.wake.enabled {
+            let check = if listening {
+                MF_CHECKED
+            } else {
+                Default::default()
+            };
+            let names: Vec<String> = config
+                .wake
+                .words
+                .iter()
+                .map(|w| format!("“{}”", wake::display_name(w)))
+                .collect();
+            item(
+                menu,
+                MF_STRING | check,
+                ID_WAKE,
+                &format!("{} {}", ui.listen_for, names.join(" / ")),
+            );
+        }
         let check = if autostart_on {
             MF_CHECKED
         } else {
@@ -773,11 +864,29 @@ fn show_menu(hwnd: HWND) {
                 warn!("start with Windows: {e:#}");
             }
         }
+        ID_WAKE => {
+            if listening {
+                if let Some(listener) = with_app(|app| app.listener.take()).flatten() {
+                    listener.stop();
+                }
+                info!("wake word off");
+            } else {
+                start_wake(&config);
+            }
+            let state = State {
+                wake_off: listening,
+                ..State::load()
+            };
+            if let Err(e) = state.save() {
+                warn!("could not save the wake word's state: {e:#}");
+            }
+        }
         ID_QUIT => quit(),
         id if id >= ID_MODEL && id - ID_MODEL < choices.len() => {
             let choice = &choices[id - ID_MODEL];
             let state = State {
                 model: choice.name.clone(),
+                ..State::load()
             };
             if let Err(e) = state.save() {
                 warn!("could not save the chosen model: {e:#}");
@@ -909,6 +1018,7 @@ fn work(
     config: Config,
     jobs: Receiver<Job>,
     flags: Arc<Flags>,
+    wake: Arc<wake::Shared>,
     remote: Sender<Option<Remote>>,
 ) {
     let overlay = match Overlay::start(overlay::Options {
@@ -925,6 +1035,7 @@ fn work(
     let mut assistant = Assistant::new(config_path, config, overlay);
     assistant.resident = true;
     assistant.gate = Arc::new(AppGate);
+    assistant.wake = Some(wake);
 
     loop {
         let job = match jobs.recv_timeout(Duration::from_secs(20)) {

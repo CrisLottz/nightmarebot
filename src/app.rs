@@ -95,6 +95,7 @@ const ID_OBEY: usize = 9;
 const ID_PREFERENCES: usize = 10;
 const ID_FORGET: usize = 11;
 const ID_CLEAR: usize = 12;
+const ID_THINK: usize = 13;
 /// "Language you speak": detect it, Spanish, English.
 const ID_SPEECH: usize = 20;
 const SPEECH_CHOICES: [&str; 3] = ["", "es", "en"];
@@ -873,6 +874,15 @@ fn show_menu(hwnd: HWND) {
             MF_CHECKED
         };
         item(menu, MF_STRING | check, ID_OBEY, ui.obey);
+        // Only when the settings let the model think at all.
+        if config.do_thinking {
+            let check = if State::load().quick_steps {
+                Default::default()
+            } else {
+                MF_CHECKED
+            };
+            item(menu, MF_STRING | check, ID_THINK, ui.think_steps);
+        }
         let check = if autostart_on {
             MF_CHECKED
         } else {
@@ -969,6 +979,22 @@ fn show_menu(hwnd: HWND) {
             info!("spoken answers {}", if speak_off { "off" } else { "on" });
             if let Err(e) = (State { speak_off, ..state }).save() {
                 warn!("could not save the voice's state: {e:#}");
+            }
+        }
+        ID_THINK => {
+            let state = State::load();
+            let quick_steps = !state.quick_steps;
+            info!(
+                "thinking before each step: {}",
+                if quick_steps { "off" } else { "on" }
+            );
+            if let Err(e) = (State {
+                quick_steps,
+                ..state
+            })
+            .save()
+            {
+                warn!("could not save the menu's state: {e:#}");
             }
         }
         ID_OBEY => {

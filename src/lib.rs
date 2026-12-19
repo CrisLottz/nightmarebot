@@ -19,6 +19,7 @@ pub mod clock;
 pub mod config;
 pub mod guest;
 pub mod icon;
+pub mod intent;
 pub mod journal;
 pub mod lessons;
 pub mod overlay;

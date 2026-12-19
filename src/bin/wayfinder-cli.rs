@@ -21,7 +21,8 @@ const USAGE: &str = "\
 wayfinder-cli — Wayfinder from a terminal (the resident app is wayfinder.exe)
 
 Usage:
-  wayfinder-cli ask \"<request>\"         point at what a typed request needs in the foreground window
+  wayfinder-cli ask \"<request>\"         point at what a typed request needs in the foreground window,
+                                        or answer a question about what it shows in words
   wayfinder-cli listen                  the same, spoken: records the microphone until you stop talking
   wayfinder-cli do \"<task>\"             carry a task out step by step (risky steps stop: only the
                                         tray app can wait for your own click)

@@ -51,7 +51,7 @@ use crate::config::{self, Config, State, data_dir};
 use crate::overlay::{self, Overlay, Remote};
 use crate::strings::{self, Strings};
 use crate::uia::{self, ForegroundWindow, Rect};
-use crate::voice::{Assistant, CLICK_WINDOW, Flags, Mode, Outcome, Phase};
+use crate::voice::{Assistant, CLICK_WINDOW, Flags, Mode, Outcome, Phase, WORDS};
 use crate::{autostart, guest, icon, tts, wake};
 
 const WM_TRAY: u32 = WM_APP + 1;
@@ -1175,6 +1175,18 @@ fn ask(assistant: &mut Assistant, window: ForegroundWindow, flags: &Flags, mode:
         return;
     }
     match assistant.ask(window, flags, &post_phase, mode) {
+        // An answer in words may repeat what the window shows: its text stays out of the log.
+        Ok(Outcome::Answered {
+            request,
+            place,
+            took,
+            ..
+        }) if place == WORDS => {
+            info!(
+                "\"{request}\" → answered in words in {} ms",
+                took.as_millis()
+            )
+        }
         Ok(Outcome::Answered {
             request,
             reply,

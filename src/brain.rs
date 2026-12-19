@@ -33,6 +33,19 @@ const DO_SYSTEM: &str = "You are {name}, a desktop assistant that does tasks in 
 user, one small step at a time, using the window's controls. After each step you see the window \
 again. `reply` is a few words in the user's language.";
 
+const WORDS_SYSTEM: &str = "You are {name}, a desktop assistant. The user asks about what a \
+window on their screen shows, and you answer in words, from the screenshot and the text of the \
+window's controls. You never click and never point. Say only what the window shows or what follows \
+plainly from it (a sum, a meaning, a summary); when it does not show the answer, say so in one \
+sentence. `reply` is read out loud: plain sentences, no lists, no markdown, at most three short \
+sentences unless the user asks for something to be read out word for word.";
+
+/// How much of the window's text goes into a question answered in words: enough for an email or
+/// a page of a document, short enough for the local model's context.
+const WORDS_TEXT_CHARS: usize = 8000;
+/// The longest a single control's text may be in that question.
+const WORDS_ONE_TEXT_CHARS: usize = 1500;
+
 /// Said at the end of each request, where a small model weighs it most. Without it, a 4B model
 /// answers "nothing fits" when the option lives behind a menu (measured on Windows Calculator:
 /// 3 of 5 questions right without it, 5 of 5 with it). The wording matters: these exact words were
@@ -142,6 +155,38 @@ pub struct Brain {
     backend: Backend,
     system: String,
     do_system: String,
+    words_system: String,
+}
+
+/// How much the local model may write: a pointer or a step, an answer in words, or a step thought
+/// through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Room {
+    Short,
+    Words,
+    Think,
+}
+
+impl Room {
+    fn max_tokens(self) -> u32 {
+        match self {
+            Room::Short => 160,
+            Room::Words => 600,
+            Room::Think => 2048,
+        }
+    }
+}
+
+/// A reply in words about a window (see `Brain::answer_in_words`).
+#[derive(Debug, Clone)]
+pub struct Words {
+    pub reply: String,
+    pub took: Duration,
+}
+
+#[derive(Deserialize)]
+struct WordsReply {
+    reply: String,
 }
 
 /// Who answers: the local model server, or Claude through the Anthropic API.
@@ -187,6 +232,7 @@ impl Brain {
             backend,
             system: SYSTEM.replace("{name}", name),
             do_system: DO_SYSTEM.replace("{name}", name),
+            words_system: WORDS_SYSTEM.replace("{name}", name),
         }
     }
 
@@ -319,23 +365,57 @@ impl Brain {
             &self.do_system,
             vec![json!({ "type": "text", "text": prompt })],
             &schema,
-            think,
+            if think { Room::Think } else { Room::Short },
         )?;
         serde_json::from_str(&content).with_context(|| format!("the model answered {content:?}"))
     }
 
+    /// A reply in words about the window: what it shows, a meaning, a summary, a sum. `png` is a
+    /// picture of the window, when one could be taken; `snapshot` gives the exact text of its
+    /// controls.
+    pub fn answer_in_words(
+        &self,
+        request: &str,
+        lang: Language,
+        snapshot: &UiSnapshot,
+        png: Option<&[u8]>,
+        notes: &[String],
+    ) -> Result<Words> {
+        let started = Instant::now();
+        let prompt = words_prompt(request, lang, snapshot, notes);
+        log::debug!("words prompt: {} characters", prompt.chars().count());
+        let mut user = Vec::new();
+        if let Some(png) = png {
+            let image = base64::engine::general_purpose::STANDARD.encode(png);
+            user.push(json!({ "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{image}") } }));
+        }
+        user.push(json!({ "type": "text", "text": prompt }));
+        let schema = json!({
+            "type": "object",
+            "properties": { "reply": { "type": "string" } },
+            "required": ["reply"]
+        });
+        let content = self.chat_raw(
+            &self.words_system,
+            user,
+            &serde_json::to_string(&schema)?,
+            Room::Words,
+        )?;
+        let parsed: WordsReply = serde_json::from_str(&content)
+            .with_context(|| format!("the model answered {content:?}"))?;
+        Ok(Words {
+            reply: parsed.reply.trim().to_string(),
+            took: started.elapsed(),
+        })
+    }
+
     fn chat(&self, system: &str, user: Vec<Value>, schema: Value) -> Result<String> {
-        self.chat_raw(system, user, &serde_json::to_string(&schema)?, false)
+        self.chat_raw(system, user, &serde_json::to_string(&schema)?, Room::Short)
     }
 
     /// `schema` is JSON text, sent as it is so its property order is kept.
-    fn chat_raw(
-        &self,
-        system: &str,
-        user: Vec<Value>,
-        schema: &str,
-        think: bool,
-    ) -> Result<String> {
+    fn chat_raw(&self, system: &str, user: Vec<Value>, schema: &str, room: Room) -> Result<String> {
+        let think = room == Room::Think;
         let (base_url, agent) = match &self.backend {
             Backend::Claude(claude) => return claude.ask(system, &user, schema, think),
             Backend::Local { base_url, agent } => (base_url, agent),
@@ -347,7 +427,7 @@ impl Brain {
                 { "role": "user", "content": user }
             ],
             "temperature": 0,
-            "max_tokens": if think { 2048 } else { 160 },
+            "max_tokens": room.max_tokens(),
             "chat_template_kwargs": { "enable_thinking": think },
             "response_format": { "type": "json_schema", "json_schema": { "name": "answer", "schema": "__schema__" } }
         });
@@ -403,6 +483,46 @@ pub fn step_prompt(
          otherwise null. \
          {BEHIND_A_MENU_LIST} Write `reply` first, in {}: for a step, a few words on what you do \
          now; for \"done\" or \"stop\", the result or the reason.",
+        lang.name()
+    ));
+    out
+}
+
+/// The prompt for a question answered in words: the window, the text of its controls (cut to
+/// `WORDS_TEXT_CHARS`), and the question.
+pub fn words_prompt(
+    request: &str,
+    lang: Language,
+    snapshot: &UiSnapshot,
+    notes: &[String],
+) -> String {
+    let mut out = format!(
+        "Window: \"{}\" ({})\nText of its controls (kind \"text\"):\n",
+        snapshot.window.title, snapshot.window.process
+    );
+    let mut room = WORDS_TEXT_CHARS;
+    let mut cut = false;
+    for e in &snapshot.elements {
+        let name = e.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let text: String = name.chars().take(WORDS_ONE_TEXT_CHARS).collect();
+        let line = format!("{} \"{}\"\n", e.kind, text);
+        let len = line.chars().count();
+        if len > room {
+            cut = true;
+            break;
+        }
+        room -= len;
+        out.push_str(&line);
+    }
+    if cut {
+        out.push_str("(more text left out)\n");
+    }
+    out.push_str(&notes_block(notes));
+    out.push_str(&format!(
+        "\nUser: {request}\nAnswer in {}, from what this window shows.",
         lang.name()
     ));
     out

@@ -587,7 +587,7 @@ impl Ui {
         let line_h = self.fonts.line_height(Weight::Regular, px);
         let lines = self
             .fonts
-            .wrap(&pill.text, Weight::Regular, px, 520.0 * s, 4);
+            .wrap(&pill.text, Weight::Regular, px, 560.0 * s, 8);
         let text_w = lines
             .iter()
             .map(|l| self.fonts.width(l, Weight::Regular, px))

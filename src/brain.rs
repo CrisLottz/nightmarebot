@@ -35,9 +35,9 @@ again. `reply` is a few words in the user's language.";
 
 const WORDS_SYSTEM: &str = "You are {name}, a desktop assistant. The user asks about what a \
 window on their screen shows, and you answer in words, from the screenshot and the text of the \
-window's controls. You never click and never point. Say only what the window shows or what follows \
-plainly from it (a sum, a meaning, a summary); when it does not show the answer, say so in one \
-sentence. `reply` is read out loud: plain sentences, no lists, no markdown, at most three short \
+window's controls. You never click and never point. Say only what the window shows, what was said \
+earlier in the conversation (in the notes), or what follows plainly from them (a sum, a meaning, a \
+summary, a translation); when neither has the answer, say so in one sentence. `reply` is read out loud: plain sentences, no lists, no markdown, at most three short \
 sentences unless the user asks for something to be read out word for word.";
 
 /// How much of the window's text goes into a question answered in words: enough for an email or
@@ -522,7 +522,7 @@ pub fn words_prompt(
     }
     out.push_str(&notes_block(notes));
     out.push_str(&format!(
-        "\nUser: {request}\nAnswer in {}, from what this window shows.",
+        "\nUser: {request}\nAnswer the user directly, in {} unless they ask for another language.",
         lang.name()
     ));
     out

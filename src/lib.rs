@@ -17,6 +17,7 @@ pub mod capture;
 pub mod claude;
 pub mod clock;
 pub mod config;
+pub mod conversation;
 pub mod guest;
 pub mod icon;
 pub mod intent;

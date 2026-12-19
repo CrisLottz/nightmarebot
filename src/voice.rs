@@ -26,6 +26,7 @@ use crate::brain::{Brain, Language, guess_language};
 use crate::claude::Claude;
 use crate::clock::Stamp;
 use crate::config::{Config, ModelChoice, State};
+use crate::conversation::{self, Conversation, Kind};
 use crate::intent;
 use crate::journal::{self, Ended, Entry, Journal};
 use crate::lessons::{self, How, Lessons};
@@ -193,6 +194,8 @@ pub struct Assistant {
     pub vms: Option<Arc<guest::Hub>>,
     overlay: Option<Overlay>,
     last: Option<Last>,
+    /// The last few exchanges, so a follow-up is understood (in memory only).
+    conversation: Conversation,
     /// Says the answers out loud, on a thread of its own.
     speaker: tts::Speaker,
     /// The Claude client, made on the first request to a Claude model.
@@ -232,6 +235,7 @@ impl Assistant {
             overlay,
             claude: None,
             last: None,
+            conversation: Conversation::default(),
             speaker: tts::Speaker::new(),
         }
     }
@@ -300,7 +304,47 @@ impl Assistant {
         };
         phase(Phase::Idle);
         self.write_journal(&result, private, &process, started);
+        self.remember(&result, &process, private);
         self.finish(result, flags, anchor)
+    }
+
+    /// Keeps an answered request in the conversation, for a follow-up.
+    fn remember(&mut self, result: &Result<Outcome>, app: &str, private: bool) {
+        let (request, reply, kind) = match result {
+            Ok(Outcome::Answered {
+                request,
+                reply,
+                place,
+                ..
+            }) => (
+                request,
+                reply.clone(),
+                if place == WORDS {
+                    Kind::Words
+                } else {
+                    Kind::Pointed
+                },
+            ),
+            Ok(Outcome::Did {
+                request,
+                ending,
+                steps,
+                ..
+            }) => {
+                let said = match ending {
+                    Ending::Done(s) | Ending::Stopped(s) => s,
+                    Ending::Cancelled => return,
+                };
+                let lines: Vec<&str> = steps.iter().map(|s| s.line.as_str()).collect();
+                (
+                    request,
+                    format!("{said} (steps: {})", lines.join("; ")),
+                    Kind::Did,
+                )
+            }
+            _ => return,
+        };
+        self.conversation.add(app, request, &reply, kind, private);
     }
 
     /// A typed request about `window`.
@@ -314,14 +358,19 @@ impl Assistant {
         let anchor = Some(window.rect);
         let result = match self.see(window) {
             Ok(window) if self.blocked(&window) => Ok(Outcome::Blocked),
-            Ok(window) => self.start_servers().and_then(|_| {
-                let lang = guess_language(request);
-                if intent::wants_answer(request) {
-                    self.explain(request, lang, window, flags)
-                } else {
-                    self.point(request, lang, window, flags, None)
-                }
-            }),
+            Ok(window) => {
+                let (app, private) = (window.app.clone(), self.is_private(&window));
+                let result = self.start_servers().and_then(|_| {
+                    let lang = guess_language(request);
+                    if self.wants_words(request) {
+                        self.explain(request, lang, window, flags)
+                    } else {
+                        self.point(request, lang, window, flags, None)
+                    }
+                });
+                self.remember(&result, &app, private);
+                result
+            }
             Err(e) => Err(e),
         };
         self.finish(result, flags, anchor)
@@ -338,9 +387,14 @@ impl Assistant {
         let anchor = Some(window.rect);
         let result = match self.see(window) {
             Ok(window) if self.blocked(&window) => Ok(Outcome::Blocked),
-            Ok(window) => self.start_servers().and_then(|_| {
-                self.do_task(task, guess_language(task), window, flags, &|_| {}, false)
-            }),
+            Ok(window) => {
+                let (app, private) = (window.app.clone(), self.is_private(&window));
+                let result = self.start_servers().and_then(|_| {
+                    self.do_task(task, guess_language(task), window, flags, &|_| {}, false)
+                });
+                self.remember(&result, &app, private);
+                result
+            }
             Err(e) => Err(e),
         };
         self.finish(result, flags, anchor)
@@ -561,10 +615,17 @@ impl Assistant {
             };
             return self.point(&last.request, last.lang, window, flags, Some(fix));
         }
-        if intent::wants_answer(&heard.text) {
+        if self.wants_words(&heard.text) {
             return self.explain(&heard.text, lang, window, flags);
         }
         self.point(&heard.text, lang, window, flags, None)
+    }
+
+    /// Whether a request is answered in words: a question about the window, or a follow-up of
+    /// an answer in words a moment ago ("¿y la segunda?").
+    fn wants_words(&mut self, request: &str) -> bool {
+        intent::wants_answer(request)
+            || (conversation::follows_up(request) && self.conversation.last_in_words())
     }
 
     /// Answers a question about `window` in words ("what does this error mean?", "resume este
@@ -607,7 +668,8 @@ impl Assistant {
             }
             self.show(Status::Thinking, &thinking, anchor);
         }
-        let words = brain.answer_in_words(request, lang, &snapshot, png.as_deref(), &[]);
+        let notes = self.conversation.notes(!local);
+        let words = brain.answer_in_words(request, lang, &snapshot, png.as_deref(), &notes);
         self.servers.touch();
         let words = words?;
         if flags.cancelled() {
@@ -690,6 +752,9 @@ impl Assistant {
                     l.path.join(", then ")
                 ));
             }
+        }
+        if conversation::follows_up(task) {
+            notes.extend(self.conversation.notes(!local));
         }
         let app = window.app.clone();
         let job = Task {
@@ -816,6 +881,10 @@ impl Assistant {
                  wrong (it is not on the list any more).",
                 wrong.join(", then ")
             ));
+        }
+        // A follow-up ("¿y ese?", "the other one") gets the exchanges before it.
+        if conversation::follows_up(asked) {
+            question.notes.extend(self.conversation.notes(!local));
         }
         // A correction asks the model again rather than repeating what memory says.
         if self.config.learn && !correction {

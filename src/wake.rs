@@ -1,0 +1,742 @@
+//! The wake word: a tiny model that only knows a name.
+//!
+//! - While it is on, the microphone stays open (its indicator in the taskbar stays on), and its
+//!   sound goes only through this module. The last two seconds are kept in memory to be scored
+//!   every 80 ms; nothing is written, sent or transcribed until a name is heard.
+//! - Features: openWakeWord's two shared models, a melspectrogram and Google's speech embedding,
+//!   downloaded on first use and checked against their SHA-256. They run in-process with tract
+//!   (pure Rust), about 4 ms of one core per 80 ms of sound.
+//! - Words: a small network per name over the last 16 embeddings (1.3 s), trained by
+//!   `train/wake.py` from synthetic voices and, optionally, your own recordings. "Wayfinder" is
+//!   built in; others are `<data dir>\wake\<name>.json`.
+//! - When a name is heard, what you say next goes to the request from this same stream: you can
+//!   say "Wayfinder, where is the history?" in one breath.
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use base64::Engine;
+use serde::Deserialize;
+use tract_onnx::prelude::*;
+
+use crate::audio::{Recorder, Resampler, Vad};
+use crate::config::{Config, data_dir};
+
+/// Samples of new sound per step: 80 ms at 16 kHz, one embedding each.
+pub const CHUNK: usize = 1280;
+/// Samples before each step that the melspectrogram also sees.
+const CONTEXT: usize = 480;
+const MEL_BINS: usize = 32;
+/// Melspectrogram frames per embedding.
+const MEL_WINDOW: usize = 76;
+const EMBEDDING: usize = 96;
+/// The most embeddings any word looks at.
+const MAX_FRAMES: usize = 32;
+/// After a wake, deaf for this many steps (2 s), as `train/wake.py` measures it.
+const QUIET_STEPS: u32 = 25;
+
+const FEATURE_URL: &str = "https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/";
+const FEATURE_FILES: [(&str, &str); 2] = [
+    (
+        "melspectrogram.onnx",
+        "ba2b0e0f8b7b875369a2c89cb13360ff53bac436f2895cced9f479fa65eb176f",
+    ),
+    (
+        "embedding_model.onnx",
+        "70d164290c1d095d1d4ee149bc5e00543250a7316b59f31d056cff7bd3075c1f",
+    ),
+];
+
+/// The models that come with Wayfinder.
+const BUILT_IN: [(&str, &str); 1] = [("wayfinder", include_str!("../wake/wayfinder.json"))];
+
+/// Where the feature models and your own word models live.
+pub fn folder() -> Result<PathBuf> {
+    Ok(data_dir()?.join("wake"))
+}
+
+/// Downloads the feature models when they are missing or not the expected files.
+pub fn ensure_feature_models(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    for (name, digest) in FEATURE_FILES {
+        let path = dir.join(name);
+        if path.exists() && sha256(&std::fs::read(&path)?) == digest {
+            continue;
+        }
+        log::info!("downloading {name}");
+        let bytes = ureq::get(format!("{FEATURE_URL}{name}"))
+            .call()
+            .with_context(|| format!("downloading {name}"))?
+            .body_mut()
+            .read_to_vec()?;
+        if sha256(&bytes) != digest {
+            bail!("{name}: the download is not the expected file; discarded");
+        }
+        let part = path.with_extension("part");
+        std::fs::write(&part, &bytes)?;
+        std::fs::rename(&part, &path)?;
+    }
+    Ok(())
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The two feature models, loaded once.
+pub struct FeatureModels {
+    mel: Arc<TypedRunnableModel>,
+    embedding: Arc<TypedRunnableModel>,
+}
+
+impl FeatureModels {
+    pub fn load(dir: &Path) -> Result<Self> {
+        let mel = tract_onnx::onnx()
+            .model_for_path(dir.join(FEATURE_FILES[0].0))?
+            .with_input_fact(0, f32::fact([1, CONTEXT + CHUNK]).into())?
+            .into_optimized()?
+            .into_runnable()?;
+        let embedding = tract_onnx::onnx()
+            .model_for_path(dir.join(FEATURE_FILES[1].0))?
+            .with_input_fact(0, f32::fact([1, MEL_WINDOW, MEL_BINS, 1]).into())?
+            .into_optimized()?
+            .into_runnable()?;
+        Ok(Self { mel, embedding })
+    }
+
+    /// 1,760 samples (int16 scale) → 8 frames of 32 bins, scaled as openWakeWord does.
+    fn mel(&self, samples: &[f32]) -> Result<Vec<[f32; MEL_BINS]>> {
+        let input = tract_ndarray::Array2::from_shape_vec((1, samples.len()), samples.to_vec())?;
+        let out = self.mel.run(tvec!(input.into_tensor().into()))?;
+        let view = out[0].to_plain_array_view::<f32>()?;
+        let values: Vec<f32> = view.iter().copied().collect();
+        Ok(values
+            .as_chunks::<MEL_BINS>()
+            .0
+            .iter()
+            .map(|c| c.map(|v| v / 10.0 + 2.0))
+            .collect())
+    }
+
+    fn embed(&self, frames: &VecDeque<[f32; MEL_BINS]>) -> Result<[f32; EMBEDDING]> {
+        let flat: Vec<f32> = frames.iter().flat_map(|f| f.iter().copied()).collect();
+        let input = tract_ndarray::Array4::from_shape_vec((1, MEL_WINDOW, MEL_BINS, 1), flat)?;
+        let out = self.embedding.run(tvec!(input.into_tensor().into()))?;
+        let view = out[0].to_plain_array_view::<f32>()?;
+        let mut e = [0.0; EMBEDDING];
+        for (slot, v) in e.iter_mut().zip(view.iter()) {
+            *slot = *v;
+        }
+        Ok(e)
+    }
+}
+
+/// Sound in, one embedding per 80 ms out: the computation `train/wake.py` trains on.
+pub struct Features {
+    models: Arc<FeatureModels>,
+    raw: Vec<f32>,
+    mel: VecDeque<[f32; MEL_BINS]>,
+    embeddings: VecDeque<[f32; EMBEDDING]>,
+}
+
+impl Features {
+    pub fn new(models: Arc<FeatureModels>) -> Self {
+        Self {
+            models,
+            raw: Vec::with_capacity(CONTEXT + 4 * CHUNK),
+            mel: VecDeque::with_capacity(MEL_WINDOW + 8),
+            embeddings: VecDeque::with_capacity(MAX_FRAMES + 1),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.raw.clear();
+        self.mel.clear();
+        self.embeddings.clear();
+    }
+
+    /// 16 kHz samples in [-1, 1].
+    pub fn extend(&mut self, samples: &[f32]) {
+        self.raw.extend(
+            samples
+                .iter()
+                .map(|s| (s * 32767.0).clamp(-32768.0, 32767.0)),
+        );
+    }
+
+    /// Processes one 80 ms step if there is enough sound; true when it added an embedding.
+    pub fn step(&mut self) -> Result<Option<bool>> {
+        if self.raw.len() < CONTEXT + CHUNK {
+            return Ok(None);
+        }
+        let frames = self.models.mel(&self.raw[..CONTEXT + CHUNK])?;
+        self.raw.drain(..CHUNK);
+        for f in frames {
+            if self.mel.len() == MEL_WINDOW {
+                self.mel.pop_front();
+            }
+            self.mel.push_back(f);
+        }
+        if self.mel.len() < MEL_WINDOW {
+            return Ok(Some(false));
+        }
+        let e = self.models.embed(&self.mel)?;
+        if self.embeddings.len() == MAX_FRAMES {
+            self.embeddings.pop_front();
+        }
+        self.embeddings.push_back(e);
+        Ok(Some(true))
+    }
+
+    /// The last `n` embeddings, oldest first, flattened; `None` until there are that many.
+    pub fn last(&self, n: usize) -> Option<Vec<f32>> {
+        if self.embeddings.len() < n {
+            return None;
+        }
+        Some(
+            self.embeddings
+                .iter()
+                .skip(self.embeddings.len() - n)
+                .flat_map(|e| e.iter().copied())
+                .collect(),
+        )
+    }
+}
+
+#[derive(Deserialize)]
+struct ModelFile {
+    format: u32,
+    name: String,
+    phrase: String,
+    threshold: f32,
+    /// Steps in a row at or over the threshold before it wakes.
+    #[serde(default = "one")]
+    consecutive: u32,
+    frames: usize,
+    mean: String,
+    std: String,
+    layers: Vec<LayerFile>,
+}
+
+fn one() -> u32 {
+    1
+}
+
+#[derive(Deserialize)]
+struct LayerFile {
+    inputs: usize,
+    outputs: usize,
+    w: String,
+    b: String,
+    act: String,
+}
+
+struct Layer {
+    inputs: usize,
+    outputs: usize,
+    /// Row-major, `inputs` × `outputs`.
+    w: Vec<f32>,
+    b: Vec<f32>,
+    relu: bool,
+}
+
+/// One name's network.
+pub struct Word {
+    pub name: String,
+    pub phrase: String,
+    pub threshold: f32,
+    pub consecutive: u32,
+    frames: usize,
+    mean: Vec<f32>,
+    std: Vec<f32>,
+    layers: Vec<Layer>,
+}
+
+fn floats(text: &str) -> Result<Vec<f32>> {
+    let bytes = base64::engine::general_purpose::STANDARD.decode(text)?;
+    Ok(bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect())
+}
+
+impl Word {
+    pub fn parse(text: &str) -> Result<Self> {
+        let file: ModelFile = serde_json::from_str(text)?;
+        if file.format != 1 {
+            bail!("wake model format {} is not known", file.format);
+        }
+        if file.frames == 0 || file.frames > MAX_FRAMES {
+            bail!("a wake model must look at 1 to {MAX_FRAMES} embeddings");
+        }
+        let inputs = file.frames * EMBEDDING;
+        let mean = floats(&file.mean)?;
+        let std = floats(&file.std)?;
+        if mean.len() != inputs || std.len() != inputs {
+            bail!("the wake model's normalization does not fit its input");
+        }
+        let mut layers = Vec::new();
+        let mut width = inputs;
+        for l in &file.layers {
+            let w = floats(&l.w)?;
+            let b = floats(&l.b)?;
+            if l.inputs != width || w.len() != l.inputs * l.outputs || b.len() != l.outputs {
+                bail!("a layer of the wake model does not fit");
+            }
+            layers.push(Layer {
+                inputs: l.inputs,
+                outputs: l.outputs,
+                w,
+                b,
+                relu: l.act == "relu",
+            });
+            width = l.outputs;
+        }
+        if width != 1 {
+            bail!("a wake model ends in one score");
+        }
+        Ok(Self {
+            name: file.name,
+            phrase: file.phrase,
+            threshold: file.threshold,
+            consecutive: file.consecutive.max(1),
+            frames: file.frames,
+            mean,
+            std,
+            layers,
+        })
+    }
+
+    /// `<data dir>\wake\<name>.json` when there is one (your own training wins), else a
+    /// built-in model.
+    pub fn find(name: &str) -> Result<Self> {
+        let key = name.trim().to_lowercase();
+        if let Ok(dir) = folder() {
+            let path = dir.join(format!("{key}.json"));
+            if path.exists() {
+                let text = std::fs::read_to_string(&path)?;
+                return Self::parse(&text).with_context(|| format!("reading {}", path.display()));
+            }
+        }
+        match BUILT_IN.iter().find(|(n, _)| *n == key) {
+            Some((_, text)) => Self::parse(text),
+            None => bail!(
+                "there is no wake model named {name:?}: train one with train/wake.py, \
+                 or use \"wayfinder\""
+            ),
+        }
+    }
+
+    /// The probability that the name just ended, from the last embeddings.
+    pub fn score(&self, features: &Features) -> Option<f32> {
+        let x = features.last(self.frames)?;
+        let mut v: Vec<f32> = x
+            .iter()
+            .zip(self.mean.iter().zip(&self.std))
+            .map(|(x, (m, s))| (x - m) / s)
+            .collect();
+        for l in &self.layers {
+            let mut out = l.b.clone();
+            for (i, xi) in v.iter().enumerate().take(l.inputs) {
+                if *xi == 0.0 {
+                    continue;
+                }
+                let row = &l.w[i * l.outputs..(i + 1) * l.outputs];
+                for (o, w) in out.iter_mut().zip(row) {
+                    *o += xi * w;
+                }
+            }
+            if l.relu {
+                out.iter_mut().for_each(|o| *o = o.max(0.0));
+            }
+            v = out;
+        }
+        Some(1.0 / (1.0 + (-v[0]).exp()))
+    }
+}
+
+/// A heard name.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Heard {
+    pub word: usize,
+    pub score: f32,
+}
+
+/// Features plus the words, scored at every step. A word wakes after `consecutive` steps in a
+/// row at or over its threshold; then all are deaf for 2 s. `train/wake.py` measures this rule.
+pub struct Detector {
+    pub features: Features,
+    pub words: Vec<Word>,
+    runs: Vec<u32>,
+    quiet: u32,
+}
+
+impl Detector {
+    pub fn new(models: Arc<FeatureModels>, words: Vec<Word>) -> Self {
+        Self {
+            features: Features::new(models),
+            runs: vec![0; words.len()],
+            words,
+            quiet: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.features.reset();
+        self.runs.iter_mut().for_each(|r| *r = 0);
+        self.quiet = 0;
+    }
+
+    /// 16 kHz sound in; a name when one ended in it. `each` sees every step's scores (for
+    /// measuring).
+    pub fn feed(&mut self, samples: &[f32], mut each: impl FnMut(&[f32])) -> Result<Option<Heard>> {
+        self.features.extend(samples);
+        let mut heard = None;
+        while let Some(added) = self.features.step()? {
+            if !added {
+                continue;
+            }
+            let scores: Vec<f32> = self
+                .words
+                .iter()
+                .map(|w| w.score(&self.features).unwrap_or(0.0))
+                .collect();
+            each(&scores);
+            if self.quiet > 0 {
+                self.quiet -= 1;
+                continue;
+            }
+            for ((run, word), score) in self.runs.iter_mut().zip(&self.words).zip(&scores) {
+                *run = if *score >= word.threshold {
+                    *run + 1
+                } else {
+                    0
+                };
+            }
+            let best = scores
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| self.runs[*i] >= self.words[*i].consecutive)
+                .max_by(|a, b| a.1.total_cmp(b.1));
+            if let Some((word, score)) = best {
+                self.quiet = QUIET_STEPS;
+                self.runs.iter_mut().for_each(|r| *r = 0);
+                heard.get_or_insert(Heard {
+                    word,
+                    score: *score,
+                });
+            }
+        }
+        Ok(heard)
+    }
+}
+
+/// What the listener and a request share.
+#[derive(Default)]
+pub struct Shared {
+    busy: AtomicBool,
+    tap: Mutex<Tap>,
+}
+
+/// The sound after a heard name, for the request it starts.
+#[derive(Default)]
+struct Tap {
+    open: bool,
+    taken: bool,
+    since: Option<Instant>,
+    rate: u32,
+    floor_db: Option<f32>,
+    samples: Vec<f32>,
+}
+
+/// How long a heard name waits for its request to take the sound.
+const TAP_UNCLAIMED: Duration = Duration::from_secs(3);
+/// The longest a request may read from the tap.
+const TAP_LIMIT: Duration = Duration::from_secs(60);
+
+/// What a request needs to read the sound after the name.
+pub struct TapInfo {
+    pub rate: u32,
+    pub floor_db: Option<f32>,
+}
+
+impl Shared {
+    /// A request is running: the listener stops scoring.
+    pub fn set_busy(&self, busy: bool) {
+        self.busy.store(busy, Ordering::Relaxed);
+    }
+
+    fn busy(&self) -> bool {
+        self.busy.load(Ordering::Relaxed)
+    }
+
+    /// For the request a heard name started: the sound from the name on is now its to read.
+    pub fn take_tap(&self) -> Option<TapInfo> {
+        let mut tap = self.tap.lock().unwrap();
+        if !tap.open || tap.taken || tap.since.is_none_or(|s| s.elapsed() > TAP_UNCLAIMED) {
+            return None;
+        }
+        tap.taken = true;
+        Some(TapInfo {
+            rate: tap.rate,
+            floor_db: tap.floor_db,
+        })
+    }
+
+    /// The sound since the last call, at the tap's rate.
+    pub fn drain(&self) -> Vec<f32> {
+        std::mem::take(&mut self.tap.lock().unwrap().samples)
+    }
+
+    /// The request is done with the sound (or there will be none).
+    pub fn close_tap(&self) {
+        let mut tap = self.tap.lock().unwrap();
+        *tap = Tap::default();
+    }
+
+    fn open_tap(&self, rate: u32, floor_db: Option<f32>) {
+        *self.tap.lock().unwrap() = Tap {
+            open: true,
+            taken: false,
+            since: Some(Instant::now()),
+            rate,
+            floor_db,
+            samples: Vec::with_capacity(rate as usize * 8),
+        };
+    }
+
+    /// Gives `raw` to an open tap; false when no tap wants it.
+    fn feed_tap(&self, raw: &[f32]) -> bool {
+        let mut tap = self.tap.lock().unwrap();
+        if !tap.open {
+            return false;
+        }
+        let age = tap.since.map(|s| s.elapsed()).unwrap_or_default();
+        if (!tap.taken && age > TAP_UNCLAIMED) || age > TAP_LIMIT {
+            *tap = Tap::default();
+            return false;
+        }
+        tap.samples.extend_from_slice(raw);
+        true
+    }
+}
+
+/// The thread that listens for the names.
+pub struct Listener {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Listener {
+    /// Starts listening for `config.wake.words`. `on_wake` gets the index of the word heard;
+    /// `on_error` a reason when listening could not start or stopped.
+    pub fn start(
+        config: &Config,
+        shared: Arc<Shared>,
+        on_wake: impl Fn(usize) + Send + 'static,
+        on_error: impl Fn(String) + Send + 'static,
+    ) -> Result<(Self, Vec<String>)> {
+        let words = config
+            .wake
+            .words
+            .iter()
+            .map(|w| Word::find(w))
+            .collect::<Result<Vec<_>>>()?;
+        if words.is_empty() {
+            bail!("no wake words in the settings");
+        }
+        let phrases = words.iter().map(|w| w.phrase.clone()).collect();
+        let microphone = config.microphone.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let stop = stop.clone();
+            std::thread::Builder::new()
+                .name("wake".into())
+                .spawn(move || {
+                    if let Err(e) = listen(&microphone, words, &shared, &stop, &on_wake) {
+                        log::error!("wake word: {e:#}");
+                        on_error(format!("{e:#}"));
+                    }
+                    shared.close_tap();
+                })?
+        };
+        Ok((
+            Self {
+                stop,
+                thread: Some(thread),
+            },
+            phrases,
+        ))
+    }
+
+    pub fn stop(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+fn listen(
+    microphone: &str,
+    words: Vec<Word>,
+    shared: &Shared,
+    stop: &AtomicBool,
+    on_wake: &dyn Fn(usize),
+) -> Result<()> {
+    let dir = folder()?;
+    ensure_feature_models(&dir)?;
+    let models = Arc::new(FeatureModels::load(&dir)?);
+    let mut detector = Detector::new(models, words);
+    let mut recorder = Recorder::start(microphone)?;
+    let rate = recorder.rate();
+    let mut resampler = Resampler::new(rate);
+    // Only to know the room's noise floor, so the request can tell speech from it at once.
+    let mut room = Vad::new(rate, Duration::from_secs(1));
+    let names: Vec<String> = detector.words.iter().map(|w| w.phrase.clone()).collect();
+    log::info!("listening for {}", names.join(", "));
+    while !stop.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(40));
+        let raw = recorder.drain();
+        if raw.is_empty() {
+            continue;
+        }
+        room.feed(&raw);
+        if shared.feed_tap(&raw) {
+            continue;
+        }
+        if shared.busy() {
+            detector.reset();
+            resampler.reset();
+            continue;
+        }
+        let sound = resampler.push(&raw);
+        if let Some(heard) = detector.feed(&sound, |_| {})? {
+            log::info!(
+                "heard {:?} ({:.2})",
+                detector.words[heard.word].phrase,
+                heard.score
+            );
+            shared.open_tap(rate, room.floor_db());
+            detector.reset();
+            resampler.reset();
+            room = Vad::new(rate, Duration::from_secs(1)).with_floor(room.floor_db());
+            on_wake(heard.word);
+        }
+    }
+    Ok(())
+}
+
+/// How a word's name reads in the menu: its model's phrase ("wayfinder" → "Wayfinder").
+pub fn display_name(name: &str) -> String {
+    Word::find(name)
+        .map(|w| w.phrase)
+        .unwrap_or_else(|_| name.to_string())
+}
+
+/// Lowercase letters and digits only, accents removed: to compare names.
+fn plain(text: &str) -> String {
+    text.to_lowercase()
+        .chars()
+        .filter_map(|c| match c {
+            'á' | 'à' | 'ä' | 'â' => Some('a'),
+            'é' | 'è' | 'ë' | 'ê' => Some('e'),
+            'í' | 'ì' | 'ï' | 'î' => Some('i'),
+            'ó' | 'ò' | 'ö' | 'ô' => Some('o'),
+            'ú' | 'ù' | 'ü' | 'û' => Some('u'),
+            c if c.is_alphanumeric() => Some(c),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Takes a spoken wake word off the start of a transcript: "Wayfinder, where is…" → "where is…".
+pub fn strip_name<'a>(text: &'a str, phrases: &[String]) -> &'a str {
+    let text = text.trim_start();
+    // Where each word ends.
+    let ends: Vec<usize> = text
+        .char_indices()
+        .filter(|(_, c)| c.is_whitespace())
+        .map(|(i, _)| i)
+        .chain([text.len()])
+        .collect();
+    for target in phrases.iter().map(|p| plain(p)).filter(|t| !t.is_empty()) {
+        for &end in &ends {
+            let said = plain(&text[..end]);
+            if said == target {
+                return text[end..].trim_start_matches(|c: char| {
+                    c.is_whitespace() || matches!(c, ',' | '.' | '!' | '?' | ':' | ';' | '-')
+                });
+            }
+            if !target.starts_with(&said) {
+                break;
+            }
+        }
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_built_in_word_loads() {
+        let w = Word::parse(BUILT_IN[0].1).unwrap();
+        assert_eq!(w.name, "wayfinder");
+        assert!(w.threshold > 0.0 && w.threshold < 1.0);
+    }
+
+    #[test]
+    fn the_name_is_taken_off_the_request() {
+        let names = vec!["Wayfinder".to_string(), "Nightly Bot".to_string()];
+        assert_eq!(
+            strip_name("Wayfinder, where is the history?", &names),
+            "where is the history?"
+        );
+        assert_eq!(
+            strip_name("way finder. ¿Dónde está?", &names),
+            "¿Dónde está?"
+        );
+        assert_eq!(strip_name("Nightly bot: open it", &names), "open it");
+        assert_eq!(
+            strip_name("where is the way finder", &names),
+            "where is the way finder"
+        );
+        assert_eq!(
+            strip_name("Wayfinders are cool", &names),
+            "Wayfinders are cool"
+        );
+    }
+
+    #[test]
+    fn a_tap_waits_only_for_its_request() {
+        let shared = Shared::default();
+        assert!(shared.take_tap().is_none());
+        shared.open_tap(48_000, Some(-60.0));
+        assert!(shared.feed_tap(&[0.1, 0.2]));
+        let info = shared.take_tap().unwrap();
+        assert_eq!(info.rate, 48_000);
+        assert!(shared.take_tap().is_none(), "taken once");
+        assert_eq!(shared.drain(), vec![0.1, 0.2]);
+        shared.close_tap();
+        assert!(!shared.feed_tap(&[0.3]));
+    }
+}

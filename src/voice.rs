@@ -33,6 +33,7 @@ use crate::speech;
 use crate::strings;
 use crate::teach::{self, Question, Sight};
 use crate::uia::{self, ForegroundWindow, Rect, UiElement};
+use crate::wake;
 
 /// Silence after speech that ends the request.
 const END_SILENCE: Duration = Duration::from_millis(900);
@@ -173,6 +174,9 @@ pub struct Assistant {
     pub journal: Journal,
     /// The user's side of "do it"; the terminal has none.
     pub gate: Arc<dyn Gate>,
+    /// Shared with the wake-word listener, when there is one: a request started by a name reads
+    /// the sound after it from there.
+    pub wake: Option<Arc<wake::Shared>>,
     overlay: Option<Overlay>,
     last: Option<Last>,
 }
@@ -199,6 +203,7 @@ impl Assistant {
             lessons: Lessons::load(),
             journal,
             gate: Arc::new(NoGate),
+            wake: None,
             overlay,
             last: None,
         }
@@ -398,6 +403,8 @@ impl Assistant {
         phase: &dyn Fn(Phase),
         mode: Mode,
     ) -> Result<Outcome> {
+        // Taken first: the listener keeps the sound after the name only a few seconds for it.
+        let tap = TapGuard::take(self.wake.as_ref());
         if self.blocked(&window) {
             return Ok(Outcome::Blocked);
         }
@@ -408,7 +415,7 @@ impl Assistant {
         self.start_servers()?;
 
         let started = Instant::now();
-        let Some(audio) = self.listen(flags)? else {
+        let Some(audio) = self.listen(flags, &tap)? else {
             return Ok(if flags.cancelled() {
                 Outcome::Cancelled
             } else {
@@ -426,11 +433,13 @@ impl Assistant {
         if !self.servers.whisper.wait_ready(&flags.cancel)? {
             return Ok(Outcome::Cancelled);
         }
-        let heard = speech::transcribe(
+        let mut heard = speech::transcribe(
             &self.servers.whisper.base_url(),
             &audio::wav(&audio),
             &self.config.whisper.vocabulary,
         )?;
+        // "Wayfinder, where is…": the name is how it was called, not part of the request.
+        heard.text = wake::strip_name(&heard.text, &self.config.wake.words).to_string();
         info!(
             "heard ({}) in {} ms: {}",
             heard.language,
@@ -811,18 +820,34 @@ impl Assistant {
         Ok(())
     }
 
-    /// Records until the request is over. `None`: cancelled, or nothing was said.
-    fn listen(&self, flags: &Flags) -> Result<Option<Vec<f32>>> {
-        let mut recorder = Recorder::start(&self.config.microphone)?;
-        let rate = recorder.rate();
-        let mut vad = Vad::new(rate, END_SILENCE);
+    /// Records until the request is over. `None`: cancelled, or nothing was said. After a heard
+    /// name the sound comes from the wake-word listener's stream, so nothing said right after
+    /// the name is lost; otherwise the microphone is opened for this request only.
+    fn listen(&self, flags: &Flags, tap: &TapGuard) -> Result<Option<Vec<f32>>> {
+        enum Source<'a> {
+            Mic(Recorder),
+            Wake(&'a wake::Shared),
+        }
+        let (mut source, rate, floor) = match &tap.0 {
+            Some(t) => (Source::Wake(&t.shared), t.info.rate, t.info.floor_db),
+            None => {
+                let recorder = Recorder::start(&self.config.microphone)?;
+                let rate = recorder.rate();
+                (Source::Mic(recorder), rate, None)
+            }
+        };
+        let woken = tap.0.is_some();
+        let mut vad = Vad::new(rate, END_SILENCE).with_floor(floor);
         let mut recorded = Vec::with_capacity(rate as usize * 8);
         let max = Duration::from_secs(self.config.max_listen_seconds.max(2));
         let started = Instant::now();
         let mut stopped_by_hand = false;
         loop {
             std::thread::sleep(Duration::from_millis(40));
-            let chunk = recorder.drain();
+            let chunk = match &mut source {
+                Source::Mic(recorder) => recorder.drain(),
+                Source::Wake(shared) => shared.drain(),
+            };
             recorded.extend_from_slice(&chunk);
             let voice = vad.feed(&chunk);
             if flags.cancelled() {
@@ -839,16 +864,21 @@ impl Assistant {
                 _ => {}
             }
         }
-        drop(recorder); // the microphone is closed from here on
+        drop(source); // the microphone is closed from here on (or back to the listener)
         let start = match vad.speech_start() {
             Some(start) => start,
             // Ended by hand before the detector heard speech: let Whisper judge all of it.
             None if stopped_by_hand => 0,
             None => return Ok(None),
         };
-        let from = start
-            .saturating_sub((rate as f32 * LEAD_IN_SECONDS) as usize)
-            .min(recorded.len());
+        // After a name, all of it: the request may have begun the moment the name ended.
+        let from = if woken {
+            0
+        } else {
+            start
+                .saturating_sub((rate as f32 * LEAD_IN_SECONDS) as usize)
+                .min(recorded.len())
+        };
         Ok(Some(audio::to_16k(&recorded[from..], rate)))
     }
 
@@ -861,6 +891,34 @@ impl Assistant {
     fn hide(&self) {
         if let Some(o) = &self.overlay {
             o.hide();
+        }
+    }
+}
+
+/// The sound after a heard name, when a name started this request. Given back to the listener
+/// when the request ends, however it ends.
+struct TapGuard(Option<Tapped>);
+
+struct Tapped {
+    shared: Arc<wake::Shared>,
+    info: wake::TapInfo,
+}
+
+impl TapGuard {
+    fn take(shared: Option<&Arc<wake::Shared>>) -> Self {
+        Self(shared.and_then(|s| {
+            s.take_tap().map(|info| Tapped {
+                shared: s.clone(),
+                info,
+            })
+        }))
+    }
+}
+
+impl Drop for TapGuard {
+    fn drop(&mut self) {
+        if let Some(t) = &self.0 {
+            t.shared.close_tap();
         }
     }
 }

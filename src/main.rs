@@ -1,7 +1,8 @@
 //! `wayfinder.exe`: the resident app. No console window; it logs to
 //! `%LOCALAPPDATA%\wayfinder\logs\wayfinder.log`.
 //!
-//! `wayfinder.exe --quit` closes the running one, as its menu's Quit does.
+//! `wayfinder.exe --quit` closes the running one, as its menu's Quit does;
+//! `wayfinder.exe --config <path>` uses another settings file.
 
 #![windows_subsystem = "windows"]
 
@@ -29,7 +30,12 @@ fn main() {
     std::panic::set_hook(Box::new(|info| log::error!("panic: {info}")));
     wayfinder::dpi_aware();
 
-    let result = config::default_path().and_then(wayfinder::app::run);
+    let mut args = std::env::args().skip(1);
+    let config_path = match (args.next().as_deref(), args.next()) {
+        (Some("--config"), Some(path)) => Ok(path.into()),
+        _ => config::default_path(),
+    };
+    let result = config_path.and_then(wayfinder::app::run);
     if let Err(e) = result {
         log::error!("{e:#}");
         let text = windows::core::HSTRING::from(format!("{e:#}"));

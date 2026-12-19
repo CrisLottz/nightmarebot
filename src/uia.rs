@@ -11,7 +11,7 @@
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
@@ -25,8 +25,8 @@ use windows::Win32::UI::Accessibility::{
     UIA_IsOffscreenPropertyId, UIA_NamePropertyId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
-    IsWindowVisible,
+    EnumChildWindows, EnumWindows, GA_ROOT, GetAncestor, GetForegroundWindow, GetWindowRect,
+    GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, WindowFromPoint,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -78,6 +78,9 @@ pub struct ForegroundWindow {
     pub title: String,
     /// The process file name, such as `Obsidian.exe`.
     pub process: String,
+    /// The app's own process: the same as `process`, except for Store apps, whose top window
+    /// belongs to `ApplicationFrameHost.exe` (`CalculatorApp.exe` for the Calculator).
+    pub app: String,
     pub rect: Rect,
 }
 
@@ -160,6 +163,11 @@ fn describe(hwnd: HWND) -> Result<ForegroundWindow> {
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         let process = process_name(pid).unwrap_or_default();
+        let app = if process.eq_ignore_ascii_case("ApplicationFrameHost.exe") {
+            hosted_app(hwnd, pid).unwrap_or_else(|| process.clone())
+        } else {
+            process.clone()
+        };
 
         let mut rect = RECT::default();
         // The extended frame bounds exclude the invisible resize border and shadow.
@@ -177,9 +185,43 @@ fn describe(hwnd: HWND) -> Result<ForegroundWindow> {
             hwnd: hwnd.0 as isize,
             title,
             process,
+            app,
             rect: rect.into(),
         })
     }
+}
+
+/// The process of a Store app inside an `ApplicationFrameHost` window: the first child window
+/// that belongs to another process.
+fn hosted_app(frame: HWND, frame_pid: u32) -> Option<String> {
+    struct Search {
+        frame_pid: u32,
+        found: u32,
+    }
+    unsafe extern "system" fn each(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let search = unsafe { &mut *(lparam.0 as *mut Search) };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if pid != 0 && pid != search.frame_pid {
+            search.found = pid;
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut search = Search {
+        frame_pid,
+        found: 0,
+    };
+    unsafe {
+        let _ = EnumChildWindows(
+            Some(frame),
+            Some(each),
+            LPARAM(&mut search as *mut Search as isize),
+        );
+    }
+    (search.found != 0)
+        .then(|| process_name(search.found).ok())
+        .flatten()
 }
 
 fn process_name(pid: u32) -> Result<String> {
@@ -279,6 +321,39 @@ unsafe fn walk(
         }
         Ok(())
     }
+}
+
+/// The element under a screen point, and the top-level window it belongs to (as a raw handle).
+pub fn element_at(x: i32, y: i32) -> Result<(RawElement, isize)> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let automation: IUIAutomation =
+            CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+                .context("creating the UI Automation client")?;
+        let point = POINT { x, y };
+        let element = automation
+            .ElementFromPoint(point)
+            .context("reading the element under the pointer")?;
+        let raw = RawElement {
+            name: element
+                .CurrentName()
+                .map(|b| String::from_utf16_lossy(&b))
+                .unwrap_or_default(),
+            control_type: element.CurrentControlType().map(|t| t.0).unwrap_or(0),
+            rect: element
+                .CurrentBoundingRectangle()
+                .map(Rect::from)
+                .unwrap_or_default(),
+            offscreen: false,
+        };
+        let root = GetAncestor(WindowFromPoint(point), GA_ROOT);
+        Ok((raw, root.0 as isize))
+    }
+}
+
+/// Whether an element of this type is something a user acts on (a button, a tab, a field…).
+pub fn is_control(control_type: i32) -> bool {
+    is_interactive(control_type)
 }
 
 /// UI Automation control type ids (UIA_*ControlTypeId) and the short names shown to the model.
@@ -573,6 +648,7 @@ mod tests {
                 hwnd: 0,
                 title: "App".into(),
                 process: "app.exe".into(),
+                app: "app.exe".into(),
                 rect: Rect {
                     left: 100,
                     top: 100,

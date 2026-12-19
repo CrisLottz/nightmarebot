@@ -38,6 +38,39 @@ pub struct Config {
     /// The menu's language: "en", "es", or empty for Windows' display language. Answers always
     /// follow the language of the request.
     pub ui_language: String,
+    /// Learn from the user's clicks and corrections (`lessons.json`).
+    pub learn: bool,
+    /// The session log and its digest.
+    pub journal: JournalConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JournalConfig {
+    /// A folder for the session digests (an Obsidian vault folder, for instance). Empty: none.
+    pub dir: PathBuf,
+    /// The digest file's name; `{yyyy}` and `{mm}` become the year and month.
+    pub file: String,
+    /// What a new digest file starts with (a title, a YAML frontmatter); `{yyyy}`, `{mm}` and
+    /// `{date}` are filled in.
+    pub header: String,
+    /// Windows whose details stay out of the journal (title or process name substrings): they are
+    /// logged as "work (details omitted)".
+    pub private: Vec<String>,
+    /// Minutes without requests before a session's digest is written.
+    pub idle_minutes: u64,
+}
+
+impl Default for JournalConfig {
+    fn default() -> Self {
+        Self {
+            dir: PathBuf::new(),
+            file: "wayfinder_{yyyy}_{mm}.md".into(),
+            header: "# Wayfinder {yyyy}-{mm}\n".into(),
+            private: Vec::new(),
+            idle_minutes: 10,
+        }
+    }
 }
 
 /// A model `llama-server` can load: the GGUF and its vision projector.
@@ -100,6 +133,8 @@ impl Default for Config {
             max_listen_seconds: 15,
             models: Vec::new(),
             ui_language: String::new(),
+            learn: true,
+            journal: JournalConfig::default(),
         }
     }
 }
@@ -135,8 +170,12 @@ pub fn config_dir() -> Result<PathBuf> {
     Ok(PathBuf::from(appdata).join("wayfinder"))
 }
 
-/// `%LOCALAPPDATA%\wayfinder`: logs and other files that are not settings.
+/// `%LOCALAPPDATA%\wayfinder`: logs, lessons and the journal. `WAYFINDER_DATA_DIR` moves it
+/// (for tests).
 pub fn data_dir() -> Result<PathBuf> {
+    if let Some(dir) = std::env::var_os("WAYFINDER_DATA_DIR") {
+        return Ok(PathBuf::from(dir));
+    }
     let local = std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is not set")?;
     Ok(PathBuf::from(local).join("wayfinder"))
 }

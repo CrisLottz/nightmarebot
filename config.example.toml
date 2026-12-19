@@ -25,6 +25,9 @@ max_listen_seconds = 15
 # The menu's language: "en", "es", or empty for Windows' display language.
 ui_language = ""
 
+# Learn from your clicks and corrections (kept in %LOCALAPPDATA%\wayfinder\lessons.json).
+learn = true
+
 # Windows Wayfinder never reads or touches: substrings of the window title or the process name.
 # For example: ["KeePass", "Bitwarden", "1Password", "online banking"]
 blocked_windows = []
@@ -52,3 +55,13 @@ extra_args = []
 # name = "Holo3.1-4B"
 # model = 'D:\Models\holo-3.1-4b\Holo-3.1-4B.Q6_K.gguf'
 # mmproj = 'D:\Models\holo-3.1-4b\Holo-3.1-4B.mmproj-q8_0.gguf'
+
+# The session log. Every request goes to %LOCALAPPDATA%\wayfinder\journal\; with `dir` set, a digest
+# of each session is also added to a monthly Markdown note there (an Obsidian vault folder, say).
+[journal]
+dir = ""
+file = "wayfinder_{yyyy}_{mm}.md"
+header = "# Wayfinder {yyyy}-{mm}\n"
+# Windows logged only as "work (details omitted)": substrings of the title or process name.
+private = []
+idle_minutes = 10

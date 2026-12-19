@@ -24,7 +24,7 @@ The icon's menu:
 
 - **Model**: switch between the models listed in the settings (for example a computer-use model and a general one). The new one loads on the next request.
 - **Free the memory now**: unloads both models at once, before a game for instance. They also unload by themselves after 30 idle minutes (`idle_unload_minutes`).
-- **Open settings**, **Open logs**, **Start with Windows** (a value under your user's `Run` key; no admin rights).
+- **Open settings**, **Open logs**, **Open what it learned**, **Start with Windows** (a value under your user's `Run` key; no admin rights).
 
 The icon's colour says what it is doing: pink waiting, red listening, amber thinking.
 
@@ -45,6 +45,48 @@ Para calcular la raíz cuadrada, haz clic en el botón 'Raíz cuadrada'.
   label: Raíz cuadrada
   where: element 18, button "Square root" at Rect { left: 181, top: 509, right: 262, bottom: 579 }
 ```
+
+## How it learns
+
+Wayfinder gets better at the apps you use without retraining anything: it keeps short lessons on your computer, in `%LOCALAPPDATA%\wayfinder\lessons.json`, plain JSON you can read, edit or delete.
+
+- **You click what it pointed at.** After an answer it watches for your next click, for 30 s. A physical click on the ring confirms the answer. Clicks sent by programs never count.
+- **You correct it.** Say "no, …" right after an answer ("No, that's wrong, I meant the memory", "no, es el de arriba"). It asks again with what you said, without the element you rejected, and when you click the new answer that becomes the lesson. A correction replaces the wrong lesson.
+- **You find it yourself.** If you click another control of the same window instead, it notes that. It only uses it once the same thing has happened twice, since a single click elsewhere may be unrelated.
+
+The same request in the same app, with that control on screen, is then answered from memory in about 0.2 s, without waiting for the model (even while it is still loading). A similar request gives the model the lesson as a hint. Without lessons, the prompt is exactly the one measured below.
+
+```text
+> wayfinder-cli listen --times 2 --window Calculator
+request: Where can I see the history?
+  where: element 35, tab "There's no history yet. History"
+request: Where can I see the history?  (correction)       <- "No, that's wrong. I meant the memory."
+  where: element 37, tab "There's nothing saved in memory. Memory"
+
+> wayfinder-cli listen --window Calculator                  (with a lesson for it)
+request: Where can I see the history?  (from memory)
+  total: 218 ms
+```
+
+`wayfinder-cli lessons` lists what it learned and `wayfinder-cli forget` deletes it; `learn = false` in the settings turns learning off.
+
+## Session log
+
+Every request is written to `%LOCALAPPDATA%\wayfinder\journal\YYYY-MM.jsonl`: the time, the app's process name, what you asked, what it pointed at and how long it took. Never the screen, what you type or the window's title.
+
+With `[journal] dir` set, for instance to a folder of an Obsidian vault, Wayfinder also adds a digest of each session to a monthly Markdown note once it has been idle for `idle_minutes` (and when it quits): one line per request and what it learned. A new note starts with `header`, which can be a YAML frontmatter.
+
+```markdown
+## 2026-12-19 · 14:05–14:21
+
+4 requests · 4 answered · 1 from memory · average 1.6 s
+
+- 14:05 · CalculatorApp · «where can I see the history?» → tab "History" ✓
+- 14:09 · work (details omitted)
+- 14:21 · mspaint · «how do I erase part of the drawing?» → button "Eraser" (from memory)
+```
+
+The digest keeps only the names of controls (buttons, tabs, menus); a list item, a link or a document could be an email subject or a file name, so they appear only as their kind. Windows that match `[journal] private` are logged as "work (details omitted)", and blocked windows are not logged at all.
 
 ## What it draws
 
@@ -97,16 +139,18 @@ cargo build --release
 .\target\release\wayfinder-cli.exe listen --window Calculator                # spoken
 .\target\release\wayfinder-cli.exe uia --window Calculator                   # what the accessibility tree gives
 .\target\release\wayfinder-cli.exe mics                                      # microphone names for the settings
+.\target\release\wayfinder-cli.exe lessons                                   # what it learned
 .\target\release\wayfinder-cli.exe bench bench\windows-apps.toml --screenshot
 ```
 
-`listen` takes a WAV file instead of the microphone when `WAYFINDER_FAKE_MIC` names one, which makes the voice pipeline testable without speaking. `wayfinder.exe --quit` closes the running app.
+`listen` takes a WAV file instead of the microphone when `WAYFINDER_FAKE_MIC` names one (several separated by `;`, one per request, with `--times N`), which makes the voice pipeline testable without speaking. `WAYFINDER_DATA_DIR` moves the logs, lessons and journal elsewhere for a test. `wayfinder.exe --quit` closes the running app, and `wayfinder.exe --config <path>` starts it with another settings file.
 
 `blocked_windows` in the config lists windows Wayfinder must never read (password managers, banking, a work PC you are not allowed to automate): it refuses to look at them.
 
 ## Roadmap
 
 1. **Teach me** — overlay that points with a ring and a label, hotkey, voice questions. *Done.*
+   - **Lessons and session log** — learns from your clicks and corrections; a digest of each session for your notes. *Done.*
 2. **Do it** — clicks and typing, with safety rails: a physical mouse or key press pauses it, Esc twice stops it, risky steps need a confirmation that only a real click can give, and its own overlay is hidden from its screenshots.
 3. **Wake word** — a tiny on-device model that only knows "Wayfinder", so nothing else you say is ever processed.
 4. **Hyper-V guests** — a small agent inside a Hyper-V VM, reached over a Hyper-V socket, so Wayfinder can work inside the VM too.

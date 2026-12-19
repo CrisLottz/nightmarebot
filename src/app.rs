@@ -34,12 +34,13 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, HC_ACTION, HHOOK,
-    HICON, HMENU, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MB_ICONINFORMATION, MB_OK, MF_CHECKED,
-    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, MessageBoxW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, RegisterWindowMessageW, SW_SHOWNORMAL, SetForegroundWindow,
-    SetWindowsHookExW, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
-    TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_CLOSE, WM_DESTROY, WM_HOTKEY,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    HICON, HMENU, KBDLLHOOKSTRUCT, KillTimer, LLKHF_INJECTED, LLMHF_INJECTED, MB_ICONINFORMATION,
+    MB_OK, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, MSLLHOOKSTRUCT,
+    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+    SW_SHOWNORMAL, SetForegroundWindow, SetTimer, SetWindowsHookExW, TPM_BOTTOMALIGN,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, UnhookWindowsHookEx,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
     WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{HSTRING, PCWSTR, w};
@@ -48,12 +49,17 @@ use crate::config::{self, Config, State, data_dir};
 use crate::overlay::{self, Overlay, Remote};
 use crate::strings::{self, Strings};
 use crate::uia::{self, ForegroundWindow};
-use crate::voice::{Assistant, Flags, Outcome, Phase};
+use crate::voice::{Assistant, CLICK_WINDOW, Flags, Outcome, Phase};
 use crate::{autostart, icon};
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_PHASE: u32 = WM_APP + 2;
 const WM_ESCAPE: u32 = WM_APP + 3;
+/// From the worker: an answer is waiting for the user's click.
+const WM_WATCH: u32 = WM_APP + 4;
+/// From the mouse hook: a physical click, at (wparam, lparam).
+const WM_CLICKED: u32 = WM_APP + 5;
+const WATCH_TIMER: usize = 1;
 const HOTKEY_ID: i32 = 1;
 
 const ID_UNLOAD: usize = 1;
@@ -61,6 +67,7 @@ const ID_CONFIG: usize = 2;
 const ID_LOGS: usize = 3;
 const ID_AUTOSTART: usize = 4;
 const ID_QUIT: usize = 5;
+const ID_LESSONS: usize = 6;
 const ID_MODEL: usize = 100;
 
 /// The hidden window, as a raw handle the worker and the hook can post to.
@@ -69,12 +76,15 @@ static PHASE: AtomicU8 = AtomicU8::new(Phase::Idle as u8);
 /// Whether a model is in memory, for the menu's "free the memory" item.
 static LOADED: AtomicBool = AtomicBool::new(false);
 static HOOK: AtomicIsize = AtomicIsize::new(0);
+static MOUSE_HOOK: AtomicIsize = AtomicIsize::new(0);
 /// The hook swallowed an Esc press, so it swallows its release as well.
 static ESC_DOWN: AtomicBool = AtomicBool::new(false);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 enum Job {
     Ask(ForegroundWindow),
+    /// The user's physical click after an answer.
+    Click(i32, i32),
     Reload,
     Unload,
     Quit,
@@ -257,6 +267,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_PHASE => on_phase(),
         WM_ESCAPE => on_escape(),
+        WM_WATCH => watch_clicks(true),
+        WM_CLICKED => {
+            watch_clicks(false);
+            let (x, y) = (wparam.0 as i32, lparam.0 as i32);
+            with_app(|app| app.jobs.send(Job::Click(x, y)));
+        }
+        WM_TIMER if wparam.0 == WATCH_TIMER => watch_clicks(false),
         // `taskkill` without /F, or another program asking Wayfinder to close.
         WM_CLOSE => quit(),
         WM_DESTROY => unsafe { PostQuitMessage(0) },
@@ -279,6 +296,8 @@ fn on_hotkey() {
             if window.hwnd == MAIN.load(Ordering::Relaxed) {
                 return; // our own hidden window, right after the menu
             }
+            // A click from here on is not about the previous answer.
+            watch_clicks(false);
             PHASE.store(Phase::Listening as u8, Ordering::Relaxed);
             with_app(|app| {
                 app.flags.reset();
@@ -337,6 +356,53 @@ fn set_hook(on: bool) {
             ESC_DOWN.store(false, Ordering::Relaxed);
         }
     }
+}
+
+/// While an answer waits for feedback, the next physical left click is reported to the worker;
+/// the hook is removed after that click or after `CLICK_WINDOW`.
+fn watch_clicks(on: bool) {
+    let hwnd = main_hwnd();
+    let current = MOUSE_HOOK.load(Ordering::Relaxed);
+    unsafe {
+        if on && current == 0 {
+            let module = GetModuleHandleW(None).ok();
+            match SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), module.map(Into::into), 0) {
+                Ok(hook) => {
+                    MOUSE_HOOK.store(hook.0 as isize, Ordering::Relaxed);
+                    SetTimer(
+                        Some(hwnd),
+                        WATCH_TIMER,
+                        CLICK_WINDOW.as_millis() as u32,
+                        None,
+                    );
+                }
+                Err(e) => warn!("clicks will not teach: {e}"),
+            }
+        } else if !on && current != 0 {
+            let _ = UnhookWindowsHookEx(HHOOK(current as *mut _));
+            MOUSE_HOOK.store(0, Ordering::Relaxed);
+            let _ = KillTimer(Some(hwnd), WATCH_TIMER);
+        }
+    }
+}
+
+/// Reports a physical left click. Clicks sent by programs (Wayfinder's own included) are not
+/// feedback and pass unseen.
+unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && wparam.0 as u32 == WM_LBUTTONDOWN {
+        let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+        if info.flags & LLMHF_INJECTED == 0 {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(main_hwnd()),
+                    WM_CLICKED,
+                    WPARAM(info.pt.x as isize as usize),
+                    LPARAM(info.pt.y as isize),
+                );
+            }
+        }
+    }
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
 /// Swallows a physical Esc while a request runs and tells the main window. Keys sent by programs
@@ -409,6 +475,7 @@ fn show_menu(hwnd: HWND) {
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         item(menu, MF_STRING, ID_CONFIG, ui.open_config);
         item(menu, MF_STRING, ID_LOGS, ui.open_logs);
+        item(menu, MF_STRING, ID_LESSONS, ui.open_lessons);
         let check = if autostart_on {
             MF_CHECKED
         } else {
@@ -446,6 +513,17 @@ fn show_menu(hwnd: HWND) {
                 let logs = dir.join("logs");
                 let _ = std::fs::create_dir_all(&logs);
                 open(&logs);
+            }
+        }
+        ID_LESSONS => {
+            if let Ok(path) = crate::lessons::Lessons::path() {
+                if !path.exists() {
+                    if let Some(dir) = path.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    let _ = std::fs::write(&path, "[]\n");
+                }
+                open(&path);
             }
         }
         ID_AUTOSTART => {
@@ -603,19 +681,32 @@ fn work(
     };
     let _ = remote.send(overlay.as_ref().map(Overlay::remote));
     let mut assistant = Assistant::new(config_path, config, overlay);
+    assistant.resident = true;
 
     loop {
         let job = match jobs.recv_timeout(Duration::from_secs(20)) {
             Ok(job) => job,
             Err(RecvTimeoutError::Timeout) => {
                 assistant.servers.unload_if_idle();
+                let ui = strings::interface(&assistant.config.ui_language);
+                if let Err(e) = assistant.journal.digest_if_idle(ui) {
+                    warn!("journal digest: {e:#}");
+                }
                 LOADED.store(assistant.servers.any_running(), Ordering::Relaxed);
                 continue;
             }
             Err(RecvTimeoutError::Disconnected) => break,
         };
         match job {
-            Job::Ask(window) => ask(&mut assistant, window, &flags),
+            Job::Ask(window) => {
+                ask(&mut assistant, window, &flags);
+                if assistant.awaiting_click() {
+                    unsafe {
+                        let _ = PostMessageW(Some(main_hwnd()), WM_WATCH, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+            Job::Click(x, y) => assistant.clicked(x, y),
             Job::Reload => {
                 if let Err(e) = assistant.reload() {
                     warn!("settings: {e:#}");
@@ -625,6 +716,10 @@ fn work(
             Job::Quit => break,
         }
         LOADED.store(assistant.servers.any_running(), Ordering::Relaxed);
+    }
+    let ui = strings::interface(&assistant.config.ui_language);
+    if let Err(e) = assistant.journal.digest(ui) {
+        warn!("journal digest: {e:#}");
     }
     assistant.servers.unload();
 }

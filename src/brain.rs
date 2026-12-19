@@ -53,13 +53,13 @@ impl Language {
         }
     }
 
-    /// From a Whisper language code (`es`, `en`); anything else is answered in English.
-    #[allow(dead_code)] // used by the voice pipeline
-    pub fn from_code(code: &str) -> Self {
-        if code.eq_ignore_ascii_case("es") {
-            Language::Spanish
-        } else {
-            Language::English
+    /// From the language Whisper detected: a code (`es`) or a name (`spanish`). Anything that is
+    /// neither Spanish nor English is `None`.
+    pub fn from_whisper(language: &str) -> Option<Self> {
+        match language.trim().to_lowercase().as_str() {
+            "es" | "spanish" => Some(Language::Spanish),
+            "en" | "english" => Some(Language::English),
+            _ => None,
         }
     }
 }
@@ -340,7 +340,8 @@ mod tests {
             Language::English
         );
         assert_eq!(guess_language("where is the history"), Language::English);
-        assert_eq!(Language::from_code("es"), Language::Spanish);
-        assert_eq!(Language::from_code("fr"), Language::English);
+        assert_eq!(Language::from_whisper("spanish"), Some(Language::Spanish));
+        assert_eq!(Language::from_whisper("es"), Some(Language::Spanish));
+        assert_eq!(Language::from_whisper("french"), None);
     }
 }

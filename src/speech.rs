@@ -1,0 +1,135 @@
+//! Speech to text with `whisper-server`: one WAV in, the text and its language out.
+//!
+//! Whisper detects the language of each request, so Wayfinder answers in the language you
+//! spoke. The `vocabulary` setting goes in as Whisper's prompt, which nudges it towards those
+//! spellings (app names, people, projects).
+
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use serde::Deserialize;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Heard {
+    pub text: String,
+    /// The language Whisper detected, as it names it: "spanish", "english"…
+    pub language: String,
+    pub took: Duration,
+}
+
+#[derive(Deserialize)]
+struct VerboseJson {
+    text: String,
+    #[serde(default)]
+    language: String,
+}
+
+pub fn transcribe(base_url: &str, wav: &[u8], vocabulary: &[String]) -> Result<Heard> {
+    let started = Instant::now();
+    let boundary = "wayfinder-7c1f0b2e9a";
+    let mut body = Vec::with_capacity(wav.len() + 1024);
+    let mut field = |name: &str, value: &str| {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            )
+            .as_bytes(),
+        );
+    };
+    field("response_format", "verbose_json");
+    field("temperature", "0.0");
+    field("language", "auto");
+    if !vocabulary.is_empty() {
+        field("prompt", &format!("{}.", vocabulary.join(", ")));
+    }
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"request.wav\"\r\n\
+             Content-Type: audio/wav\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(wav);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(60)))
+        .build()
+        .into();
+    let mut response = agent
+        .post(format!("{base_url}/inference"))
+        .header(
+            "Content-Type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .send(&body[..])
+        .context("asking whisper-server")?;
+    let reply: VerboseJson = response.body_mut().read_json()?;
+    Ok(Heard {
+        text: clean(&reply.text),
+        language: reply.language,
+        took: started.elapsed(),
+    })
+}
+
+/// Whisper marks non-speech with tags such as `[BLANK_AUDIO]` or `(music)`; those are not
+/// words the user said.
+pub fn clean(text: &str) -> String {
+    let mut out = String::new();
+    let mut depth = 0;
+    for c in text.chars() {
+        match c {
+            '[' | '(' => depth += 1,
+            ']' | ')' if depth > 0 => depth -= 1,
+            _ if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// What Whisper writes for silence or noise: its training data (subtitled videos) ends many
+/// clips with these lines, so it "hears" them in a quiet room.
+const NOISE: &[&str] = &[
+    "gracias",
+    "gracias por ver",
+    "gracias por ver el video",
+    "muchas gracias",
+    "subtítulos realizados por la comunidad de amara.org",
+    "thank you",
+    "thanks for watching",
+    "thank you for watching",
+    "you",
+];
+
+/// Whether a transcript is not a request: empty, a lone sound, or a known silence line.
+pub fn is_noise(text: &str) -> bool {
+    let t = text
+        .trim()
+        .trim_end_matches(['.', '!', '?', '…', ' '])
+        .to_lowercase();
+    t.chars().filter(|c| c.is_alphanumeric()).count() < 2 || NOISE.contains(&t.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn silence_lines_are_not_requests() {
+        assert!(is_noise(""));
+        assert!(is_noise(" Gracias por ver el video. "));
+        assert!(is_noise("Thank you."));
+        assert!(!is_noise("¿Dónde está el historial?"));
+        assert!(!is_noise("gracias, ahora abre el menú"));
+    }
+
+    #[test]
+    fn non_speech_tags_are_removed() {
+        assert_eq!(clean(" [BLANK_AUDIO] "), "");
+        assert_eq!(
+            clean(" ¿Dónde está el historial? (music)"),
+            "¿Dónde está el historial?"
+        );
+    }
+}

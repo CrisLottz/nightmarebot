@@ -13,6 +13,18 @@ screenshot_max_side = 1280
 # Seconds the ring stays around what Wayfinder points at.
 point_seconds = 10
 
+# The key that starts a request.
+hotkey = "Ctrl+Alt+Space"
+
+# Part of the microphone's name; empty uses the default microphone.
+microphone = ""
+
+# The longest a spoken request may last, in seconds.
+max_listen_seconds = 15
+
+# The menu's language: "en", "es", or empty for Windows' display language.
+ui_language = ""
+
 # Windows Wayfinder never reads or touches: substrings of the window title or the process name.
 # For example: ["KeePass", "Bitwarden", "1Password", "online banking"]
 blocked_windows = []
@@ -34,3 +46,9 @@ port = 8232
 # Names Whisper should expect: apps, people, projects.
 vocabulary = ["Wayfinder", "Obsidian", "GitHub", "Visual Studio Code"]
 extra_args = []
+
+# Models to switch between from the tray menu. Without this list, [llama] model and mmproj are used.
+# [[models]]
+# name = "Holo3.1-4B"
+# model = 'D:\Models\holo-3.1-4b\Holo-3.1-4B.Q6_K.gguf'
+# mmproj = 'D:\Models\holo-3.1-4b\Holo-3.1-4B.mmproj-q8_0.gguf'

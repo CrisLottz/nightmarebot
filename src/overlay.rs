@@ -68,9 +68,7 @@ pub enum Mark {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
-    #[allow(dead_code)] // the voice pipeline
     Listening,
-    #[allow(dead_code)] // the voice pipeline
     Loading,
     Thinking,
     Answer,
@@ -108,7 +106,6 @@ enum Command {
         text: String,
         anchor: Option<Rect>,
     },
-    #[allow(dead_code)] // sent by `hide`, which the resident app uses
     Hide,
     QuitWhenIdle,
     Quit,
@@ -166,9 +163,17 @@ impl Overlay {
     }
 
     /// Takes everything off the screen.
-    #[allow(dead_code)] // the resident app: Esc
     pub fn hide(&self) {
         self.send(Command::Hide);
+    }
+
+    /// A handle another thread can use to take everything off the screen (Esc, while the thread
+    /// that owns the overlay is waiting for the model).
+    pub fn remote(&self) -> Remote {
+        Remote {
+            tx: self.tx.clone(),
+            thread_id: self.thread_id,
+        }
     }
 
     /// Waits until nothing is left on screen, then closes the overlay.
@@ -181,6 +186,22 @@ impl Overlay {
 
     fn send(&self, command: Command) {
         if self.tx.send(command).is_ok() {
+            unsafe {
+                let _ = PostThreadMessageW(self.thread_id, WM_APP, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Remote {
+    tx: Sender<Command>,
+    thread_id: u32,
+}
+
+impl Remote {
+    pub fn hide(&self) {
+        if self.tx.send(Command::Hide).is_ok() {
             unsafe {
                 let _ = PostThreadMessageW(self.thread_id, WM_APP, WPARAM(0), LPARAM(0));
             }

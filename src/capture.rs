@@ -90,6 +90,74 @@ pub struct Image {
     pub rgb: Vec<u8>,
 }
 
+/// The rectangles of the monitors, left to right (physical pixels).
+pub fn monitors() -> Vec<Rect> {
+    unsafe extern "system" fn visit(
+        _: windows::Win32::Graphics::Gdi::HMONITOR,
+        _: HDC,
+        rect: *mut RECT,
+        data: windows::Win32::Foundation::LPARAM,
+    ) -> windows::core::BOOL {
+        unsafe {
+            let found = &mut *(data.0 as *mut Vec<Rect>);
+            if let Some(r) = rect.as_ref() {
+                found.push(Rect::from(*r));
+            }
+            windows::core::BOOL(1)
+        }
+    }
+    let mut found: Vec<Rect> = Vec::new();
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::EnumDisplayMonitors(
+            None,
+            None,
+            Some(visit),
+            windows::Win32::Foundation::LPARAM(&mut found as *mut Vec<Rect> as isize),
+        );
+    }
+    found.sort_by_key(|r| (r.left, r.top));
+    found
+}
+
+/// What one monitor shows, with what `hidden` windows show of themselves painted black.
+/// `windows` are the open windows front first, each with whether it is to be hidden: a hidden
+/// window covered by another one hides nothing of it.
+pub fn monitor_without(monitor: Rect, windows: &[(Rect, bool)]) -> Result<Image> {
+    let mut image = capture(monitor)?;
+    let mask = hidden_pixels(monitor, windows);
+    for (i, hidden) in mask.iter().enumerate() {
+        if *hidden {
+            image.rgb[i * 3..i * 3 + 3].fill(0);
+        }
+    }
+    Ok(image)
+}
+
+/// Which pixels of `monitor` show a hidden window: the windows are laid from the back to the
+/// front, so the one on top owns each pixel.
+fn hidden_pixels(monitor: Rect, windows: &[(Rect, bool)]) -> Vec<bool> {
+    let (w, h) = (
+        monitor.width().max(0) as usize,
+        monitor.height().max(0) as usize,
+    );
+    let mut mask = vec![false; w * h];
+    for (rect, hidden) in windows.iter().rev() {
+        let left = rect.left.max(monitor.left);
+        let right = rect.right.min(monitor.right);
+        let top = rect.top.max(monitor.top);
+        let bottom = rect.bottom.min(monitor.bottom);
+        if left >= right || top >= bottom {
+            continue;
+        }
+        for y in top..bottom {
+            let row = (y - monitor.top) as usize * w;
+            mask[row + (left - monitor.left) as usize..row + (right - monitor.left) as usize]
+                .fill(*hidden);
+        }
+    }
+    mask
+}
+
 /// What the screen shows in `rect` (physical pixels): whatever is on top there, except
 /// Wayfinder's own overlay, whose windows are excluded from capture.
 pub fn screen_area(rect: Rect) -> Result<Image> {
@@ -242,6 +310,25 @@ impl Image {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_private_window_is_hidden_only_where_it_shows() {
+        let r = |l, t, rr, b| Rect {
+            left: l,
+            top: t,
+            right: rr,
+            bottom: b,
+        };
+        let monitor = r(0, 0, 10, 10);
+        // Front first: a window on the left half, over a private one that fills the monitor.
+        let windows = [(r(0, 0, 5, 10), false), (r(0, 0, 10, 10), true)];
+        let mask = hidden_pixels(monitor, &windows);
+        assert!(!mask[0], "covered by the window in front");
+        assert!(mask[7], "the private window shows on the right");
+        // On another monitor it hides nothing here.
+        let mask = hidden_pixels(monitor, &[(r(20, 0, 30, 10), true)]);
+        assert!(mask.iter().all(|h| !h));
+    }
 
     fn solid(width: u32, height: u32, color: [u8; 3]) -> Image {
         Image {

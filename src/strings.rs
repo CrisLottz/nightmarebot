@@ -64,6 +64,7 @@ pub struct Strings {
     pub config_problem: &'static str,
     pub open_lessons: &'static str,
     pub open_preferences: &'static str,
+    pub settings_title: &'static str,
     pub forget_preferences: &'static str,
     pub clear_drawings: &'static str,
     /// A preference was kept; `{what}` is it.
@@ -170,6 +171,7 @@ pub static EN: Strings = Strings {
     config_problem: "There is a problem in the settings",
     open_lessons: "Open what it learned",
     open_preferences: "Open my preferences",
+    settings_title: "Settings",
     forget_preferences: "Forget my preferences",
     clear_drawings: "Clear the drawings",
     remembered: "I'll keep it in mind: {what}",
@@ -269,6 +271,7 @@ pub static ES: Strings = Strings {
     config_problem: "Hay un problema en la configuración",
     open_lessons: "Abrir lo aprendido",
     open_preferences: "Abrir mis preferencias",
+    settings_title: "Ajustes",
     forget_preferences: "Olvidar mis preferencias",
     clear_drawings: "Borrar los dibujos",
     remembered: "Lo tendré en cuenta: {what}",

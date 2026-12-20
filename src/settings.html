@@ -1,0 +1,741 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Settings</title>
+<style>
+:root {
+  --accent: #ff3d7f;
+  --text: #f3f3f6;
+  --dim: #a4a4b0;
+  --faint: rgba(255, 255, 255, .08);
+  --line: rgba(255, 255, 255, .12);
+  --field: rgba(0, 0, 0, .28);
+  --panel: rgba(255, 255, 255, .055);
+  --page: rgba(14, 14, 20, .46);
+  --side: rgba(255, 255, 255, .035);
+  --danger: #ff6b6b;
+  font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  font-size: 14px;
+  color: var(--text);
+}
+body.classic {
+  --field: #121217;
+  --panel: #202028;
+  --page: #18181e;
+  --side: #141419;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: transparent; }
+body.classic { background: #18181e; }
+#app { display: grid; grid-template-columns: 220px 1fr; grid-template-rows: 1fr auto; height: 100vh; background: var(--page); }
+nav { grid-row: 1 / 3; background: var(--side); border-right: 1px solid var(--faint); padding: 22px 12px; display: flex; flex-direction: column; gap: 4px; }
+.brand { display: flex; align-items: center; gap: 10px; padding: 0 10px 18px; }
+.brand .dot { width: 26px; height: 26px; border-radius: 50%; border: 3px solid var(--accent); box-shadow: 0 0 14px color-mix(in srgb, var(--accent) 55%, transparent); flex: none; }
+.brand b { display: block; font-size: 15px; }
+.brand span { color: var(--dim); font-size: 12px; }
+nav a { display: block; padding: 9px 12px; border-radius: 8px; color: var(--dim); text-decoration: none; cursor: pointer; user-select: none; }
+nav a:hover { background: var(--faint); color: var(--text); }
+nav a.on { background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--text); box-shadow: inset 3px 0 0 var(--accent); }
+main { overflow-y: auto; padding: 26px 34px 30px; }
+main::-webkit-scrollbar { width: 10px; }
+main::-webkit-scrollbar-thumb { background: var(--line); border-radius: 5px; border: 3px solid transparent; background-clip: padding-box; }
+h1 { font-size: 22px; font-weight: 600; margin: 0 0 4px; }
+.intro { color: var(--dim); margin: 0 0 20px; max-width: 70ch; }
+h2 { font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: .06em; color: var(--dim); margin: 26px 0 10px; }
+.group { background: var(--panel); border: 1px solid var(--faint); border-radius: 12px; overflow: hidden; }
+.row { display: grid; grid-template-columns: minmax(220px, 1fr) minmax(240px, 1.1fr); gap: 18px; align-items: center; padding: 13px 16px; border-top: 1px solid var(--faint); }
+.row:first-child { border-top: 0; }
+.row.wide { grid-template-columns: 1fr; gap: 10px; }
+.row label { font-weight: 500; }
+.help { color: var(--dim); font-size: 12.5px; margin-top: 3px; line-height: 1.4; }
+.ctl { display: flex; justify-content: flex-end; gap: 8px; align-items: center; min-width: 0; }
+.row.wide .ctl { justify-content: stretch; flex-direction: column; align-items: stretch; }
+input[type=text], input[type=number], select, textarea {
+  width: 100%; background: var(--field); color: var(--text); border: 1px solid var(--line); border-radius: 8px;
+  padding: 8px 10px; font: inherit; outline: none; min-width: 0;
+}
+input:focus, select:focus, textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent); }
+select option { background: #1d1d24; }
+.mono, .mono input { font-family: "Cascadia Code", Consolas, monospace; font-size: 12.5px; }
+textarea { min-height: 70px; resize: vertical; }
+input[type=number] { max-width: 130px; }
+.switch { position: relative; width: 44px; height: 24px; flex: none; }
+.switch input { opacity: 0; width: 0; height: 0; }
+.switch span { position: absolute; inset: 0; border-radius: 12px; background: rgba(255,255,255,.16); transition: .15s; cursor: pointer; }
+.switch span::after { content: ""; position: absolute; left: 3px; top: 3px; width: 18px; height: 18px; border-radius: 50%; background: #fff; transition: .15s; }
+.switch input:checked + span { background: var(--accent); }
+.switch input:checked + span::after { transform: translateX(20px); }
+.switch input:focus-visible + span { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 35%, transparent); }
+button { font: inherit; color: var(--text); background: rgba(255,255,255,.08); border: 1px solid var(--line); border-radius: 8px; padding: 7px 14px; cursor: pointer; white-space: nowrap; }
+button:hover { background: rgba(255,255,255,.14); }
+button.primary { background: var(--accent); border-color: transparent; color: #fff; font-weight: 600; }
+button.primary:hover { filter: brightness(1.08); }
+button.primary:disabled { opacity: .4; cursor: default; filter: none; }
+button.link { background: none; border: 0; color: var(--dim); padding: 7px 6px; }
+button.link:hover { color: var(--text); text-decoration: underline; }
+button.danger { color: var(--danger); }
+button.small { padding: 4px 10px; font-size: 12.5px; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip { display: inline-flex; align-items: center; gap: 4px; background: rgba(255,255,255,.08); border: 1px solid var(--line); border-radius: 14px; padding: 3px 4px 3px 11px; max-width: 100%; }
+.chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chip button { border: 0; background: none; padding: 0 6px; color: var(--dim); font-size: 15px; line-height: 1; }
+.chip button:hover { color: var(--text); }
+.add { display: flex; gap: 8px; }
+.empty { color: var(--dim); font-style: italic; }
+.card { border: 1px solid var(--line); border-radius: 10px; padding: 12px; display: grid; grid-template-columns: 1fr 1fr; gap: 10px 12px; }
+.card .full { grid-column: 1 / 3; }
+.card label { display: block; font-size: 12px; color: var(--dim); margin-bottom: 4px; font-weight: 400; }
+.card .head { grid-column: 1 / 3; display: flex; justify-content: space-between; align-items: center; }
+.cards { display: flex; flex-direction: column; gap: 10px; }
+.pref { display: flex; gap: 8px; }
+.tpl { display: flex; align-items: center; gap: 8px; padding: 8px 0; border-top: 1px solid var(--faint); }
+.tpl:first-child { border-top: 0; }
+.tpl span { flex: 1; }
+details.adv { margin-top: 14px; }
+details.adv summary { cursor: pointer; color: var(--dim); padding: 6px 2px; user-select: none; }
+details.adv summary:hover { color: var(--text); }
+details.adv .group { margin-top: 8px; }
+code { font-family: "Cascadia Code", Consolas, monospace; background: var(--field); border: 1px solid var(--faint); border-radius: 5px; padding: 1px 6px; font-size: 12.5px; }
+.color { display: flex; gap: 8px; align-items: center; }
+input[type=color] { width: 40px; height: 34px; border: 1px solid var(--line); border-radius: 8px; background: var(--field); padding: 3px; cursor: pointer; }
+input[type=color]::-webkit-color-swatch-wrapper { padding: 0; }
+input[type=color]::-webkit-color-swatch { border: 0; border-radius: 5px; }
+.color input[type=text] { max-width: 110px; }
+footer { grid-column: 2; display: flex; align-items: center; gap: 8px; padding: 12px 34px; border-top: 1px solid var(--faint); background: var(--side); }
+footer .spacer { flex: 1; }
+#status { color: var(--dim); }
+#status.dirty { color: var(--text); }
+#status.dirty::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); margin-right: 8px; vertical-align: 1px; }
+#toast { position: fixed; left: 50%; bottom: 76px; transform: translate(-50%, 20px); opacity: 0; pointer-events: none; background: rgba(20,20,28,.94); border: 1px solid var(--line); border-radius: 10px; padding: 10px 16px; transition: .2s; max-width: 70vw; box-shadow: 0 8px 30px rgba(0,0,0,.4); }
+#toast.show { opacity: 1; transform: translate(-50%, 0); }
+#toast.bad { border-color: var(--danger); color: #ffd0d0; }
+.fatal { padding: 40px; }
+.fatal pre { white-space: pre-wrap; color: #ffd0d0; }
+</style>
+</head>
+<body class="glass">
+<div id="app">
+  <nav id="nav">
+    <div class="brand"><div class="dot"></div><div><b id="brand-name">Wayfinder</b><span id="brand-sub"></span></div></div>
+  </nav>
+  <main id="main"></main>
+  <footer>
+    <span id="status"></span>
+    <span class="spacer"></span>
+    <button class="link" id="open-config"></button>
+    <button id="discard"></button>
+    <button class="primary" id="save"></button>
+  </footer>
+</div>
+<div id="toast"></div>
+<script>
+"use strict";
+// The words of the window, in Spanish and English.
+const T = {
+  es: {
+    sub: "Ajustes", save: "Guardar", discard: "Descartar cambios", openConfig: "Abrir config.toml",
+    unsaved: "Cambios sin guardar", clean: "Todo guardado", saved: "Guardado.",
+    savedRestart: "Guardado. Wayfinder se reinicia para aplicarlo.", advanced: "Avanzado",
+    add: "Añadir", typeEnter: "Escribe y pulsa Enter", remove: "Quitar", none: "Ninguno.",
+    prefsForget: "Olvidar todas", prefsEmpty: "Aún no hay ninguna.", prefsAdd: "Por ejemplo: prefiero respuestas cortas",
+    prefsConfirm: "¿Olvidar todas las preferencias? Se borran al guardar, y queda una copia del archivo.",
+    tplName: "Nombre de la plantilla", tplSave: "Guardar como plantilla",
+    tplHelp: "Guarda los ajustes tal como se ven aquí, también los que aún no guardaste.",
+    tplNone: "No hay plantillas.", tplLoad: "Cargar", tplDelete: "Borrar",
+    tplLoaded: "Plantilla «{n}» cargada: revísala y pulsa Guardar.", tplSaved: "Plantilla «{n}» guardada.",
+    tplDeleted: "Plantilla «{n}» borrada.", tplConfirm: "¿Borrar la plantilla «{n}»?",
+    defaults: "Restaurar predeterminados",
+    defaultsHelp: "Vuelve cada ajuste a su valor de fábrica, menos lo que depende de este PC o protege tu privacidad: los programas, los modelos y sus rutas, los nombres a los que responde, las ventanas bloqueadas y privadas, el registro de sesiones y el modelo elegido. Nada se escribe hasta que pulses Guardar.",
+    defaultsLoaded: "Predeterminados cargados: revísalos y pulsa Guardar.",
+    keyStored: "Guardada en el Administrador de credenciales de Windows.", keyMissing: "No hay ninguna guardada.",
+    keyHow: "Se guarda o se cambia con", modelsAdd: "Añadir modelo", unnamed: "Sin nombre", online: "en línea",
+    colorDefault: "Predeterminado", loadError: "No se pudieron leer los ajustes", fix: "Arréglalo en config.toml y vuelve a abrir esta ventana.",
+    discarded: "Cambios descartados.",
+    m: { name: "Nombre", model: "Modelo (GGUF)", mmproj: "Proyector de visión (mmproj)", claude: "Modelo de Claude (en vez de los archivos)", extra_args: "Argumentos extra de llama-server", input_price: "Precio de entrada (US$ por millón)", output_price: "Precio de salida (US$ por millón)" },
+  },
+  en: {
+    sub: "Settings", save: "Save", discard: "Discard changes", openConfig: "Open config.toml",
+    unsaved: "Unsaved changes", clean: "All saved", saved: "Saved.",
+    savedRestart: "Saved. Wayfinder restarts to apply it.", advanced: "Advanced",
+    add: "Add", typeEnter: "Type and press Enter", remove: "Remove", none: "None.",
+    prefsForget: "Forget all", prefsEmpty: "None yet.", prefsAdd: "For example: I prefer short answers",
+    prefsConfirm: "Forget every preference? They are removed when you save, and a copy of the file is kept.",
+    tplName: "Template name", tplSave: "Save as template",
+    tplHelp: "Saves the settings as this window shows them, including those not saved yet.",
+    tplNone: "No templates.", tplLoad: "Load", tplDelete: "Delete",
+    tplLoaded: "Template \"{n}\" loaded: check it and press Save.", tplSaved: "Template \"{n}\" saved.",
+    tplDeleted: "Template \"{n}\" deleted.", tplConfirm: "Delete the template \"{n}\"?",
+    defaults: "Restore defaults",
+    defaultsHelp: "Sets every setting back to how it comes, except what belongs to this PC or keeps you private: the programs, the models and their paths, the names it answers to, the blocked and private windows, the session log and the chosen model. Nothing is written until you press Save.",
+    defaultsLoaded: "Defaults loaded: check them and press Save.",
+    keyStored: "Stored in the Windows Credential Manager.", keyMissing: "None is stored.",
+    keyHow: "Store or change it with", modelsAdd: "Add a model", unnamed: "Unnamed", online: "online",
+    colorDefault: "Default", loadError: "The settings could not be read", fix: "Fix it in config.toml and open this window again.",
+    discarded: "Changes discarded.",
+    m: { name: "Name", model: "Model (GGUF)", mmproj: "Vision projector (mmproj)", claude: "Claude model (instead of the files)", extra_args: "Extra llama-server arguments", input_price: "Input price (US$ per million)", output_price: "Output price (US$ per million)" },
+  },
+};
+
+// Each part of the window: its fields, as [path, kind, options].
+const SECTIONS = [
+  ["general", [
+    ["config.name", "text"],
+    ["state.speech_language", "select", { options: ["", "es", "en"] }],
+    ["config.hotkey", "text", { mono: true }],
+    ["config.do_hotkey", "text", { mono: true }],
+    ["autostart", "toggle"],
+    ["config.learn", "toggle"],
+    ["config.idle_unload_minutes", "int", { min: 0, max: 1440 }],
+    ["config.ui_language", "select", { options: ["", "es", "en"], advanced: true }],
+  ]],
+  ["voice", [
+    ["wake", "pair", { setting: "config.wake.enabled", off: "state.wake_off" }],
+    ["config.wake.words", "list"],
+    ["config.microphone", "mic"],
+    ["config.max_listen_seconds", "int", { min: 3, max: 300 }],
+    ["config.whisper.vocabulary", "list"],
+    ["speak", "pair", { setting: "config.voice.speak", off: "state.speak_off" }],
+    ["state.voice_es", "voice", { lang: "es" }],
+    ["state.voice_en", "voice", { lang: "en" }],
+    ["config.voice.speed", "float", { min: 0.5, max: 2, step: 0.05 }],
+    ["config.voice.engine", "select", { options: ["windows", "kokoro"], advanced: true }],
+    ["config.voice.spanish", "text", { advanced: true }],
+    ["config.voice.english", "text", { advanced: true }],
+    ["config.voice.python", "text", { mono: true, advanced: true }],
+    ["config.voice.kokoro_models", "text", { mono: true, advanced: true }],
+    ["config.voice.port", "int", { min: 1, max: 65535, advanced: true }],
+    ["config.voice.threads", "int", { min: 1, max: 64, advanced: true }],
+  ]],
+  ["tasks", [
+    ["state.obey_off", "toggle", { invert: true }],
+    ["state.pace", "select", { options: ["deliberate", "balanced", "fast"] }],
+    ["state.quick_steps", "toggle", { invert: true, when: () => get(cur, "config.do_thinking") }],
+    ["state.finish_unchecked", "toggle"],
+    ["config.do_thinking", "toggle"],
+    ["config.max_steps", "int", { min: 1, max: 200 }],
+  ]],
+  ["models", [
+    ["state.model", "model"],
+    ["config.claude.monthly_limit_usd", "float", { min: 0, max: 10000, step: 0.5 }],
+    ["apikey", "apikey"],
+    ["config.models", "models"],
+    ["config.screenshot_max_side", "int", { min: 256, max: 8192 }],
+    ["local", "heading"],
+    ["config.llama.server", "text", { mono: true }],
+    ["config.llama.model", "text", { mono: true }],
+    ["config.llama.mmproj", "text", { mono: true }],
+    ["config.llama.flash_attention", "select", { options: ["auto", "on", "off"] }],
+    ["config.llama.context", "int", { min: 512, max: 1048576 }],
+    ["config.llama.port", "int", { min: 1, max: 65535 }],
+    ["config.llama.extra_args", "list", { mono: true }],
+    ["whisper", "heading"],
+    ["config.whisper.server", "text", { mono: true }],
+    ["config.whisper.model", "text", { mono: true }],
+    ["config.whisper.port", "int", { min: 1, max: 65535 }],
+    ["config.whisper.extra_args", "list", { mono: true }],
+  ]],
+  ["look", [
+    ["state.caption_style", "select", { options: ["glass", "classic"] }],
+    ["state.caption_size", "select", { options: ["small", "medium", "large", "huge"] }],
+    ["config.accent", "color"],
+    ["config.point_seconds", "float", { min: 0.5, max: 60, step: 0.5 }],
+  ]],
+  ["privacy", [
+    ["config.blocked_windows", "list"],
+    ["config.journal.private", "list"],
+    ["config.vm.enabled", "toggle"],
+    ["journal", "heading"],
+    ["config.journal.dir", "text", { mono: true }],
+    ["config.journal.file", "text", { mono: true }],
+    ["config.journal.header", "textarea", { mono: true }],
+    ["config.journal.idle_minutes", "int", { min: 1, max: 1440 }],
+  ]],
+  ["preferences", [["prefs", "prefs"]]],
+  ["templates", [["templates", "templates"]]],
+];
+
+// What each section and field is called: [Spanish, its help, English, its help].
+const L = {
+  "s:general": ["General", "Cómo se llama, cómo lo llamas y cuándo arranca.", "General", "What it is called, how you call it and when it starts."],
+  "s:voice": ["Voz y escucha", "Lo que escucha y cómo te responde.", "Voice and listening", "What it hears and how it answers."],
+  "s:tasks": ["Tareas", "Cómo hace lo que le pides.", "Tasks", "How it does what you ask."],
+  "s:models": ["Modelos", "Qué modelo lee la pantalla y decide, y dónde están sus programas.", "Models", "Which model reads the screen and decides, and where their programs are."],
+  "s:look": ["Apariencia", "El texto bajo la ventana, el anillo y su color.", "Look", "The caption under the window, the ring and its color."],
+  "s:privacy": ["Privacidad", "Lo que nunca lee, lo que nunca sale de tu PC y el registro de sesiones.", "Privacy", "What it never reads, what never leaves your PC, and the session log."],
+  "s:preferences": ["Preferencias", "Lo que tiene en cuenta en cada pedido. También se añaden diciendo «recuerda que…».", "Preferences", "What it keeps in mind on every request. Saying \"remember that…\" adds one too."],
+  "s:templates": ["Plantillas", "Guarda tus ajustes con un nombre y vuelve a ellos cuando quieras.", "Templates", "Save your settings under a name and come back to them."],
+  "config.name": ["Nombre", "Cómo se presenta.", "Name", "What it calls itself."],
+  "state.speech_language": ["Idioma", "El de esta ventana, el menú y los textos, lo que escucha y su voz.", "Language", "Of this window, the menu and captions, what it listens for and its voice."],
+  "config.hotkey": ["Atajo para preguntar", "Teclas unidas con +, como Ctrl+Alt+Space.", "Hotkey to ask", "Keys joined by +, such as Ctrl+Alt+Space."],
+  "config.do_hotkey": ["Atajo para «hazlo»", "Lo hace en vez de señalar. Vacío: solo diciendo «hazlo…».", "\"Do it\" hotkey", "It does it instead of pointing. Empty: only by saying \"do it…\"."],
+  "autostart": ["Iniciar con Windows", "", "Start with Windows", ""],
+  "config.learn": ["Aprender de mis clics y correcciones", "", "Learn from my clicks and corrections", ""],
+  "config.idle_unload_minutes": ["Liberar la memoria tras (minutos)", "Sin pedidos durante este tiempo, apaga los modelos locales. 0: siempre cargados.", "Free the memory after (minutes)", "With no request for this long, the local models stop. 0 keeps them loaded."],
+  "config.ui_language": ["Idioma si no eliges uno", "Automático: el de Windows.", "Language when none is chosen", "Automatic: Windows' own."],
+  "wake": ["Responder a su nombre", "El micrófono queda abierto, pero solo un modelo pequeño lo oye hasta que dices el nombre.", "Answer to its name", "The microphone stays open, but only a small model hears it until you say the name."],
+  "config.wake.words": ["Nombres", "«wayfinder» viene incluido; otro necesita su modelo entrenado.", "Names", "\"wayfinder\" is built in; another needs its trained model."],
+  "config.microphone": ["Micrófono", "", "Microphone", ""],
+  "config.max_listen_seconds": ["Lo más largo que escucha (segundos)", "", "Longest it listens (seconds)", ""],
+  "config.whisper.vocabulary": ["Palabras que debe esperar", "Apps, personas y proyectos, para que Whisper los escriba bien.", "Words to expect", "Apps, people and projects, so Whisper spells them right."],
+  "speak": ["Decir las respuestas en voz alta", "", "Say the answers out loud", ""],
+  "state.voice_es": ["Voz en español", "Las voces «en línea» envían el texto de la respuesta a Microsoft.", "Spanish voice", "The \"online\" voices send the reply's text to Microsoft."],
+  "state.voice_en": ["Voz en inglés", "", "English voice", ""],
+  "config.voice.speed": ["Velocidad de la voz", "1 es su ritmo normal.", "Voice speed", "1 is its own pace."],
+  "config.voice.engine": ["Motor de voz", "Windows: las voces instaladas. Kokoro: local, por Python.", "Voice engine", "Windows: the installed voices. Kokoro: local, through Python."],
+  "config.voice.spanish": ["Voz de la configuración en español", "Parte del nombre de una voz de Windows, o una voz de Kokoro.", "The settings' Spanish voice", "Part of a Windows voice's name, or a Kokoro voice."],
+  "config.voice.english": ["Voz de la configuración en inglés", "", "The settings' English voice", ""],
+  "config.voice.python": ["Python de Kokoro", "Uno que tenga kokoro-onnx.", "Kokoro's Python", "One that has kokoro-onnx."],
+  "config.voice.kokoro_models": ["Carpeta de los modelos de Kokoro", "", "Kokoro's model folder", ""],
+  "config.voice.port": ["Puerto de Kokoro", "", "Kokoro's port", ""],
+  "config.voice.threads": ["Hilos de CPU de Kokoro", "", "Kokoro's CPU threads", ""],
+  "state.obey_off": ["Hacer lo que pido", "Apagado, te enseña cómo hacerlo, salvo que digas «hazlo…».", "Do what I ask", "When off, it shows you how, unless you say \"do it…\"."],
+  "state.pace": ["Velocidad de los pasos", "Cuánto tarda el cursor en llegar, cuánto espera y cuánto le da a la ventana.", "Speed of the steps", "How long the cursor takes to get there, how long it waits, and how long the window gets."],
+  "state.quick_steps": ["Pensar antes de cada paso", "Más lento, más seguro en tareas largas.", "Think before each step", "Slower, surer on long tasks."],
+  "state.finish_unchecked": ["Terminar sin comprobar el resultado", "Ahorra una llamada al modelo al final; una tarea cuyo último paso falló se daría por hecha.", "Finish without checking the result", "Saves one model call at the end; a task whose last step went wrong would be called done."],
+  "config.do_thinking": ["Permitir pensar antes de los pasos", "Apagado, la opción «Pensar antes de cada paso» no aparece.", "Allow thinking before steps", "When off, \"Think before each step\" is not offered."],
+  "config.max_steps": ["Llamadas al modelo por tarea, como máximo", "", "Most model calls per task", ""],
+  "state.model": ["Modelo", "El que lee la pantalla y decide. Las ventanas privadas siempre las responde uno local.", "Model", "The one that reads the screen and decides. Private windows are always answered by a local one."],
+  "config.claude.monthly_limit_usd": ["Límite de Claude al mes (US$)", "Al llegar a él, deja de preguntarle a Claude hasta el mes siguiente.", "Claude's monthly limit (US$)", "Once reached, Claude is not asked again until next month."],
+  "apikey": ["Clave de Anthropic", "", "Anthropic API key", ""],
+  "config.models": ["Modelos para elegir", "Uno local (el GGUF y su proyector) o uno de Claude.", "Models to choose from", "A local one (the GGUF and its projector) or a Claude one."],
+  "config.screenshot_max_side": ["Lado más largo de la captura (px)", "Menos píxeles, respuestas más rápidas.", "Longest side of the screenshot (px)", "Fewer pixels, faster answers."],
+  "h:local": ["Modelo local (llama.cpp)", "", "Local model (llama.cpp)", ""],
+  "config.llama.server": ["llama-server", "El servidor de llama.cpp.", "llama-server", "llama.cpp's server."],
+  "config.llama.model": ["Modelo cuando la lista está vacía", "", "Model when the list is empty", ""],
+  "config.llama.mmproj": ["Su proyector de visión", "", "Its vision projector", ""],
+  "config.llama.flash_attention": ["Flash attention", "En una RX 6600 con Vulkan, apagado hace cada paso 1,5 veces más rápido.", "Flash attention", "On an RX 6600 with Vulkan, off makes each step 1.5 times as fast."],
+  "config.llama.context": ["Contexto (tokens)", "", "Context (tokens)", ""],
+  "config.llama.port": ["Puerto", "", "Port", ""],
+  "config.llama.extra_args": ["Argumentos extra", "", "Extra arguments", ""],
+  "h:whisper": ["Reconocimiento de voz (whisper.cpp)", "", "Speech recognition (whisper.cpp)", ""],
+  "config.whisper.server": ["whisper-server", "", "whisper-server", ""],
+  "config.whisper.model": ["Modelo", "", "Model", ""],
+  "config.whisper.port": ["Puerto", "", "Port", ""],
+  "config.whisper.extra_args": ["Argumentos extra", "", "Extra arguments", ""],
+  "state.caption_style": ["Estilo", "Esta ventana usa el mismo: se ve al abrirla otra vez.", "Style", "This window uses it too: it shows when it opens again."],
+  "state.caption_size": ["Tamaño del texto", "", "Text size", ""],
+  "config.accent": ["Color", "El de los anillos, las etiquetas y las respuestas.", "Color", "Of the rings, labels and answers."],
+  "config.point_seconds": ["Segundos que queda el anillo", "", "Seconds the ring stays", ""],
+  "config.blocked_windows": ["Ventanas que nunca lee ni toca", "Parte del título o del programa (notepad.exe), sin importar mayúsculas.", "Windows it never reads or touches", "Part of the title or of the program (notepad.exe), in any case."],
+  "config.journal.private": ["Ventanas privadas", "Nunca se envían a Claude, y en el registro salen como «trabajo (detalle omitido)».", "Private windows", "Never sent to Claude, and logged as \"work (details omitted)\"."],
+  "config.vm.enabled": ["Ventanas dentro de VMs de Hyper-V", "Las lee y las usa a través del agente que corre dentro de la VM.", "Windows inside Hyper-V VMs", "Read and used through the agent running inside the VM."],
+  "h:journal": ["Registro de sesiones", "", "Session log", ""],
+  "config.journal.dir": ["Carpeta", "Una carpeta de tu bóveda de Obsidian, por ejemplo. Vacía: sin registro.", "Folder", "A folder of your Obsidian vault, for instance. Empty: no log."],
+  "config.journal.file": ["Nombre del archivo", "{yyyy} y {mm} se vuelven el año y el mes.", "File name", "{yyyy} and {mm} become the year and month."],
+  "config.journal.header": ["Encabezado de un archivo nuevo", "{yyyy}, {mm} y {date} se rellenan.", "A new file's header", "{yyyy}, {mm} and {date} are filled in."],
+  "config.journal.idle_minutes": ["Minutos sin pedidos para cerrar una sesión", "", "Minutes without requests that end a session", ""],
+};
+
+// The choices' names, by field and value: [Spanish, English].
+const O = {
+  lang: { "": ["Automático", "Automatic"], es: ["Español", "Spanish"], en: ["English", "English"] },
+  "config.microphone": { "": ["El de Windows", "Windows' default"] },
+  voice: { "": ["La de la configuración", "The settings' one"] },
+  "state.pace": { deliberate: ["Pausada", "Deliberate"], balanced: ["Equilibrada", "Balanced"], fast: ["Rápida", "Fast"] },
+  "config.voice.engine": { windows: ["Windows", "Windows"], kokoro: ["Kokoro", "Kokoro"] },
+  "config.llama.flash_attention": { auto: ["Automático", "Automatic"], on: ["Encendido", "On"], off: ["Apagado", "Off"] },
+  "state.caption_style": { glass: ["Vidrio", "Glass"], classic: ["Clásico", "Classic"] },
+  "state.caption_size": { small: ["Pequeño", "Small"], medium: ["Mediano", "Medium"], large: ["Grande", "Large"], huge: ["Muy grande", "Extra large"] },
+};
+O["state.speech_language"] = O.lang;
+O["config.ui_language"] = O.lang;
+
+let S = null;      // what the app sent
+let cur = null;    // what the window shows: { config, state, prefs, autostart }
+let saved = "";    // `cur` as it was saved, to tell what changed
+let lang = "es";
+let t = T.es;
+let section = "general";
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const get = (obj, path) => path.split(".").reduce((o, k) => (o == null ? undefined : o[k]), obj);
+function put(obj, path, value) {
+  const keys = path.split(".");
+  let o = obj;
+  for (const k of keys.slice(0, -1)) o = o[k];
+  o[keys[keys.length - 1]] = value;
+}
+const word = (key, i) => (L[key] ? L[key][(lang === "es" ? 0 : 2) + i] : key);
+const choice = (field, value) => {
+  const names = (O[field] || {})[value];
+  return names ? names[lang === "es" ? 0 : 1] : value;
+};
+function el(tag, attrs = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "class") e.className = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (v !== undefined && v !== null && v !== false) e.setAttribute(k, v === true ? "" : v);
+  }
+  for (const kid of kids.flat()) if (kid !== null && kid !== undefined) e.append(kid);
+  return e;
+}
+
+async function api(path, body) {
+  const init = body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
+  const r = await fetch("/api/" + path, init);
+  const j = await r.json().catch(() => ({ error: r.statusText }));
+  if (!r.ok || j.error) throw new Error(j.error || r.statusText);
+  return j;
+}
+
+let toastTimer = 0;
+function toast(text, bad = false) {
+  const box = $("#toast");
+  box.textContent = text;
+  box.className = "show" + (bad ? " bad" : "");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (box.className = bad ? "bad" : ""), bad ? 7000 : 3200);
+}
+
+const snapshotOf = () => JSON.stringify(cur);
+function changed() {
+  const dirty = snapshotOf() !== saved;
+  const status = $("#status");
+  status.textContent = dirty ? t.unsaved : t.clean;
+  status.className = dirty ? "dirty" : "";
+  $("#save").disabled = !dirty;
+  $("#discard").style.visibility = dirty ? "visible" : "hidden";
+  document.documentElement.style.setProperty("--accent", accentOf());
+}
+const accentOf = () => (/^#[0-9a-fA-F]{6}$/.test(get(cur, "config.accent") || "") ? cur.config.accent : "#ff3d7f");
+
+async function load() {
+  S = await api("snapshot");
+  cur = { config: S.config, state: S.state, prefs: S.preferences, autostart: S.autostart };
+  saved = snapshotOf();
+  lang = S.lang === "en" ? "en" : "es";
+  t = T[lang];
+  document.documentElement.lang = lang;
+  document.body.className = S.glass ? "glass" : "classic";
+  $("#brand-name").textContent = S.config.name;
+  $("#brand-sub").textContent = t.sub;
+  $("#save").textContent = t.save;
+  $("#discard").textContent = t.discard;
+  $("#open-config").textContent = t.openConfig;
+  render();
+}
+
+// Fills the window with other values (a template, the defaults) without saving them.
+function fill(values, message) {
+  cur.config = values.config;
+  cur.state = values.state;
+  render();
+  toast(message);
+}
+
+function render() {
+  const nav = $("#nav");
+  nav.querySelectorAll("a").forEach((a) => a.remove());
+  for (const [id] of SECTIONS) {
+    nav.append(el("a", { class: id === section ? "on" : "", onclick: () => go(id) }, word("s:" + id, 0)));
+  }
+  const main = $("#main");
+  main.replaceChildren();
+  const [, fields] = SECTIONS.find(([id]) => id === section);
+  main.append(el("h1", {}, word("s:" + section, 0)), el("p", { class: "intro" }, word("s:" + section, 1)));
+  let group = el("div", { class: "group" });
+  const advanced = el("div", { class: "group" });
+  main.append(group);
+  for (const [path, kind, opts = {}] of fields) {
+    if (kind === "heading") {
+      main.append(el("h2", {}, word("h:" + path, 0)));
+      group = el("div", { class: "group" });
+      main.append(group);
+      continue;
+    }
+    // A setting this version does not have.
+    if (/^(config|state)\./.test(path) && get(cur, path) === undefined) continue;
+    if (opts.when && !opts.when()) continue;
+    const row = field(path, kind, opts);
+    if (row) (opts.advanced ? advanced : group).append(row);
+  }
+  if (!group.children.length) group.remove();
+  if (advanced.children.length) {
+    main.append(el("details", { class: "adv" }, el("summary", {}, t.advanced), advanced));
+  }
+  changed();
+}
+
+function go(id) {
+  section = id;
+  history.replaceState(null, "", "#" + id);
+  $("#main").scrollTop = 0;
+  render();
+}
+
+function row(path, control, wide = false) {
+  const help = word(path, 1);
+  return el("div", { class: "row" + (wide ? " wide" : "") },
+    el("div", {}, el("label", {}, word(path, 0)), help ? el("div", { class: "help" }, help) : null),
+    el("div", { class: "ctl" }, control));
+}
+
+function toggle(on, onchange) {
+  const box = el("input", { type: "checkbox", onchange: () => onchange(box.checked) });
+  box.checked = on;
+  return el("label", { class: "switch" }, box, el("span"));
+}
+
+function select(field, value, values, onchange) {
+  const s = el("select", { onchange: () => onchange(s.value) },
+    values.map((v) => el("option", { value: v }, choice(field, v))));
+  s.value = value;
+  return s;
+}
+
+function field(path, kind, opts) {
+  const value = get(cur, path);
+  const set = (v) => { put(cur, path, v); changed(); };
+  switch (kind) {
+    case "text": {
+      const i = el("input", { type: "text", class: opts.mono ? "mono" : "", spellcheck: "false", oninput: () => set(i.value) });
+      i.value = value ?? "";
+      return row(path, i);
+    }
+    case "textarea": {
+      const a = el("textarea", { class: opts.mono ? "mono" : "", spellcheck: "false", oninput: () => set(a.value) });
+      a.value = value ?? "";
+      return row(path, a, true);
+    }
+    case "int":
+    case "float": {
+      const n = el("input", { type: "number", min: opts.min, max: opts.max, step: opts.step || 1, oninput: () => {
+        const v = kind === "int" ? parseInt(n.value, 10) : parseFloat(n.value);
+        if (Number.isFinite(v)) set(v);
+      } });
+      n.value = value;
+      return row(path, n);
+    }
+    case "toggle": {
+      const on = path === "autostart" ? cur.autostart : Boolean(value) !== Boolean(opts.invert);
+      return row(path, toggle(on, (checked) => {
+        if (path === "autostart") { cur.autostart = checked; changed(); return; }
+        set(opts.invert ? !checked : checked);
+        if (path === "config.do_thinking") render();
+      }));
+    }
+    case "pair": {
+      // On when the setting allows it and the menu has not turned it off, as the menu shows it.
+      const on = Boolean(get(cur, opts.setting)) && !get(cur, opts.off);
+      return row(path, toggle(on, (checked) => {
+        if (checked) { put(cur, opts.setting, true); put(cur, opts.off, false); }
+        else put(cur, opts.off, true);
+        changed();
+      }));
+    }
+    case "select":
+      return row(path, select(path, value ?? "", opts.options, set));
+    case "mic": {
+      const mics = [""].concat(S.microphones);
+      if (value && !mics.includes(value)) mics.push(value);
+      return row(path, select(path, value, mics, set));
+    }
+    case "voice": {
+      const voices = S.voices.filter((v) => v.lang === opts.lang);
+      const s = el("select", { onchange: () => set(s.value) },
+        el("option", { value: "" }, choice("voice", "")),
+        voices.map((v) => el("option", { value: v.id }, v.online ? `${v.name} · ${t.online}` : v.name)));
+      s.value = value || "";
+      return row(path, s);
+    }
+    case "model": {
+      const names = (cur.config.models || []).map((m) => m.name).filter(Boolean);
+      if (!names.length) return null;
+      const s = select(path, names.includes(value) ? value : names[0], names, set);
+      return row(path, s);
+    }
+    case "apikey":
+      return row(path, el("div", { class: "help", style: "text-align:right" },
+        S.apiKey ? t.keyStored : t.keyMissing, el("br"), t.keyHow + " ", el("code", {}, "wayfinder-cli cloud key")));
+    case "color": {
+      const text = el("input", { type: "text", class: "mono", placeholder: "#ff3d7f", oninput: () => { set(text.value.trim()); picker.value = accentOf(); } });
+      const picker = el("input", { type: "color", oninput: () => { text.value = picker.value; set(picker.value); } });
+      text.value = value || "";
+      picker.value = accentOf();
+      const reset = el("button", { class: "small", onclick: () => { text.value = ""; set(""); picker.value = accentOf(); } }, t.colorDefault);
+      return row(path, el("div", { class: "color" }, picker, text, reset));
+    }
+    case "list":
+      return row(path, list(value || [], set, opts.mono), true);
+    case "models":
+      return row(path, models(), true);
+    case "prefs":
+      return prefs();
+    case "templates":
+      return templates();
+  }
+  return null;
+}
+
+// A list of words: one chip each, and a box to add one.
+function list(items, set, mono) {
+  const chips = el("div", { class: "chips" + (mono ? " mono" : "") });
+  const draw = () => {
+    chips.replaceChildren(...items.map((item, i) =>
+      el("span", { class: "chip", title: item }, el("span", {}, item),
+        el("button", { title: t.remove, onclick: () => { items.splice(i, 1); set(items); draw(); } }, "×"))));
+    if (!items.length) chips.append(el("span", { class: "empty" }, t.none));
+  };
+  const input = el("input", { type: "text", class: mono ? "mono" : "", placeholder: t.typeEnter, spellcheck: "false" });
+  const add = () => {
+    const v = input.value.trim();
+    if (v && !items.includes(v)) { items.push(v); set(items); draw(); }
+    input.value = "";
+    input.focus();
+  };
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); add(); } });
+  draw();
+  return el("div", { style: "display:flex;flex-direction:column;gap:8px" }, chips,
+    el("div", { class: "add" }, input, el("button", { onclick: add }, t.add)));
+}
+
+// The models to choose from, one card each.
+function models() {
+  const all = cur.config.models;
+  const box = el("div", { class: "cards" });
+  const draw = () => {
+    box.replaceChildren();
+    all.forEach((m, i) => {
+      const text = (key, wide) => {
+        const input = el("input", { type: "text", spellcheck: "false", class: key === "name" ? "" : "mono", oninput: () => { m[key] = input.value; changed(); } });
+        input.value = m[key] ?? "";
+        return el("div", { class: wide ? "full" : "" }, el("label", {}, t.m[key]), input);
+      };
+      const price = (key) => {
+        const input = el("input", { type: "number", min: 0, step: 0.01, oninput: () => {
+          const v = parseFloat(input.value);
+          m[key] = Number.isFinite(v) ? v : null;
+          changed();
+        } });
+        input.value = m[key] ?? "";
+        return el("div", {}, el("label", {}, t.m[key]), input);
+      };
+      const claude = Boolean(m.claude);
+      box.append(el("div", { class: "card" },
+        el("div", { class: "head" }, el("b", {}, m.name || t.unnamed),
+          el("button", { class: "small danger", onclick: () => { all.splice(i, 1); changed(); render(); } }, t.remove)),
+        text("name", true),
+        claude ? null : text("model", true),
+        claude ? null : text("mmproj", true),
+        text("claude", true),
+        claude ? price("input_price") : null,
+        claude ? price("output_price") : null,
+        claude ? null : el("div", { class: "full" }, el("label", {}, t.m.extra_args),
+          list(m.extra_args || (m.extra_args = []), (v) => { m.extra_args = v; changed(); }, true))));
+    });
+    box.append(el("div", {}, el("button", { onclick: () => {
+      all.push({ name: "", model: "", mmproj: "", extra_args: [], claude: "", input_price: null, output_price: null });
+      changed();
+      draw();
+    } }, t.modelsAdd)));
+  };
+  draw();
+  return box;
+}
+
+// The preferences: each one can be edited or removed, and one added.
+function prefs() {
+  const box = el("div", { class: "row wide" });
+  const items = cur.prefs;
+  const draw = () => {
+    box.replaceChildren();
+    if (!items.length) box.append(el("div", { class: "empty" }, t.prefsEmpty));
+    items.forEach((p, i) => {
+      const input = el("input", { type: "text", oninput: () => { items[i] = input.value; changed(); } });
+      input.value = p;
+      box.append(el("div", { class: "pref" }, input,
+        el("button", { class: "small", title: t.remove, onclick: () => { items.splice(i, 1); changed(); draw(); } }, "×")));
+    });
+    const input = el("input", { type: "text", placeholder: t.prefsAdd });
+    const add = () => {
+      const v = input.value.trim();
+      if (v) { items.push(v); changed(); draw(); box.querySelector(".add input").focus(); }
+    };
+    input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); add(); } });
+    box.append(el("div", { class: "add" }, input, el("button", { onclick: add }, t.add)));
+    if (items.length) {
+      box.append(el("div", {}, el("button", { class: "small danger", onclick: () => {
+        if (confirm(t.prefsConfirm)) { items.length = 0; changed(); draw(); }
+      } }, t.prefsForget)));
+    }
+  };
+  draw();
+  return el("div", { class: "group" }, box);
+}
+
+// Templates, and the defaults.
+function templates() {
+  const wrap = el("div");
+  const name = el("input", { type: "text", placeholder: t.tplName, maxlength: 40 });
+  const saveAs = async () => {
+    const n = name.value.trim();
+    if (!n) { name.focus(); return; }
+    try {
+      const r = await api("template/save", { name: n, config: cur.config, state: cur.state });
+      S.templates = r.templates;
+      toast(t.tplSaved.replace("{n}", n));
+      render();
+    } catch (e) { toast(e.message, true); }
+  };
+  name.addEventListener("keydown", (e) => { if (e.key === "Enter") saveAs(); });
+  const listed = el("div");
+  if (!S.templates.length) listed.append(el("div", { class: "empty" }, t.tplNone));
+  for (const n of S.templates) {
+    listed.append(el("div", { class: "tpl" }, el("span", {}, n),
+      el("button", { class: "small", onclick: async () => {
+        try { fill(await api("template/load", { name: n }), t.tplLoaded.replace("{n}", n)); }
+        catch (e) { toast(e.message, true); }
+      } }, t.tplLoad),
+      el("button", { class: "small danger", onclick: async () => {
+        if (!confirm(t.tplConfirm.replace("{n}", n))) return;
+        try {
+          const r = await api("template/delete", { name: n });
+          S.templates = r.templates;
+          toast(t.tplDeleted.replace("{n}", n));
+          render();
+        } catch (e) { toast(e.message, true); }
+      } }, t.tplDelete)));
+  }
+  wrap.append(
+    el("div", { class: "group" },
+      el("div", { class: "row wide" }, el("div", { class: "help" }, t.tplHelp),
+        el("div", { class: "add" }, name, el("button", { onclick: saveAs }, t.tplSave))),
+      el("div", { class: "row wide" }, listed)),
+    el("h2", {}, t.defaults),
+    el("div", { class: "group" },
+      el("div", { class: "row wide" }, el("div", { class: "help" }, t.defaultsHelp),
+        el("div", {}, el("button", { onclick: () => fill(JSON.parse(JSON.stringify(S.defaults)), t.defaultsLoaded) }, t.defaults)))));
+  return wrap;
+}
+
+async function save() {
+  if ($("#save").disabled) return;
+  try {
+    const r = await api("save", { config: cur.config, state: cur.state, preferences: cur.prefs, autostart: cur.autostart });
+    await load();
+    toast(r.restart ? t.savedRestart : t.saved);
+  } catch (e) { toast(e.message, true); }
+}
+
+$("#save").addEventListener("click", save);
+$("#discard").addEventListener("click", async () => { await load(); toast(t.discarded); });
+$("#open-config").addEventListener("click", () => api("open", { name: "config" }).catch((e) => toast(e.message, true)));
+document.addEventListener("keydown", (e) => {
+  if (e.ctrlKey && e.key.toLowerCase() === "s") { e.preventDefault(); save(); }
+});
+
+const start = location.hash.slice(1);
+if (SECTIONS.some(([id]) => id === start)) section = start;
+load().catch((e) => {
+  document.body.className = "classic";
+  $("#app").replaceChildren(el("div", { class: "fatal" },
+    el("h1", {}, `${T.es.loadError} · ${T.en.loadError}`), el("pre", {}, e.message),
+    el("p", {}, T.es.fix), el("p", {}, T.en.fix),
+    el("button", { onclick: () => api("open", { name: "config" }) }, "config.toml")));
+});
+</script>
+</body>
+</html>

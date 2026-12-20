@@ -28,6 +28,8 @@ pub mod overlay;
 pub mod preferences;
 pub mod screen;
 pub mod servers;
+pub mod settings;
+pub mod settings_window;
 pub mod speech;
 pub mod strings;
 pub mod teach;

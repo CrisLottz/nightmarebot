@@ -78,6 +78,9 @@ const WM_INTERJECT: u32 = WM_APP + 11;
 const WM_SHIFT_DOWN: u32 = WM_APP + 12;
 /// From the keyboard hook: a held Shift was let go.
 const WM_SHIFT_UP: u32 = WM_APP + 13;
+/// The settings window saved (see `settings_window`); `wparam` is 1 when the caption's look
+/// changed.
+pub const WM_SETTINGS: u32 = WM_APP + 14;
 const SHIFT_TIMER: usize = 2;
 /// Shift down this long, alone: held, not tapped.
 const SHIFT_HOLD_MS: u32 = 450;
@@ -409,6 +412,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 });
             }
         }
+        WM_SETTINGS => on_settings_saved(wparam.0 != 0),
         WM_SHIFT_UP => {
             info!("Shift let go");
             with_app(|app| {
@@ -1156,7 +1160,7 @@ fn show_menu(hwnd: HWND) {
         ID_UNLOAD => {
             with_app(|app| app.jobs.send(Job::Unload));
         }
-        ID_CONFIG => open(&config_path),
+        ID_CONFIG => open_settings(None),
         ID_LOGS => {
             if let Ok(dir) = data_dir() {
                 let logs = dir.join("logs");
@@ -1175,10 +1179,7 @@ fn show_menu(hwnd: HWND) {
                 open(&path);
             }
         }
-        ID_PREFERENCES => match crate::preferences::ensure() {
-            Ok(path) => open(&path),
-            Err(e) => warn!("could not make the preferences file: {e:#}"),
-        },
+        ID_PREFERENCES => open_settings(Some("preferences")),
         ID_FORGET => match crate::preferences::forget() {
             Ok(()) => info!("the preferences were emptied from the menu"),
             Err(e) => warn!("could not empty the preferences: {e:#}"),
@@ -1361,6 +1362,50 @@ fn quit() {
 }
 
 /// "Wayfinder — Ctrl+Alt+Space" and the model in use.
+/// Opens the settings window (`wayfinder.exe --settings`), at `section` when given.
+fn open_settings(section: Option<&str>) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut command = std::process::Command::new(exe);
+    command.arg("--settings");
+    if let Some(section) = section {
+        command.arg(section);
+    }
+    if let Some(path) = with_app(|app| app.config_path.clone()) {
+        command.arg("--config").arg(path);
+    }
+    if let Err(e) = command.spawn() {
+        warn!("could not open the settings window: {e:#}");
+    }
+}
+
+/// The settings window saved. The next request reads the settings again anyway; the icon's
+/// tip, the model and the caption's look change now.
+fn on_settings_saved(caption: bool) {
+    let Some(path) = with_app(|app| app.config_path.clone()) else {
+        return;
+    };
+    let config = Config::load(&path).unwrap_or_default();
+    info!("the settings window saved");
+    with_app(|app| {
+        app.tip = tooltip(&config);
+        modify_icon(app.hwnd, app.icons[phase() as usize], &app.tip);
+        let _ = app.jobs.send(Job::Reload);
+    });
+    if caption {
+        let state = State::load();
+        let ui = strings::interface(&config.ui_language);
+        if let Some(remote) = with_app(|app| app.overlay.clone()).flatten() {
+            let look = overlay::Caption {
+                style: state.caption_style,
+                size: state.caption_size,
+            };
+            remote.caption(look, ui.caption_sample);
+        }
+    }
+}
+
 fn tooltip(config: &Config) -> String {
     let choices = config.model_choices();
     let model = &choices[State::load().model_index(&choices)].name;

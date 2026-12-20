@@ -47,7 +47,7 @@ By default everything runs on your own computer: the speech recognition, the mod
 | "No, I meant…" right after an answer | Asks again without what it got wrong, and learns from your click |
 | "Remember that…", "forget what I told you" | Keeps or drops a preference |
 | "Do it" / "hazlo" after an answer, or **Ctrl+Alt+Shift+Space** | Does what it just showed you, or does the task whatever it sounds like |
-| **The name**, or **tap Shift**, during a task | Listens: "stop" / "para" ends it, anything else is added to the task, which keeps the rest ("que sea Amazon Music en lugar de Apple Music" changes only that) |
+| **The name**, or **tap Shift**, during a task | Listens: "stop" / "para" ends it, anything else is added to the task, which keeps the rest ("mejor en la carpeta Descargas" changes only that) |
 | **The name** while it thinks or says an answer | Cuts it short and listens to a new request |
 | Move the mouse or press a key during a task | Pauses. Call it by name or press the hotkey: "sigue" / "go on" goes on, anything else is a new request in place of the paused task. A pause ends the task after a minute |
 | **Esc** | Stops whatever it is doing, at once |

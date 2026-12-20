@@ -126,6 +126,9 @@ static MOUSE_HOOK: AtomicIsize = AtomicIsize::new(0);
 static GATE_HOOK: AtomicIsize = AtomicIsize::new(0);
 static GATE: AtomicU8 = AtomicU8::new(GATE_OFF);
 static PAUSE_SENT: AtomicBool = AtomicBool::new(false);
+/// The name was heard while a request was being thought about: once it is cut short, a new one
+/// starts, with the sound from the name on.
+static RELISTEN: AtomicBool = AtomicBool::new(false);
 /// Shift is down, alone so far (no other key since it went down), and since when.
 static SHIFT_DOWN: AtomicBool = AtomicBool::new(false);
 static SHIFT_ALONE: AtomicBool = AtomicBool::new(false);
@@ -371,7 +374,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 info!("the user took over: paused");
                 with_app(|app| {
                     app.flags.paused.store(true, Ordering::Relaxed);
-                    app.wake.set_paused(true);
                 });
             }
         }
@@ -381,11 +383,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_INTERJECT => {
             if phase() == Phase::Doing {
                 info!("Shift: listening");
-                with_app(|app| {
-                    app.wake.want_tap();
-                    app.wake.set_paused(false);
-                    app.flags.interject.store(true, Ordering::Relaxed);
-                });
+                talk_during_task();
             } else {
                 info!("Shift: no task is running to talk to");
             }
@@ -405,7 +403,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 info!("Shift held: listening until it is let go");
                 with_app(|app| {
                     app.wake.want_tap();
-                    app.wake.set_paused(false);
                     app.flags.holding.store(true, Ordering::Relaxed);
                     app.flags.interject.store(true, Ordering::Relaxed);
                 });
@@ -475,21 +472,47 @@ fn start_request(mode: Mode) -> bool {
     true
 }
 
-/// A name was heard: the same as the hotkey. When nothing is going on it starts a request;
-/// during a paused task (the only time the name is listened for in one) what is said next is a
-/// new request, or "go on".
+/// A name was heard. When nothing is going on (or an answer is being said) it starts a request.
+/// During a task it is Shift: what is said next goes to the task, which keeps its thread ("que
+/// sea otra en lugar de esa" changes only that); during a pause it is a new request, or "go
+/// on". While it thinks about a request, that one is cut short and it listens again.
 fn on_wake() {
     let heard = match phase() {
         Phase::Idle => start_request(Mode::Teach),
         Phase::Doing => {
-            talk_after_pause();
+            let paused = with_app(|app| app.flags.paused.load(Ordering::Relaxed)).unwrap_or(false);
+            if paused {
+                talk_after_pause();
+            } else {
+                info!("the name during the task: listening");
+                talk_during_task();
+            }
             true
         }
-        Phase::Listening | Phase::Thinking => false,
+        Phase::Thinking => {
+            info!("the name while thinking: that request is cut short, listening again");
+            tts::stop();
+            RELISTEN.store(true, Ordering::Relaxed);
+            with_app(|app| {
+                app.wake.want_tap();
+                app.flags.cancel.store(true, Ordering::Relaxed);
+            });
+            true
+        }
+        Phase::Listening => false,
     };
     if !heard {
         with_app(|app| app.wake.close_tap());
     }
+}
+
+/// Shift, or the name, during a running task: the task listens, and what is said is added to it
+/// ("para" stops it).
+fn talk_during_task() {
+    with_app(|app| {
+        app.wake.want_tap();
+        app.flags.interject.store(true, Ordering::Relaxed);
+    });
 }
 
 /// The name or the hotkey during a paused task: the task listens, and what is said replaces it,
@@ -499,7 +522,6 @@ fn talk_after_pause() {
     remember_origin();
     with_app(|app| {
         app.wake.want_tap();
-        app.wake.set_paused(false);
         app.flags.restart.store(true, Ordering::Relaxed);
         app.flags.interject.store(true, Ordering::Relaxed);
     });
@@ -553,7 +575,6 @@ fn on_hotkey(mode: Mode) {
                 info!("paused by the hotkey");
                 with_app(|app| {
                     app.flags.paused.store(true, Ordering::Relaxed);
-                    app.wake.set_paused(true);
                 });
             }
         }
@@ -770,10 +791,12 @@ fn on_phase() {
     set_hook(phase != Phase::Idle);
     with_app(|app| {
         app.wake.set_busy(phase != Phase::Idle);
-        if phase != Phase::Doing {
-            app.wake.set_paused(false);
-        }
+        app.wake.set_recording(phase == Phase::Listening);
     });
+    if phase == Phase::Idle && RELISTEN.swap(false, Ordering::Relaxed) {
+        start_request(Mode::Teach);
+        return;
+    }
     with_app(|app| {
         let icon = app.icons[phase as usize];
         modify_icon(app.hwnd, icon, &app.tip);

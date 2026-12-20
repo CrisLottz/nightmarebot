@@ -55,6 +55,8 @@ enum DoAs {
 const END_SILENCE: Duration = Duration::from_millis(900);
 /// With no speech at all for this long, there is no request.
 const NO_SPEECH: Duration = Duration::from_secs(6);
+/// The longest a spoken reply's caption waits for its voice.
+const CAPTION_WAIT: Duration = Duration::from_secs(6);
 /// Audio kept before the moment speech was detected, so the first syllable is not cut.
 const LEAD_IN_SECONDS: f32 = 0.3;
 /// How long after an answer "no, …" corrects it.
@@ -741,8 +743,7 @@ impl Assistant {
                 say.forgot.to_string()
             }
         };
-        self.show(Status::Answer, &reply, anchor);
-        self.say(&reply, lang);
+        self.show_and_say(Status::Answer, &reply, &reply, anchor, lang);
         Ok(Outcome::Answered {
             request: request.to_string(),
             language: lang,
@@ -840,9 +841,8 @@ impl Assistant {
                     o.mark(Mark::Area(e.rect), label);
                 }
             }
-            o.status(Status::Answer, &tour.reply, anchor);
         }
-        self.say(&tour.reply, lang);
+        self.show_and_say(Status::Answer, &tour.reply, &tour.reply, anchor, lang);
         Ok(Outcome::Answered {
             request: request.to_string(),
             language: lang,
@@ -956,8 +956,7 @@ impl Assistant {
             words.took.as_millis(),
             words.reply.chars().count()
         );
-        self.show(Status::Answer, &words.reply, anchor);
-        self.say(&words.reply, lang);
+        self.show_and_say(Status::Answer, &words.reply, &words.reply, anchor, lang);
         Ok(Outcome::Answered {
             request: request.to_string(),
             language: lang,
@@ -1027,8 +1026,7 @@ impl Assistant {
                 "text only"
             }
         );
-        self.show(Status::Answer, &words.reply, anchor);
-        self.say(&words.reply, lang);
+        self.show_and_say(Status::Answer, &words.reply, &words.reply, anchor, lang);
         Ok(Outcome::Answered {
             request: request.to_string(),
             language: lang,
@@ -1112,14 +1110,48 @@ impl Assistant {
                 None
             }
         };
-        let say_aloud = |text: &str| self.say(text, lang);
-        // Before a send: the question out loud, then the answer.
-        let ask = |question: &str| -> Option<String> {
-            let url = whisper.as_ref()?;
-            self.say(question, lang);
-            tts::wait_until_said(Duration::from_secs(30));
-            self.interjection(flags, url)
+        let say_aloud = |spoken: &str, shown: &str, anchor: Option<Rect>| {
+            self.show_and_say(Status::Confirm, shown, spoken, anchor, lang)
         };
+        // Before a send: the question out loud, shown when the voice begins; then a tone, and
+        // the microphone opens for the answer. Asked again once when nothing is heard.
+        let ask = |question: &str, anchor: Option<Rect>| -> Option<String> {
+            let url = whisper.as_ref()?;
+            // The short question again is made now, so it is said at once if it is needed.
+            self.prepare(say.not_heard_ask_again, lang);
+            for again in [false, true] {
+                let (spoken, shown) = if again {
+                    (
+                        say.not_heard_ask_again.to_string(),
+                        format!("{} {question}", say.not_heard_ask_again),
+                    )
+                } else {
+                    (question.to_string(), question.to_string())
+                };
+                self.show_and_say(Status::Confirm, &shown, &spoken, anchor, lang);
+                tts::wait_until_said(Duration::from_secs(30));
+                if flags.cancelled() {
+                    return None;
+                }
+                self.turn_to_answer(anchor, say);
+                if let Some(answer) = self.interjection(flags, url) {
+                    // The name said before the answer ("Wayfinder, sí") asked to talk: this was it.
+                    flags.interject.store(false, Ordering::Relaxed);
+                    flags.restart.store(false, Ordering::Relaxed);
+                    return Some(answer);
+                }
+                if flags.cancelled() {
+                    return None;
+                }
+            }
+            None
+        };
+        let ready = |text: &str| self.prepare(text, lang);
+        let wake_name = self
+            .wake
+            .as_ref()
+            .and_then(|_| self.config.wake.words.first())
+            .map(|w| wake::display_name(w));
         let job = Task {
             request: task,
             lang,
@@ -1132,6 +1164,8 @@ impl Assistant {
             ask: Some(&ask),
             teach,
             say_aloud: Some(&say_aloud),
+            ready: Some(&ready),
+            wake_name,
         };
         let config = &self.config;
         let journal = &self.journal;
@@ -1179,14 +1213,8 @@ impl Assistant {
         );
         let anchor = screen::current(&task_window).map(|w| w.rect).or(anchor);
         match &ending {
-            Ending::Done(reply) => {
-                self.show(Status::Answer, reply, anchor);
-                self.say(reply, lang);
-            }
-            Ending::Stopped(why) => {
-                self.show(Status::Error, why, anchor);
-                self.say(why, lang);
-            }
+            Ending::Done(reply) => self.show_and_say(Status::Answer, reply, reply, anchor, lang),
+            Ending::Stopped(why) => self.show_and_say(Status::Error, why, why, anchor, lang),
             Ending::Cancelled | Ending::Replaced(_) => self.hide(),
         }
         if matches!(ending, Ending::Done(_)) && self.config.learn {
@@ -1310,21 +1338,26 @@ impl Assistant {
         if flags.cancelled() {
             return Ok(Outcome::Cancelled);
         }
-        if let Some(o) = &self.overlay {
-            if let Some(mark) = found.mark {
-                // "¿Y ese?" right after an answer in the same window: both rings stay, numbered.
-                match &earlier {
-                    Some((rect, label)) => {
-                        o.clear_marks();
-                        o.mark(Mark::Area(*rect), label);
-                        o.mark(mark, &found.answer.label);
-                    }
-                    None => o.point(mark, &found.answer.label),
+        if let Some(o) = &self.overlay
+            && let Some(mark) = found.mark
+        {
+            // "¿Y ese?" right after an answer in the same window: both rings stay, numbered.
+            match &earlier {
+                Some((rect, label)) => {
+                    o.clear_marks();
+                    o.mark(Mark::Area(*rect), label);
+                    o.mark(mark, &found.answer.label);
                 }
+                None => o.point(mark, &found.answer.label),
             }
-            o.status(Status::Answer, &found.answer.reply, anchor);
         }
-        self.say(&found.answer.reply, lang);
+        self.show_and_say(
+            Status::Answer,
+            &found.answer.reply,
+            &found.answer.reply,
+            anchor,
+            lang,
+        );
         self.last = found.element.clone().map(|element| Last {
             request: request.to_string(),
             lang,
@@ -1563,6 +1596,11 @@ impl Assistant {
 
     /// Says a reply out loud, when answers are spoken.
     fn say(&self, text: &str, lang: Language) {
+        self.say_with(text, lang, None);
+    }
+
+    /// `say`, with something to do the moment the voice begins.
+    fn say_with(&self, text: &str, lang: Language, on_start: Option<tts::OnStart>) {
         if !self.speaks() {
             return;
         }
@@ -1573,7 +1611,58 @@ impl Assistant {
             .map(|k| k.base_url())
             .unwrap_or_default();
         let (settings, voice) = tts::voice_for(lang, &self.config.voice, &State::load());
-        self.speaker.say(text, lang, &settings, voice, kokoro);
+        self.speaker
+            .say(text, lang, &settings, voice, kokoro, on_start);
+    }
+
+    /// Shows `shown` and says `spoken` as one thing: the caption appears the moment the voice
+    /// begins (or after `CAPTION_WAIT`, when the voice is that late or fails). Without a voice
+    /// it appears at once.
+    fn show_and_say(
+        &self,
+        status: Status,
+        shown: &str,
+        spoken: &str,
+        anchor: Option<Rect>,
+        lang: Language,
+    ) {
+        let remote = self.overlay.as_ref().map(|o| o.remote());
+        let (Some(remote), true) = (remote, self.speaks()) else {
+            self.show(status, shown, anchor);
+            self.say(spoken, lang);
+            return;
+        };
+        let shown = shown.to_string();
+        let on_start =
+            tts::OnStart::new(move || remote.status(status, &shown, anchor), CAPTION_WAIT);
+        self.say_with(spoken, lang, Some(on_start));
+    }
+
+    /// Makes the sound of `text` ahead of time, to say it the moment it is needed.
+    fn prepare(&self, text: &str, lang: Language) {
+        if !self.speaks() {
+            return;
+        }
+        let Some(kokoro) = self.servers.kokoro.as_ref().map(|k| k.base_url()) else {
+            return;
+        };
+        let (settings, voice) = tts::voice_for(lang, &self.config.voice, &State::load());
+        self.speaker.prepare(text, lang, &settings, voice, kokoro);
+    }
+
+    /// The moment the user may answer: a short tone, and the caption says so. The listener keeps
+    /// the sound from here on, so a quick answer is not lost.
+    fn turn_to_answer(&self, anchor: Option<Rect>, say: &strings::Strings) {
+        if self.speaks() {
+            tts::play_and_wait(&tts::turn_tone());
+        }
+        if let Some(wake) = &self.wake {
+            wake.want_tap();
+        }
+        self.show(Status::Listening, say.say_yes_or_no, anchor);
+        if let Some(wake) = &self.wake {
+            wake.wait_for_tap(Duration::from_millis(300));
+        }
     }
 
     /// Records until the request is over. `None`: cancelled, or nothing was said. After a heard

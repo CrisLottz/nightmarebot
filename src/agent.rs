@@ -93,7 +93,8 @@ impl Gate for NoGate {
 }
 
 /// Says a question out loud and returns what the user answered.
-pub type Ask<'a> = dyn Fn(&str) -> Option<String> + 'a;
+/// Asks a question out loud, shown where the anchor is, and returns the answer heard.
+pub type Ask<'a> = dyn Fn(&str, Option<Rect>) -> Option<String> + 'a;
 
 pub struct Task<'a> {
     pub request: &'a str,
@@ -113,8 +114,17 @@ pub struct Task<'a> {
     /// The user asked to be taught: each click and key is theirs, pointed at and said first.
     pub teach: bool,
     /// Says a sentence out loud (a lesson's instructions).
-    pub say_aloud: Option<&'a dyn Fn(&str)>,
+    pub say_aloud: Option<&'a SayAloud<'a>>,
+    /// Makes the sound of a question ahead of time (the send it reads back), so it is said the
+    /// moment it is asked.
+    pub ready: Option<&'a dyn Fn(&str)>,
+    /// The first name, as it is shown, when names are on: a send nobody answered says that the
+    /// name and "sí" still send it.
+    pub wake_name: Option<String>,
 }
+
+/// Says the first text and shows the second, together, where the anchor is.
+pub type SayAloud<'a> = dyn Fn(&str, &str, Option<Rect>) + 'a;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ending {
@@ -191,6 +201,8 @@ fn steps_until_the_end(
     let mut queue: std::collections::VecDeque<Step> = std::collections::VecDeque::new();
     // What the task last typed: the message a send sends.
     let mut last_typed: Option<String> = None;
+    // The field the step just before typed into: Enter after typing into a search box searches.
+    let mut typed_into: Option<UiElement> = None;
     let mut notes = task.notes.clone();
     if task.teach {
         notes.push(
@@ -260,9 +272,13 @@ fn steps_until_the_end(
                         Some(window.rect),
                     );
                     notes.push(format!(
-                        "While you worked, the user added (it goes before the original request \
-                         where they differ): {said}"
+                        "While you worked, the user said this. It changes only what it names: \
+                         the rest of the original request still stands, and what is already \
+                         done stays done (do not do it again). Where the two differ, this goes \
+                         first: {said}"
                     ));
+                    // Steps planned before it may be what it changes.
+                    queue.clear();
                 }
                 None => show(Status::Acting, say.heard_nothing, Some(window.rect)),
             }
@@ -328,6 +344,31 @@ fn steps_until_the_end(
                 )?;
                 // A lesson goes one pointer at a time.
                 if !task.teach {
+                    // A send planned: its question is made ahead, while the message is typed.
+                    if let Some(ready) = task.ready
+                        && task.ask.is_some()
+                    {
+                        let planned: Vec<&Step> = std::iter::once(&step).chain(&then).collect();
+                        if let Some(at) = planned.iter().position(|s| is_send_step(s)) {
+                            let typed = planned[..at]
+                                .iter()
+                                .rev()
+                                .find(|s| s.action == "type" || s.action == "keys");
+                            // Enter after typing a search is not a send (see `risky`).
+                            let search = planned[at].action == "press"
+                                && typed.is_some_and(|t| {
+                                    t.action == "type"
+                                        && snapshot.elements.iter().any(|e| {
+                                            t.name.as_deref() == Some(e.name.as_str())
+                                                && is_search_field(e.kind, &e.name)
+                                        })
+                                });
+                            let message = typed.map(|s| s.text.clone()).or(last_typed.clone());
+                            if !search {
+                                ready(&send_question(say, &planned[at].reply, message.as_deref()));
+                            }
+                        }
+                    }
                     queue.extend(then);
                 }
                 step
@@ -402,27 +443,20 @@ fn steps_until_the_end(
         // A message or a form to send: it is read back and the user answers by voice. Other
         // risky steps, and a send nobody answered, are left to the user's own click or key.
         let mut said_yes = false;
+        // A send asked about by voice that nobody answered: a word after Shift still answers it.
+        let mut unanswered_send = false;
         if !task.teach
-            && risky(&planned).is_some()
+            && risky(&planned, typed_into.as_ref()).is_some()
             && is_send(&planned)
             && let Some(ask) = task.ask
         {
-            let what = step.reply.trim().trim_end_matches(['.', '…', ' ']);
             let message = last_typed
                 .clone()
-                .or_else(|| snapshot.values.last().map(|(_, v)| v.clone()))
-                .filter(|m| !m.trim().is_empty());
-            let question = match &message {
-                Some(m) => say
-                    .send_question
-                    .replace("{what}", what)
-                    .replace("{message}", &short(m.trim(), 300)),
-                None => say.send_question_bare.replace("{what}", what),
-            };
-            show(Status::Confirm, &question, anchor);
+                .or_else(|| snapshot.values.last().map(|(_, v)| v.clone()));
+            let question = send_question(say, &step.reply, message.as_deref());
             // What is sent and to whom stay out of the log.
             info!("asking by voice before a send: {line}");
-            let answer = ask(&question);
+            let answer = ask(&question, anchor);
             if flags.cancel.load(Ordering::Relaxed) {
                 return Ok(Ending::Cancelled);
             }
@@ -446,7 +480,10 @@ fn steps_until_the_end(
                     queue.clear();
                     continue;
                 }
-                None => info!("no answer heard: the send is left to the user"),
+                None => {
+                    info!("no answer heard: the send is left to the user");
+                    unanswered_send = true;
+                }
             }
         }
         let lesson = if task.teach {
@@ -454,7 +491,8 @@ fn steps_until_the_end(
         } else {
             None
         };
-        let left_to_user = lesson.or_else(|| risky(&planned).filter(|_| !said_yes));
+        let left_to_user =
+            lesson.or_else(|| risky(&planned, typed_into.as_ref()).filter(|_| !said_yes));
         let by_user = if let Some((rect, key)) = left_to_user {
             if lesson.is_some() {
                 let turn = match key {
@@ -462,11 +500,20 @@ fn steps_until_the_end(
                     None => say.teach_click.to_string(),
                 };
                 let instruction = step.reply.trim();
-                show(Status::Confirm, &format!("{instruction} — {turn}"), anchor);
-                if let Some(say_aloud) = task.say_aloud {
-                    say_aloud(instruction);
+                let shown = format!("{instruction} — {turn}");
+                match task.say_aloud {
+                    // Shown when the voice begins, so the two come together.
+                    Some(say_aloud) => say_aloud(instruction, &shown, anchor),
+                    None => show(Status::Confirm, &shown, anchor),
                 }
                 info!("lesson: left to the user: {line}");
+            } else if unanswered_send {
+                let waits = match &task.wake_name {
+                    Some(name) => say.send_waits.replace("{name}", name),
+                    None => say.send_waits_shift.to_string(),
+                };
+                show(Status::Confirm, &waits, anchor);
+                info!("risky step left to the user: {line}");
             } else {
                 let what = match key {
                     Some(_) => say.your_turn_key.replace("{key}", &step.text),
@@ -476,7 +523,41 @@ fn steps_until_the_end(
                 info!("risky step left to the user: {line}");
             }
             match gate.confirm(flags, rect, key) {
-                Confirmation::Done => {}
+                Confirmation::Done => true,
+                // Shift after a send question nobody answered: "sí" sends it, "no" stops.
+                // Shift, or the name, after a send question nobody answered: "sí" sends it.
+                Confirmation::Talk if unanswered_send && task.hear.is_some() => {
+                    flags.interject.store(false, Ordering::Relaxed);
+                    flags.restart.store(false, Ordering::Relaxed);
+                    show(Status::Listening, say.say_yes_or_no, anchor);
+                    let said = task.hear.and_then(|hear| hear());
+                    match said.as_deref().map(intent::yes_or_no) {
+                        Some(Some(true)) => {
+                            info!("the user said yes, the second time");
+                            show(Status::Acting, &progress, anchor);
+                            if let Err(e) = carry_out(&planned, &window) {
+                                return Ok(Ending::Stopped(format!("{e:#}")));
+                            }
+                            false
+                        }
+                        Some(Some(false)) => {
+                            info!("the user said no, the second time");
+                            return Ok(Ending::Stopped(say.not_sent.into()));
+                        }
+                        Some(None) => {
+                            info!("the user answered with more to the task, the second time");
+                            if let Some(said) = said {
+                                notes.push(format!(
+                                    "Asked whether to send, the user said (it goes before the \
+                                     original request where they differ): {said}"
+                                ));
+                            }
+                            queue.clear();
+                            continue;
+                        }
+                        None => continue,
+                    }
+                }
                 // They want to talk first: hear them, then plan again.
                 Confirmation::Talk => continue,
                 _ if flags.cancel.load(Ordering::Relaxed) => return Ok(Ending::Cancelled),
@@ -491,7 +572,6 @@ fn steps_until_the_end(
                 }
                 Confirmation::No => return Ok(Ending::Stopped(say.not_confirmed.into())),
             }
-            true
         } else {
             show(Status::Acting, &progress, anchor);
             if overlay.is_some() && planned.target().is_some() {
@@ -520,6 +600,12 @@ fn steps_until_the_end(
                 return Ok(Ending::Stopped(format!("{e:#}")));
             }
             false
+        };
+        typed_into = match &planned {
+            Planned::Use {
+                action, element, ..
+            } if action == "type" => Some(element.clone()),
+            _ => None,
         };
         match &planned {
             Planned::Use { action, text, .. } if action == "type" => {
@@ -928,11 +1014,19 @@ fn as_listed(text: &str) -> Option<(Option<&str>, &str)> {
 
 /// Whether a step is left to the user, and what confirms it: a click on the control, or the key.
 #[allow(clippy::type_complexity)]
-fn risky(planned: &Planned) -> Option<(Option<Rect>, Option<u16>)> {
+fn risky(planned: &Planned, typed_into: Option<&UiElement>) -> Option<(Option<Rect>, Option<u16>)> {
     match planned {
         Planned::Use {
             action, element, ..
         } if action == "click" && is_risky_name(&element.name) => Some((Some(element.rect), None)),
+        // Enter right after typing into a search box runs the search: nothing is sent.
+        Planned::Press { shortcut, .. }
+            if shortcut.key == VK_RETURN
+                && shortcut.modifiers.is_empty()
+                && typed_into.is_some_and(|f| is_search_field(f.kind, &f.name)) =>
+        {
+            None
+        }
         // Delete in a text box or a document deletes text, which Ctrl+Z brings back.
         Planned::Press { shortcut, .. }
             if is_risky_shortcut(shortcut)
@@ -942,6 +1036,13 @@ fn risky(planned: &Planned) -> Option<(Option<Rect>, Option<u16>)> {
         }
         _ => None,
     }
+}
+
+/// A search box: a combo box (a search with suggestions), or a field whose name says it searches.
+fn is_search_field(kind: &str, name: &str) -> bool {
+    const SEARCH: &[&str] = &["search", "busca", "busqueda", "find", "filter", "filtra"];
+    let name = apps::plain(name);
+    kind == "combobox" || SEARCH.iter().any(|w| name.contains(w))
 }
 
 /// In a lesson, a step the user does: a click (on the control pointed at) or a key.
@@ -990,6 +1091,26 @@ fn is_title_bar_control(e: &UiElement, window_top: i32) -> bool {
 
 /// Whether a risky step sends something: a Send / Enviar button, or Enter.
 fn is_send(planned: &Planned) -> bool {
+    match planned {
+        Planned::Use {
+            action, element, ..
+        } if action == "click" => sends(&element.name),
+        Planned::Press { shortcut, .. } => shortcut.key == VK_RETURN,
+        _ => false,
+    }
+}
+
+/// `is_send`, for a step as the model planned it (before it is checked against the window).
+fn is_send_step(step: &Step) -> bool {
+    match step.action.as_str() {
+        "click" => step.name.as_deref().is_some_and(sends),
+        "press" => step.text.trim().eq_ignore_ascii_case("enter"),
+        _ => false,
+    }
+}
+
+/// Whether a control's name says it sends.
+fn sends(name: &str) -> bool {
     const SEND: &[&str] = &[
         "send",
         "enviar",
@@ -1002,14 +1123,21 @@ fn is_send(planned: &Planned) -> bool {
         "publicar",
         "submit",
     ];
-    match planned {
-        Planned::Use {
-            action, element, ..
-        } if action == "click" => apps::plain(&element.name)
-            .split_whitespace()
-            .any(|w| SEND.contains(&w)),
-        Planned::Press { shortcut, .. } => shortcut.key == VK_RETURN,
-        _ => false,
+    apps::plain(name)
+        .split_whitespace()
+        .any(|w| SEND.contains(&w))
+}
+
+/// The question read back before a send: what is done (the model's words, which say who it goes
+/// to) and the message, once (not again when those words already hold it).
+fn send_question(say: &Strings, what: &str, message: Option<&str>) -> String {
+    let what = what.trim().trim_end_matches(['.', '…', ' ']);
+    match message.map(str::trim).filter(|m| !m.is_empty()) {
+        Some(m) if !apps::plain(what).contains(&apps::plain(m)) => say
+            .send_question
+            .replace("{what}", what)
+            .replace("{message}", &short(m, 300)),
+        _ => say.send_question_bare.replace("{what}", what),
     }
 }
 
@@ -1657,6 +1785,37 @@ mod tests {
     }
 
     #[test]
+    fn a_send_question_says_the_message_once() {
+        let say = crate::strings::for_language(Language::Spanish);
+        assert_eq!(
+            send_question(say, "Lo envío al grupo de notas.", Some(" hola ")),
+            "Lo envío al grupo de notas: «hola». ¿Lo envío?"
+        );
+        // The model's words already hold the message: it is not said twice.
+        assert_eq!(
+            send_question(say, "Escribo «hola» en el grupo y lo envío", Some("hola")),
+            "Escribo «hola» en el grupo y lo envío. ¿Lo envío?"
+        );
+        assert_eq!(
+            send_question(say, "Envío el formulario…", None),
+            "Envío el formulario. ¿Lo envío?"
+        );
+        assert_eq!(
+            send_question(say, "Envío el formulario", Some("  ")),
+            "Envío el formulario. ¿Lo envío?"
+        );
+    }
+
+    #[test]
+    fn a_planned_send_is_known_before_it_is_checked() {
+        assert!(is_send_step(&step("click", Some(3), "")));
+        assert!(is_send_step(&step("press", None, "Enter")));
+        assert!(!is_send_step(&step("press", None, "Ctrl+A")));
+        assert!(!is_send_step(&step("click", Some(2), "")));
+        assert!(!is_send_step(&step("type", Some(3), "send")));
+    }
+
+    #[test]
     fn keys_never_hold_enter() {
         let keys = |text: &str| Step {
             action: "keys".into(),
@@ -1930,12 +2089,54 @@ mod tests {
     }
 
     #[test]
+    fn enter_after_typing_a_search_is_not_a_send() {
+        let list = vec![
+            element(1, "combobox", "What do you want to play?"),
+            element(2, "edit", "Search or start a new chat"),
+            element(3, "edit", "Type a message"),
+        ];
+        let enter = plan(&step("press", None, "Enter"), &list, &[]).unwrap();
+        assert!(risky(&enter, Some(&list[0])).is_none());
+        assert!(risky(&enter, Some(&list[1])).is_none());
+        assert!(risky(&enter, Some(&list[2])).is_some());
+        assert!(risky(&enter, None).is_some());
+        let ctrl_enter = plan(&step("press", None, "ctrl+enter"), &list, &[]).unwrap();
+        assert!(risky(&ctrl_enter, Some(&list[1])).is_some());
+        assert!(is_search_field("document", "Buscar en el correo"));
+        assert!(!is_search_field("edit", "Asunto"));
+    }
+
+    #[test]
     fn enter_and_risky_clicks_are_left_to_the_user() {
         let list = vec![element(3, "button", "Send"), element(1, "button", "Seven")];
-        assert!(risky(&plan(&step("click", Some(3), ""), &list, &[]).unwrap()).is_some());
-        assert!(risky(&plan(&step("click", Some(1), ""), &list, &[]).unwrap()).is_none());
-        assert!(risky(&plan(&step("press", None, "Enter"), &list, &[]).unwrap()).is_some());
-        assert!(risky(&plan(&step("press", None, "Tab"), &list, &[]).unwrap()).is_none());
+        assert!(
+            risky(
+                &plan(&step("click", Some(3), ""), &list, &[]).unwrap(),
+                None
+            )
+            .is_some()
+        );
+        assert!(
+            risky(
+                &plan(&step("click", Some(1), ""), &list, &[]).unwrap(),
+                None
+            )
+            .is_none()
+        );
+        assert!(
+            risky(
+                &plan(&step("press", None, "Enter"), &list, &[]).unwrap(),
+                None
+            )
+            .is_some()
+        );
+        assert!(
+            risky(
+                &plan(&step("press", None, "Tab"), &list, &[]).unwrap(),
+                None
+            )
+            .is_none()
+        );
         for key in [
             "ctrl+enter",
             "Delete",
@@ -1946,7 +2147,7 @@ mod tests {
             "ctrl+d",
         ] {
             assert!(
-                risky(&plan(&step("press", None, key), &list, &[]).unwrap()).is_some(),
+                risky(&plan(&step("press", None, key), &list, &[]).unwrap(), None).is_some(),
                 "{key}"
             );
         }
@@ -1959,13 +2160,25 @@ mod tests {
             "ctrl+l",
         ] {
             assert!(
-                risky(&plan(&step("press", None, key), &list, &[]).unwrap()).is_none(),
+                risky(&plan(&step("press", None, key), &list, &[]).unwrap(), None).is_none(),
                 "{key}"
             );
         }
-        assert!(risky(&plan(&step("open", None, "Notepad"), &list, &[]).unwrap()).is_none());
+        assert!(
+            risky(
+                &plan(&step("open", None, "Notepad"), &list, &[]).unwrap(),
+                None
+            )
+            .is_none()
+        );
         // Typing is not risky by itself: it can be undone; sending it is the risky step.
-        assert!(risky(&plan(&step("type", Some(3), "hola"), &list, &[]).unwrap()).is_none());
+        assert!(
+            risky(
+                &plan(&step("type", Some(3), "hola"), &list, &[]).unwrap(),
+                None
+            )
+            .is_none()
+        );
     }
 
     #[test]

@@ -23,9 +23,9 @@
 //! while it plays, so the voice starts after one sentence's wait instead of the whole reply's.
 
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -68,6 +68,83 @@ static ASKED: AtomicU64 = AtomicU64::new(0);
 static FINISHED: AtomicU64 = AtomicU64::new(0);
 /// When the last sound played ends.
 static SOUND_ENDS: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Sounds made ahead of time, for a reply known before it is said: (voice, text, WAV).
+static READY: Mutex<Vec<(String, String, Vec<u8>)>> = Mutex::new(Vec::new());
+/// Sounds being made ahead of time now: (voice, text).
+static MAKING: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+/// The most sounds kept ready.
+const READY_MAX: usize = 4;
+
+/// The sound of `text` made ahead of time, if it was; one still being made is waited for, since
+/// it is further along than a new one would be.
+fn take_ready(voice: &str, text: &str) -> Option<Vec<u8>> {
+    let making = || {
+        MAKING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|(v, t)| v == voice && t == text)
+    };
+    let started = Instant::now();
+    while making() && started.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut ready = READY.lock().unwrap_or_else(|e| e.into_inner());
+    let at = ready.iter().position(|(v, t, _)| v == voice && t == text)?;
+    Some(ready.remove(at).2)
+}
+
+/// What to do the moment a reply begins to sound (show its caption, so the words on screen and
+/// the voice come together). Done once: when the voice begins, at once when there is nothing to
+/// say or the voice fails, or after a limit when the voice is late; never when the reply is cut
+/// or replaced before it sounds.
+#[derive(Clone)]
+pub struct OnStart(Arc<Mutex<Option<Then>>>);
+
+type Then = Box<dyn FnOnce() + Send>;
+
+impl OnStart {
+    pub fn new(then: impl FnOnce() + Send + 'static, limit: Duration) -> Self {
+        let me = Self(Arc::new(Mutex::new(Some(Box::new(then)))));
+        let late = me.clone();
+        let _ = std::thread::Builder::new()
+            .name("caption".into())
+            .spawn(move || {
+                std::thread::sleep(limit);
+                late.run();
+            });
+        me
+    }
+
+    fn run(&self) {
+        let then = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(then) = then {
+            then();
+        }
+    }
+
+    fn cancel(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+}
+
+/// The tone that says "your turn to speak": two short rising notes, soft.
+pub fn turn_tone() -> Vec<u8> {
+    const RATE: u32 = 24_000;
+    let mut pcm = Vec::new();
+    for (hz, ms) in [(660.0_f32, 70), (990.0_f32, 110)] {
+        let n = (RATE as usize * ms) / 1000;
+        let fade = (RATE as usize * 8) / 1000;
+        for i in 0..n {
+            let edge = (i.min(n - 1 - i) as f32 / fade as f32).min(1.0);
+            let t = i as f32 / RATE as f32;
+            let sample = (2.0 * std::f32::consts::PI * hz * t).sin() * 0.22 * edge;
+            pcm.push((sample * f32::from(i16::MAX)) as i16);
+        }
+    }
+    pcm_wav(&pcm, RATE, 1)
+}
 
 /// Waits until every reply asked for has been said (at most `limit`): before listening for an
 /// answer, so the microphone does not hear the question.
@@ -453,6 +530,7 @@ enum Say {
         stops: u64,
         /// Its number among the replies asked for (`ASKED`).
         id: u64,
+        on_start: Option<OnStart>,
     },
 }
 
@@ -476,8 +554,9 @@ impl Speaker {
         Self { tx }
     }
 
-    /// Says `text` once it is made, unless a newer reply comes first.
-    pub fn say(
+    /// Makes the sound of `text` now, to say it later without waiting for the voice (a question
+    /// about to be asked). Only its first part: the rest is made while the first plays.
+    pub fn prepare(
         &self,
         text: &str,
         lang: Language,
@@ -486,7 +565,56 @@ impl Speaker {
         kokoro_url: String,
     ) {
         let text = speakable(text);
+        if text.is_empty() || !settings.engine.eq_ignore_ascii_case("kokoro") {
+            return; // Windows' voices take a few milliseconds anyway
+        }
+        let settings = settings.clone();
+        let Some(first) = parts_for(&text, &voice).into_iter().next() else {
+            return;
+        };
+        let key = (voice.clone(), first.clone());
+        MAKING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(key.clone());
+        let _ = std::thread::Builder::new()
+            .name("voice ahead".into())
+            .spawn(move || {
+                let made = kokoro_wav(&kokoro_url, &first, lang, &voice, settings.speed);
+                {
+                    let mut ready = READY.lock().unwrap_or_else(|e| e.into_inner());
+                    match made {
+                        Ok(wav) => {
+                            if ready.len() >= READY_MAX {
+                                ready.remove(0);
+                            }
+                            ready.push((voice, first, wav));
+                        }
+                        Err(e) => warn!("could not make a reply ahead of time: {e:#}"),
+                    }
+                }
+                let mut making = MAKING.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(at) = making.iter().position(|k| *k == key) {
+                    making.remove(at);
+                }
+            });
+    }
+
+    /// Says `text` once it is made, unless a newer reply comes first.
+    pub fn say(
+        &self,
+        text: &str,
+        lang: Language,
+        settings: &VoiceConfig,
+        voice: String,
+        kokoro_url: String,
+        on_start: Option<OnStart>,
+    ) {
+        let text = speakable(text);
         if text.is_empty() {
+            if let Some(on_start) = on_start {
+                on_start.run();
+            }
             return;
         }
         let _ = self.tx.send(Say::Text {
@@ -497,6 +625,7 @@ impl Speaker {
             kokoro_url,
             stops: STOPS.load(Ordering::SeqCst),
             id: ASKED.fetch_add(1, Ordering::SeqCst) + 1,
+            on_start,
         });
     }
 }
@@ -517,6 +646,10 @@ fn speak_replies(rx: Receiver<Say>) {
         };
         // Only the latest reply is worth saying.
         while let Ok(newer) = rx.try_recv() {
+            let Say::Text { on_start, .. } = &next;
+            if let Some(on_start) = on_start {
+                on_start.cancel();
+            }
             next = newer;
         }
         let Say::Text {
@@ -527,15 +660,22 @@ fn speak_replies(rx: Receiver<Say>) {
             kokoro_url,
             stops,
             id,
+            on_start,
         } = next;
         let voice = voice.as_str();
         let stopped = || STOPS.load(Ordering::SeqCst) != stops;
         if stopped() {
+            if let Some(on_start) = &on_start {
+                on_start.cancel();
+            }
             FINISHED.fetch_max(id, Ordering::SeqCst);
             continue;
         }
         let kokoro = settings.engine.eq_ignore_ascii_case("kokoro");
         let make = |part: &str| {
+            if let Some(wav) = take_ready(voice, part) {
+                return Ok(Some(wav));
+            }
             if kokoro {
                 kokoro_wav(&kokoro_url, part, lang, voice, settings.speed).map(Some)
             } else {
@@ -544,7 +684,7 @@ fn speak_replies(rx: Receiver<Say>) {
         };
         // Windows' voices take a few milliseconds for any length: one part is enough.
         let parts = if kokoro {
-            parts(&text)
+            parts_for(&text, voice)
         } else {
             vec![text.clone()]
         };
@@ -555,6 +695,9 @@ fn speak_replies(rx: Receiver<Say>) {
             let wav = match result {
                 Ok(Some(wav)) => wav,
                 Ok(None) => {
+                    if let Some(on_start) = &on_start {
+                        on_start.run();
+                    }
                     if !warned {
                         warn!(
                             "Windows has no {lang:?} voice to say the reply with: add one in \
@@ -566,10 +709,16 @@ fn speak_replies(rx: Receiver<Say>) {
                 }
                 Err(e) => {
                     warn!("could not say the reply: {e:#}");
+                    if let Some(on_start) = &on_start {
+                        on_start.run();
+                    }
                     break;
                 }
             };
             if stopped() {
+                if let Some(on_start) = &on_start {
+                    on_start.cancel();
+                }
                 break;
             }
             if index == 0 {
@@ -583,6 +732,11 @@ fn speak_replies(rx: Receiver<Say>) {
             let ends = Instant::now() + wav_length(&wav) + Duration::from_millis(80);
             *SOUND_ENDS.lock().unwrap_or_else(|e| e.into_inner()) = Some(ends);
             play(wav);
+            if index == 0
+                && let Some(on_start) = &on_start
+            {
+                on_start.run();
+            }
             index += 1;
             let Some(part) = parts.get(index) else {
                 break;
@@ -611,6 +765,17 @@ fn speak_replies(rx: Receiver<Say>) {
             }
         }
         FINISHED.fetch_max(id, Ordering::SeqCst);
+    }
+}
+
+/// The parts a voice says `text` in. An online voice takes about the same time for any length
+/// (most of it is the trip to the service), so it says it in one part; Kokoro takes time in
+/// proportion to the text, so it says it sentence by sentence.
+fn parts_for(text: &str, voice: &str) -> Vec<String> {
+    if voice.starts_with("edge:") {
+        vec![text.to_string()]
+    } else {
+        parts(text)
     }
 }
 
@@ -820,6 +985,45 @@ mod tests {
         );
         assert!(parts("").is_empty());
         assert_eq!(parts("Hola"), ["Hola"]);
+    }
+
+    #[test]
+    fn a_caption_hook_runs_once_late_or_never_after_a_cancel() {
+        use std::sync::atomic::AtomicUsize;
+        let runs = Arc::new(AtomicUsize::new(0));
+        let hook = |limit| {
+            let runs = runs.clone();
+            OnStart::new(
+                move || {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                },
+                limit,
+            )
+        };
+        let on_time = hook(Duration::from_millis(40));
+        on_time.run();
+        on_time.run();
+        let cut = hook(Duration::from_millis(40));
+        cut.cancel();
+        let _late = hook(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(200));
+        // Once when the voice began, once late, never when cut.
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn the_turn_tone_is_short() {
+        let tone = turn_tone();
+        assert_eq!(&tone[..4], b"RIFF");
+        let length = wav_length(&tone);
+        assert!(length >= Duration::from_millis(150) && length <= Duration::from_millis(250));
+    }
+
+    #[test]
+    fn an_online_voice_says_a_reply_in_one_part() {
+        let text = "Escribo hola en el grupo. Lo envío ahora. ¿Lo envío?";
+        assert_eq!(parts_for(text, "edge:es-MX-DaliaNeural"), [text]);
+        assert!(parts_for(text, "ef_dora").len() > 1);
     }
 
     #[test]

@@ -90,6 +90,12 @@ pub struct Image {
     pub rgb: Vec<u8>,
 }
 
+/// What the screen shows in `rect` (physical pixels): whatever is on top there, except
+/// Wayfinder's own overlay, whose windows are excluded from capture.
+pub fn screen_area(rect: Rect) -> Result<Image> {
+    capture(rect)
+}
+
 /// Copies a rectangle of the screen, in physical pixels: whatever is on top there.
 fn capture(rect: Rect) -> Result<Image> {
     if rect.is_empty() {

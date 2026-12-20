@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use log::info;
 use serde::Deserialize;
+use tiny_skia::Pixmap;
 use wayfinder::brain::{Brain, Language, guess_language};
-use wayfinder::config::{self, Config};
+use wayfinder::config::{self, CaptionSize, CaptionStyle, Config};
 use wayfinder::lessons::Lessons;
 use wayfinder::overlay::{self, Mark, Overlay};
 use wayfinder::servers::{Server, Servers};
@@ -30,6 +31,12 @@ Usage:
   wayfinder-cli uia                     list the foreground window's accessibility elements
   wayfinder-cli windows                 list the open windows a task can switch to, front first
   wayfinder-cli snap <file.png>         save a screenshot of the foreground window
+  wayfinder-cli caption \"<text>\" --out <file.png>
+                                        draw the caption over a picture, without the overlay:
+                                        --style classic|glass, --size small|medium|large|huge,
+                                        --status answer|thinking|listening|acting|error,
+                                        --background <file.png> (a made-up desktop otherwise),
+                                        --scale <monitor scaling, 1.0 = 100%>
   wayfinder-cli mics                    list the microphones (for `microphone` in the settings)
   wayfinder-cli lessons                 list what Wayfinder learned from your clicks and corrections
   wayfinder-cli forget                  delete everything it learned
@@ -144,6 +151,7 @@ fn run(raw: Vec<String>) -> Result<()> {
     };
     match args.command.as_str() {
         "uia" => cmd_uia(&target(&args)?),
+        "caption" => cmd_caption(&args, &config_path),
         "windows" => {
             for w in wayfinder::uia::open_windows(30) {
                 println!("{:>10}  {}  \"{}\"", w.hwnd, w.app, w.title);
@@ -329,6 +337,142 @@ fn target(args: &Args) -> Result<uia::ForegroundWindow> {
     }
 }
 
+/// Draws the caption over a picture as the overlay would draw it on screen, without drawing
+/// anything on screen: to try a style and a size, and for pictures of it.
+fn cmd_caption(args: &Args, config_path: &std::path::Path) -> Result<()> {
+    let out = args
+        .out
+        .as_ref()
+        .context("caption needs --out <file.png>")?;
+    let mut rest = args.positional.clone();
+    let style = match take_option(&mut rest, "--style").as_deref() {
+        None | Some("glass") => CaptionStyle::Glass,
+        Some("classic") => CaptionStyle::Classic,
+        Some(other) => bail!("--style is classic or glass, not {other:?}"),
+    };
+    let size = match take_option(&mut rest, "--size").as_deref() {
+        Some("small") => CaptionSize::Small,
+        None | Some("medium") => CaptionSize::Medium,
+        Some("large") => CaptionSize::Large,
+        Some("huge") => CaptionSize::Huge,
+        Some(other) => bail!("--size is small, medium, large or huge, not {other:?}"),
+    };
+    let status = match take_option(&mut rest, "--status").as_deref() {
+        None | Some("answer") => overlay::Status::Answer,
+        Some("thinking") => overlay::Status::Thinking,
+        Some("listening") => overlay::Status::Listening,
+        Some("acting") => overlay::Status::Acting,
+        Some("error") => overlay::Status::Error,
+        Some(other) => {
+            bail!("--status is answer, thinking, listening, acting or error, not {other:?}")
+        }
+    };
+    let scale: f32 = match take_option(&mut rest, "--scale") {
+        Some(s) => s.parse().context("--scale is a number, 1.0 for 100%")?,
+        None => 1.0,
+    };
+    let background = match take_option(&mut rest, "--background") {
+        Some(path) => Pixmap::load_png(&path).with_context(|| format!("could not read {path}"))?,
+        None => made_up_desktop(1280, 720).context("could not draw the made-up desktop")?,
+    };
+    let text = rest.join(" ");
+    if text.trim().is_empty() {
+        bail!("caption needs the text to show");
+    }
+    let accent = Config::load(config_path)
+        .ok()
+        .and_then(|c| overlay::parse_color(&c.accent));
+    let caption = overlay::Caption { style, size };
+    let picture = overlay::render_caption(caption, status, &text, accent, background, scale)
+        .context("could not draw the caption")?;
+    picture.save_png(out)?;
+    println!("saved {}", out.display());
+    Ok(())
+}
+
+/// Takes `--name value` out of `rest`, if it is there.
+fn take_option(rest: &mut Vec<String>, name: &str) -> Option<String> {
+    let i = rest.iter().position(|a| a == name)?;
+    rest.remove(i);
+    (i < rest.len()).then(|| rest.remove(i))
+}
+
+/// A desktop that does not exist, for pictures of the caption: a coloured wallpaper with soft
+/// spots of light, and a light window over part of it, so the glass shows over dark and light.
+fn made_up_desktop(w: u32, h: u32) -> Option<Pixmap> {
+    use tiny_skia::{
+        Color, FillRule, GradientStop, LinearGradient, Paint, PathBuilder, Point, RadialGradient,
+        Shader, SpreadMode, Transform,
+    };
+    let (wf, hf) = (w as f32, h as f32);
+    let mut pixmap = Pixmap::new(w, h)?;
+    let paint = |shader: Shader<'static>| Paint {
+        shader,
+        anti_alias: true,
+        ..Default::default()
+    };
+    let wallpaper = LinearGradient::new(
+        Point::from_xy(0.0, 0.0),
+        Point::from_xy(wf, hf),
+        vec![
+            GradientStop::new(0.0, Color::from_rgba8(34, 22, 78, 255)),
+            GradientStop::new(0.55, Color::from_rgba8(14, 88, 116, 255)),
+            GradientStop::new(1.0, Color::from_rgba8(232, 118, 86, 255)),
+        ],
+        SpreadMode::Pad,
+        Transform::identity(),
+    )?;
+    pixmap.fill_rect(
+        tiny_skia::Rect::from_xywh(0.0, 0.0, wf, hf)?,
+        &paint(wallpaper),
+        Transform::identity(),
+        None,
+    );
+    for (x, y, r, [cr, cg, cb]) in [
+        (0.18, 0.78, 0.30, [255u8, 61, 127]),
+        (0.86, 0.22, 0.26, [80, 200, 255]),
+        (0.62, 0.95, 0.22, [255, 196, 64]),
+    ] {
+        let (cx, cy, radius) = (x * wf, y * hf, r * wf);
+        let glow = RadialGradient::new(
+            Point::from_xy(cx, cy),
+            0.0,
+            Point::from_xy(cx, cy),
+            radius,
+            vec![
+                GradientStop::new(0.0, Color::from_rgba8(cr, cg, cb, 200)),
+                GradientStop::new(1.0, Color::from_rgba8(cr, cg, cb, 0)),
+            ],
+            SpreadMode::Pad,
+            Transform::identity(),
+        )?;
+        let circle = PathBuilder::from_circle(cx, cy, radius)?;
+        pixmap.fill_path(
+            &circle,
+            &paint(glow),
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+    let solid = |r, g, b| paint(Shader::SolidColor(Color::from_rgba8(r, g, b, 255)));
+    let (left, top, width, height) = (wf * 0.22, hf * 0.12, wf * 0.56, hf * 0.66);
+    let window = tiny_skia::Rect::from_xywh(left, top, width, height)?;
+    pixmap.fill_rect(window, &solid(246, 246, 250), Transform::identity(), None);
+    let title = tiny_skia::Rect::from_xywh(left, top, width, hf * 0.06)?;
+    pixmap.fill_rect(title, &solid(226, 228, 236), Transform::identity(), None);
+    for (i, length) in [0.8, 0.65, 0.72, 0.5, 0.78, 0.6, 0.4].iter().enumerate() {
+        let line = tiny_skia::Rect::from_xywh(
+            left + width * 0.06,
+            top + hf * 0.11 + i as f32 * hf * 0.07,
+            width * 0.88 * length,
+            hf * 0.022,
+        )?;
+        pixmap.fill_rect(line, &solid(196, 200, 212), Transform::identity(), None);
+    }
+    Some(pixmap)
+}
+
 fn cmd_uia(window: &uia::ForegroundWindow) -> Result<()> {
     let snapshot = uia::snapshot(window.clone(), teach::MAX_ELEMENTS)?;
     println!(
@@ -375,10 +519,15 @@ fn cmd_servers(config: &Config) -> Result<()> {
 fn assistant(config_path: PathBuf, args: &Args) -> Result<Assistant> {
     let config = Config::load(&config_path)?;
     let overlay = if args.overlay {
+        let state = config::State::load();
         Some(Overlay::start(overlay::Options {
             point_seconds: config.point_seconds,
             visible_to_capture: args.visible_to_capture,
             accent: overlay::parse_color(&config.accent),
+            caption: overlay::Caption {
+                style: state.caption_style,
+                size: state.caption_size,
+            },
         })?)
     } else {
         None

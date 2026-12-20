@@ -70,7 +70,7 @@ The icon's menu:
 - **Model**: switch between the models listed in the settings (for example a computer-use model, a general one, or [Claude](#claude-optional-and-paid)). The new one loads on the next request.
 - **Language you speak**: Spanish, English, or detect it on each request. Pick yours if you speak one language: when Whisper guesses wrong (a request that starts with an English name, such as the wake word, tips it towards English), it translates the request instead of writing it down.
 - **Free the memory now**: unloads both models at once, before a game for instance. They also unload by themselves after 30 idle minutes (`idle_unload_minutes`).
-- **Open settings**, **Open logs**, **Open what it learned**, **Open my preferences**, **Forget my preferences** (see [Preferences](#preferences)), **Clear the drawings** (see [What it draws](#what-it-draws)), **Speed of the steps** (see [Do it](#do-it)), **Think before each step** (see [Choosing a tier](#choosing-a-tier)), **Start with Windows** (a value under your user's `Run` key; no admin rights).
+- **Open settings**, **Open logs**, **Open what it learned**, **Open my preferences**, **Forget my preferences** (see [Preferences](#preferences)), **Clear the drawings** (see [What it draws](#what-it-draws)), **Speed of the steps** (see [Do it](#do-it)), **Caption** (its style and size: see [What it draws](#what-it-draws)), **Think before each step** (see [Choosing a tier](#choosing-a-tier)), **Start with Windows** (a value under your user's `Run` key; no admin rights).
 - **Listen for "Wayfinder"**: the wake word, on and off (when the settings enable it).
 - **Say the answers out loud**: [spoken answers](#spoken-answers), on and off (when the settings enable them).
 - **Do what I ask (instead of showing me how)**: on by default. A request is carried out for you, whether it is a command ("open File Explorer and create a folder called Test", "abre el bloc de notas") or a question about how ("where is the history?", "¿cómo cambio el fondo?"), after a two-second preview you can stop with Esc. It points and explains instead only when you ask to be taught: "explain to me how…", "break down how…", "show me how / where…", "walk me through…", "explícame cómo…", "dime dónde…", "enséñame…". Questions about what the window shows ("what does this error mean?", "is there a dark mode?", "resume este correo") are answered in words. Off, a question is pointed at and only the ways below make it act.
@@ -328,7 +328,14 @@ The digest keeps only the names of controls (buttons, tabs, menus); a list item,
   - "Show me around", "explain this window", "what can I do here?", "explícame esta ventana", "¿qué puedo hacer aquí?" give a tour: the window's main parts (up to five), numbered in a sensible order with short labels, and two or three sentences on what the window is for, shown and said.
   - A follow-up that points again in the same window ("¿y ese?", "and the other one?") keeps the first ring next to the new one, numbered 1 and 2.
   - Numbered rings stay two minutes. "Clear the drawings", "borra los dibujos", "limpia la pantalla" or **Clear the drawings** in the icon's menu takes them off at once, along with the answer.
-- A **status pill** under the window: what you asked while it thinks, then the answer.
+- A **caption** under the window: what it heard you say while it thinks, what it is doing, then the answer, with a dot in the colour of what it is doing (red listening, amber thinking, teal doing, the accent for an answer). Two styles and four sizes, in the icon's menu under **Caption**; picking one shows a sample at the bottom of the screen.
+  - **Glass** (the default): frosted glass. The caption takes a copy of the screen right behind it, blurs it, makes its colours a little richer, and lays a dark tint over it, with a sheen at the top, a light edge and a soft shadow. The tint gets darker the brighter what is behind it is, so white text keeps a contrast of at least 4.5:1 even over a white page. The copy is retaken every 0.3 s while the caption is shown, so it follows a page that scrolls behind it; it stays in memory, is never written or sent anywhere, and never holds Wayfinder's own drawings, which are excluded from capture.
+  - **Classic**: a solid dark pill, which copies nothing from the screen.
+  - **Size**: Small, Medium, Large or Extra large, on top of the monitor's own scaling.
+
+  ![The same answer in the Glass caption and the Classic one, over a made-up desktop](docs/media/caption-styles.png)
+
+  `wayfinder-cli caption "<text>" --style glass --size large --out caption.png` draws it over a made-up desktop (or `--background <file.png>`), without drawing anything on screen: the picture above was made that way.
 
 The rings, labels and answers are pink unless `accent = "#RRGGBB"` in the settings says otherwise.
 
@@ -386,6 +393,7 @@ cargo build --release
 .\target\release\wayfinder-cli.exe listen --window Calculator                # spoken
 .\target\release\wayfinder-cli.exe do "switch to scientific mode" --window Calculator
 .\target\release\wayfinder-cli.exe uia --window Calculator                   # what the accessibility tree gives
+.\target\release\wayfinder-cli.exe caption "Hello" --style glass --out c.png  # the caption, drawn into a picture
 .\target\release\wayfinder-cli.exe mics                                      # microphone names for the settings
 .\target\release\wayfinder-cli.exe lessons                                   # what it learned
 .\target\release\wayfinder-cli.exe wake listen                               # the wake word's scores, live

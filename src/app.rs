@@ -47,7 +47,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::agent::Gate;
-use crate::config::{self, Config, Pace, State, data_dir};
+use crate::config::{self, CaptionSize, CaptionStyle, Config, Pace, State, data_dir};
 use crate::overlay::{self, Overlay, Remote};
 use crate::strings::{self, Strings};
 use crate::uia::{self, ForegroundWindow, Rect};
@@ -103,6 +103,8 @@ const ID_SPEECH: usize = 20;
 const SPEECH_CHOICES: [&str; 3] = ["", "es", "en"];
 /// "Speed of the steps": deliberate, balanced, fast.
 const ID_PACE: usize = 30;
+const ID_CAPTION_STYLE: usize = 40;
+const ID_CAPTION_SIZE: usize = 50;
 const ID_MODEL: usize = 100;
 
 /// The hidden window, as a raw handle the worker and the hook can post to.
@@ -834,6 +836,13 @@ fn show_menu(hwnd: HWND) {
             let _ = DestroyMenu(languages);
             return;
         };
+        let Ok(captions) = CreatePopupMenu() else {
+            let _ = DestroyMenu(menu);
+            let _ = DestroyMenu(models);
+            let _ = DestroyMenu(languages);
+            let _ = DestroyMenu(paces);
+            return;
+        };
         let item = |m: HMENU, flags, id: usize, text: &str| {
             let _ = AppendMenuW(m, flags, id, &HSTRING::from(text));
         };
@@ -878,6 +887,35 @@ fn show_menu(hwnd: HWND) {
             item(paces, MF_STRING | check, ID_PACE + i, ui.paces[i]);
         }
         item(menu, MF_POPUP, paces.0 as usize, ui.action_speed);
+        let state = State::load();
+        for (i, style) in CaptionStyle::ALL.iter().enumerate() {
+            let check = if state.caption_style == *style {
+                MF_CHECKED
+            } else {
+                Default::default()
+            };
+            item(
+                captions,
+                MF_STRING | check,
+                ID_CAPTION_STYLE + i,
+                ui.caption_styles[i],
+            );
+        }
+        let _ = AppendMenuW(captions, MF_SEPARATOR, 0, PCWSTR::null());
+        for (i, size) in CaptionSize::ALL.iter().enumerate() {
+            let check = if state.caption_size == *size {
+                MF_CHECKED
+            } else {
+                Default::default()
+            };
+            item(
+                captions,
+                MF_STRING | check,
+                ID_CAPTION_SIZE + i,
+                ui.caption_sizes[i],
+            );
+        }
+        item(menu, MF_POPUP, captions.0 as usize, ui.caption);
         let loaded = if LOADED.load(Ordering::Relaxed) {
             Default::default()
         } else {
@@ -1073,6 +1111,30 @@ fn show_menu(hwnd: HWND) {
                 warn!("could not save the spoken language: {e:#}");
             }
         }
+        id if (ID_CAPTION_STYLE..ID_CAPTION_STYLE + CaptionStyle::ALL.len()).contains(&id)
+            || (ID_CAPTION_SIZE..ID_CAPTION_SIZE + CaptionSize::ALL.len()).contains(&id) =>
+        {
+            let mut state = State::load();
+            if id >= ID_CAPTION_SIZE {
+                state.caption_size = CaptionSize::ALL[id - ID_CAPTION_SIZE];
+            } else {
+                state.caption_style = CaptionStyle::ALL[id - ID_CAPTION_STYLE];
+            }
+            info!(
+                "caption: {:?}, {:?}",
+                state.caption_style, state.caption_size
+            );
+            if let Err(e) = state.save() {
+                warn!("could not save the caption's look: {e:#}");
+            }
+            let caption = overlay::Caption {
+                style: state.caption_style,
+                size: state.caption_size,
+            };
+            if let Some(remote) = with_app(|app| app.overlay.clone()).flatten() {
+                remote.caption(caption, ui.caption_sample);
+            }
+        }
         id if (ID_PACE..ID_PACE + Pace::ALL.len()).contains(&id) => {
             let pace = Pace::ALL[id - ID_PACE];
             info!("speed of the steps: {pace:?}");
@@ -1224,10 +1286,15 @@ fn work(
     wake: Arc<wake::Shared>,
     remote: Sender<Option<Remote>>,
 ) {
+    let state = State::load();
     let overlay = match Overlay::start(overlay::Options {
         point_seconds: config.point_seconds,
         visible_to_capture: false,
         accent: overlay::parse_color(&config.accent),
+        caption: overlay::Caption {
+            style: state.caption_style,
+            size: state.caption_size,
+        },
     }) {
         Ok(o) => Some(o),
         Err(e) => {

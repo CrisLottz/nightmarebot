@@ -104,10 +104,27 @@ pub fn find(window: isize, element: &UiElement) -> Result<IUIAutomationElement> 
                 best = Some((distance, candidate));
             }
         }
-        best.map(|(_, e)| e)
-            .with_context(|| format!("{} \"{}\" is no longer there", element.kind, element.name))
+        best.map(|(_, e)| e).ok_or_else(|| {
+            anyhow::Error::new(Gone(format!(
+                "{} \"{}\" is no longer there",
+                element.kind, element.name
+            )))
+        })
     }
 }
+
+/// A control that was in the window when it was read, and is not when it is used: the window
+/// changed in between (results still loading, a list redrawn). Reading it again may find it.
+#[derive(Debug)]
+pub struct Gone(pub String);
+
+impl std::fmt::Display for Gone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Gone {}
 
 /// Brings a top-level window to the front, restoring it when it is minimized. Windows lets a
 /// program in the background take the front only in some cases, so the usual ways are tried in

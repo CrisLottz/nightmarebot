@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- **A settings window** instead of opening `config.toml` in a text editor: every setting, the preferences, templates and the defaults, in the caption's look. Saving changes only the values that changed and keeps the file's comments (#56, closes #53).
 - The first step of a task said without "do it" is planned during the 2 s that show the request, instead of after them: about 1 to 1.5 s sooner (#54, closes #50).
 - **Finish without checking the result**, a menu option (off by default): a task may end right after its last step, without one more call to the model to see that it worked (#54, closes #52).
 - `flash_attention` in `[llama]`: on an RX 6600 with Vulkan, `"off"` made a local task step 1.5 times as fast (8.9 s to 5.9 s). The README's new "How fast a step is" says why the prompt cache cannot help between steps with this model (#55, closes #51).

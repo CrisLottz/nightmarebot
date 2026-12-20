@@ -153,6 +153,29 @@ pub fn remember(preference: &str) -> Result<()> {
     std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))
 }
 
+/// Writes the preferences as `list`, under the file's header, keeping the old file as
+/// `preferences.md.bak` (the settings window).
+pub fn save(list: &[String]) -> Result<()> {
+    let path = path()?;
+    if path.exists() {
+        let _ = std::fs::copy(&path, path.with_extension("md.bak"));
+    }
+    let mut text = HEADER.to_string();
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    for p in list {
+        let p = p.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !p.is_empty() {
+            text.push_str(&format!("- {p}\n"));
+        }
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))
+}
+
 /// Empties the preferences, keeping the old file as `preferences.md.bak`.
 pub fn forget() -> Result<()> {
     let path = path()?;

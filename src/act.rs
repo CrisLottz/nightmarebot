@@ -323,7 +323,14 @@ pub fn set_text(window: isize, control: &IUIAutomationElement, text: &str) -> Re
         control
             .SetFocus()
             .context("the field does not take the focus")?;
-        if !in_front(window, control) {
+        // Keys go to the window with the keyboard focus, so that is what is checked (not what is
+        // under the field: in a web view that is the browser's own child window, or Wayfinder's
+        // ring around the field).
+        if !has_focus(window) {
+            bring_to_front(window);
+            let _ = control.SetFocus();
+        }
+        if !has_focus(window) {
             bail!("the window has to be in front to type into it");
         }
     }
@@ -333,12 +340,9 @@ pub fn set_text(window: isize, control: &IUIAutomationElement, text: &str) -> Re
     Ok(Used::Typed)
 }
 
-fn in_front(window: isize, control: &IUIAutomationElement) -> bool {
-    let rect = unsafe { control.CurrentBoundingRectangle() }
-        .map(Rect::from)
-        .unwrap_or_default();
-    let (x, y) = rect.center();
-    covers(window, x, y)
+/// Whether `window` has the keyboard: it is the window in front.
+fn has_focus(window: isize) -> bool {
+    unsafe { GetAncestor(GetForegroundWindow(), GA_ROOT).0 as isize == window }
 }
 
 /// Whether the point shows `window` (nothing else on top of it there).

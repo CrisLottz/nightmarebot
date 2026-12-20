@@ -94,6 +94,9 @@ pub struct Flags {
     pub interject: AtomicBool,
     /// "Do it": Shift is held down: listen until it is let go, through any pause in the speech.
     pub holding: AtomicBool,
+    /// "Do it": the name or the hotkey during a pause: what is said is a new request in place of
+    /// the paused task, unless it is "go on".
+    pub restart: AtomicBool,
 }
 
 impl Flags {
@@ -104,6 +107,7 @@ impl Flags {
         self.confirm.store(0, Ordering::Relaxed);
         self.interject.store(false, Ordering::Relaxed);
         self.holding.store(false, Ordering::Relaxed);
+        self.restart.store(false, Ordering::Relaxed);
     }
 
     fn cancelled(&self) -> bool {
@@ -364,7 +368,7 @@ impl Assistant {
             }) => {
                 let said = match ending {
                     Ending::Done(s) | Ending::Stopped(s) => s,
-                    Ending::Cancelled => return,
+                    Ending::Cancelled | Ending::Replaced(_) => return,
                 };
                 let lines: Vec<&str> = steps.iter().map(|s| s.line.as_str()).collect();
                 (
@@ -516,7 +520,7 @@ impl Assistant {
                         ),
                     ),
                     Ending::Stopped(why) => (Ended::Stopped, short(why, 80)),
-                    Ending::Cancelled => (Ended::Cancelled, String::new()),
+                    Ending::Cancelled | Ending::Replaced(_) => (Ended::Cancelled, String::new()),
                 };
                 (
                     ended,
@@ -613,25 +617,43 @@ impl Assistant {
         if speech::is_noise(&heard.text) {
             return Ok(Outcome::NothingHeard);
         }
+        self.route(heard.text, lang, window, flags, phase, mode)
+    }
+
+    /// What a request asks for, and the answer to it: a preference, a task, a lesson, a question
+    /// about the screen, an answer in words or a pointer.
+    fn route(
+        &mut self,
+        text: String,
+        lang: Language,
+        window: ForegroundWindow,
+        flags: &Flags,
+        phase: &dyn Fn(Phase),
+        mode: Mode,
+    ) -> Result<Outcome> {
+        let anchor = Some(window.rect);
         // "Recuerda que prefiero Outlook", "olvida lo que te dije".
-        if let Some(command) = preferences::command(&heard.text) {
-            return self.preference(command, &heard.text, lang, anchor);
+        if let Some(command) = preferences::command(&text) {
+            return self.preference(command, &text, lang, anchor);
         }
         // "Borra los dibujos" (before commands: "borra" is one).
-        if intent::wants_clear(&heard.text) {
-            return Ok(self.clear(&heard.text, lang));
+        if intent::wants_clear(&text) {
+            return Ok(self.clear(&text, lang));
         }
 
+        // "¿Puedes ver mis dos pantallas?" reads like a request ("puedes…") but asks about the
+        // screen: it is answered from pictures of every monitor, not done as a task.
+        if agent::do_prefix(&text).is_none() && intent::wants_screen(&text) {
+            return self.about_screen(&text, lang, window, flags);
+        }
         // "Do it": by its hotkey, by starting with "hazlo…" / "do it…", or, unless it was turned
         // off in the menu, by asking for something to be done ("abre el explorador…"); a question
         // is answered by pointing. Just "hazlo" does what was shown last in this window.
         let obey = !State::load().obey_off;
-        let (task, auto) = match (agent::do_prefix(&heard.text), mode) {
+        let (task, auto) = match (agent::do_prefix(&text), mode) {
             (Some(task), _) => (Some(task), false),
-            (None, Mode::Do) => (Some(heard.text.clone()), false),
-            (None, Mode::Teach) if obey && intent::is_command(&heard.text) => {
-                (Some(heard.text.clone()), true)
-            }
+            (None, Mode::Do) => (Some(text.clone()), false),
+            (None, Mode::Teach) if obey && intent::is_command(&text) => (Some(text.clone()), true),
             (None, Mode::Teach) => (None, false),
         };
         if let Some(task) = task {
@@ -653,49 +675,49 @@ impl Assistant {
 
         // "No, it's in the View menu" right after an answer in the same window: ask the same
         // request again, with what the user said, and without the elements they rejected.
-        if lessons::is_correction(&heard.text)
+        if lessons::is_correction(&text)
             && let Some(last) = self
                 .last
                 .clone()
                 .filter(|l| l.hwnd == window.hwnd && l.at.elapsed() < CORRECTION_WINDOW)
         {
-            info!("correction of \"{}\": {}", last.request, heard.text);
+            info!("correction of \"{}\": {}", last.request, text);
             let mut wrong = last.rejected.clone();
             wrong.push(last.element.clone());
             let fix = Correction {
-                said: heard.text.clone(),
+                said: text.clone(),
                 wrong,
             };
             return self.point(&last.request, last.lang, window, flags, Some(fix));
         }
         // "¿Qué dice el error en el bloc de notas?" while another window is in front.
-        if let Some(named) = self.named_window(&heard.text, &window) {
-            return self.explain(&heard.text, lang, named, flags);
+        if let Some(named) = self.named_window(&text, &window) {
+            return self.explain(&text, lang, named, flags);
         }
-        if intent::wants_screen(&heard.text) {
-            return self.about_screen(&heard.text, lang, window, flags);
+        if intent::wants_screen(&text) {
+            return self.about_screen(&text, lang, window, flags);
         }
-        if intent::wants_tour(&heard.text) {
-            return self.tour(&heard.text, lang, window, flags);
+        if intent::wants_tour(&text) {
+            return self.tour(&text, lang, window, flags);
         }
-        if self.wants_words(&heard.text) {
-            return self.explain(&heard.text, lang, window, flags);
+        if self.wants_words(&text) {
+            return self.explain(&text, lang, window, flags);
         }
         // Everything else is done for the user ("¿dónde está el historial?" opens it), unless
         // they ask to be taught ("explícame cómo…", "dime dónde…"), a "¿y ese?" follows a
         // pointed answer, or "do what I ask" is off in the menu. The preview before the first
         // step leaves time to stop it with Esc.
         let teach = !obey
-            || intent::wants_teaching(&heard.text)
-            || (conversation::follows_up(&heard.text) && self.conversation.last_pointed());
+            || intent::wants_teaching(&text)
+            || (conversation::follows_up(&text) && self.conversation.last_pointed());
         // "Enséñame cómo…", "show me how…": a lesson, across windows, one pointer at a time.
-        if obey && intent::wants_teaching(&heard.text) {
-            return self.do_task(&heard.text, lang, window, flags, phase, DoAs::Lesson);
+        if obey && intent::wants_teaching(&text) {
+            return self.do_task(&text, lang, window, flags, phase, DoAs::Lesson);
         }
         if teach {
-            return self.point(&heard.text, lang, window, flags, None);
+            return self.point(&text, lang, window, flags, None);
         }
-        self.do_task(&heard.text, lang, window, flags, phase, DoAs::Auto)
+        self.do_task(&text, lang, window, flags, phase, DoAs::Auto)
     }
 
     /// Keeps a preference, or forgets them all, and says so.
@@ -1141,6 +1163,15 @@ impl Assistant {
         if !self.resident && ending == Ending::Stopped(say.not_confirmed.into()) {
             ending = Ending::Stopped(say.terminal_cannot_confirm.into());
         }
+        // Called during a pause with something else to do: that is the request now.
+        if let Ending::Replaced(said) = ending {
+            info!(
+                "\"{task}\": replaced during a pause after {} steps",
+                report.steps.len()
+            );
+            let window = agent::window_in_front().unwrap_or(task_window);
+            return self.route(said, lang, window, flags, phase, Mode::Teach);
+        }
         info!(
             "\"{task}\": {ending:?} after {} steps in {:.1} s",
             report.steps.len(),
@@ -1156,7 +1187,7 @@ impl Assistant {
                 self.show(Status::Error, why, anchor);
                 self.say(why, lang);
             }
-            Ending::Cancelled => self.hide(),
+            Ending::Cancelled | Ending::Replaced(_) => self.hide(),
         }
         if matches!(ending, Ending::Done(_)) && self.config.learn {
             let path = agent::useful_path(&report.steps);
@@ -1645,6 +1676,8 @@ impl Assistant {
             }
         };
         let text = speech::without_repeats(&heard.text);
+        // Called by name during a pause: the name is how, not what.
+        let text = wake::strip_name(&text, &self.config.wake.words).to_string();
         (!speech::is_noise(&text)).then_some(text)
     }
 

@@ -41,7 +41,10 @@ use crate::uia::{ForegroundWindow, Rect, UiElement};
 use crate::voice::Flags;
 
 /// A pause longer than this ends the run.
-const PAUSE_LIMIT: Duration = Duration::from_secs(180);
+const PAUSE_LIMIT: Duration = Duration::from_secs(60);
+/// The most steps a run takes, for each call to the model it may make: steps planned together
+/// (`then`) are carried out without asking again.
+const STEPS_PER_CALL: usize = 4;
 /// The same step this many times in a row means it is stuck.
 const SAME_STEP_LIMIT: usize = 4;
 /// How long an app that was opened has to show its window.
@@ -120,6 +123,9 @@ pub enum Ending {
     /// It could not go on; why.
     Stopped(String),
     Cancelled,
+    /// During a pause the user called Wayfinder and asked for something else: their words, a new
+    /// request in place of this one.
+    Replaced(String),
 }
 
 /// A step that was carried out.
@@ -195,7 +201,10 @@ fn steps_until_the_end(
                 .into(),
         );
     }
-    for n in 1..=task.max_steps.max(1) {
+    // The limit is on calls to the model: steps it planned together do not count against it.
+    let most_calls = task.max_steps.max(1);
+    let mut calls = 0;
+    for n in 1..=most_calls * STEPS_PER_CALL {
         // In a lesson the user's hands are on the mouse by design: that is not taking over.
         if task.teach {
             flags.paused.store(false, Ordering::Relaxed);
@@ -208,15 +217,37 @@ fn steps_until_the_end(
             });
         }
         // Shift: the user has something to say. "Para" ends the run; anything else is added to
-        // the task, and the next step is planned with it.
+        // the task, and the next step is planned with it. The name or the hotkey during a pause:
+        // "sigue" goes on, anything else is a new request in place of this one.
         if flags.interject.swap(false, Ordering::Relaxed)
             && let Some(hear) = task.hear
         {
-            show(Status::Listening, say.listening_more, Some(window.rect));
-            match hear() {
+            let fresh = flags.restart.swap(false, Ordering::Relaxed);
+            let listening = if fresh {
+                say.listening_new
+            } else {
+                say.listening_more
+            };
+            show(Status::Listening, listening, Some(window.rect));
+            let said = hear();
+            if fresh {
+                // The pointer is wherever the user left it: taking over is measured from there.
+                gate.watch(true);
+            }
+            match said {
                 Some(said) if intent::is_stop(&said) => {
                     info!("stopped by voice during the task");
                     return Ok(Ending::Stopped(say.stopped_by_voice.into()));
+                }
+                Some(said) if fresh && intent::is_go_on(&said) => {
+                    info!("going on, as the user said");
+                }
+                Some(said) if fresh => {
+                    info!(
+                        "a new request in place of the paused task ({} characters)",
+                        said.chars().count()
+                    );
+                    return Ok(Ending::Replaced(said));
                 }
                 Some(said) => {
                     info!(
@@ -239,7 +270,26 @@ fn steps_until_the_end(
                 return Ok(Ending::Cancelled);
             }
         }
-        let mut snapshot = screen::snapshot(&window, MAX_ELEMENTS)?;
+        let mut snapshot = match screen::snapshot(&window, MAX_ELEMENTS) {
+            Ok(snapshot) => snapshot,
+            // The window went away while the task waited (a pause, a long step): it goes on in
+            // the one in front, if any.
+            Err(e) => {
+                let front =
+                    window_in_front().filter(|f| f.hwnd != window.hwnd && blocked(f).is_none());
+                let Some(front) = front else {
+                    info!("the window cannot be read ({e:#}) and none other is in front");
+                    return Ok(Ending::Stopped(say.window_closed.into()));
+                };
+                info!(
+                    "the window cannot be read ({e:#}); going on in \"{}\" ({})",
+                    front.title, front.app
+                );
+                window = front;
+                queue.clear();
+                screen::snapshot(&window, MAX_ELEMENTS)?
+            }
+        };
         if task.teach {
             without_title_bar(&mut snapshot);
         }
@@ -264,7 +314,9 @@ fn steps_until_the_end(
         let from_queue = queued.is_some();
         let step = match queued {
             Some(step) => step,
+            None if calls == most_calls => break,
             None => {
+                calls += 1;
                 let (step, then) = brain.next_step(
                     task.request,
                     task.lang,
@@ -512,9 +564,18 @@ fn steps_until_the_end(
         }
     }
     Ok(Ending::Stopped(
-        say.too_many_steps
-            .replace("{n}", &task.max_steps.to_string()),
+        say.too_many_steps.replace("{n}", &most_calls.to_string()),
     ))
+}
+
+/// The window in front, unless it is Wayfinder's own (its menu was just used): then the one under
+/// it.
+pub fn window_in_front() -> Option<ForegroundWindow> {
+    let ours = |w: &ForegroundWindow| w.app.to_ascii_lowercase().starts_with("wayfinder");
+    crate::uia::foreground_window()
+        .ok()
+        .filter(|w| !ours(w))
+        .or_else(|| crate::uia::open_windows(8).into_iter().find(|w| !ours(w)))
 }
 
 /// Waits while the user has taken over. Returns false when the run should end.
@@ -532,6 +593,11 @@ fn wait_while_paused(
     while flags.paused.load(Ordering::Relaxed) {
         if flags.cancel.load(Ordering::Relaxed) || since.elapsed() > PAUSE_LIMIT {
             return false;
+        }
+        // The name, the hotkey or Shift: the user talks, and the run goes on to hear them.
+        if flags.interject.load(Ordering::Relaxed) {
+            flags.paused.store(false, Ordering::Relaxed);
+            break;
         }
         std::thread::sleep(Duration::from_millis(50));
     }

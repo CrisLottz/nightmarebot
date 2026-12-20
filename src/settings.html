@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Settings</title>
+<link rel="icon" href="data:,">
 <style>
 :root {
   --accent: #ff3d7f;
@@ -151,7 +152,7 @@ const T = {
     defaultsLoaded: "Predeterminados cargados: revísalos y pulsa Guardar.",
     keyStored: "Guardada en el Administrador de credenciales de Windows.", keyMissing: "No hay ninguna guardada.",
     keyHow: "Se guarda o se cambia con", modelsAdd: "Añadir modelo", unnamed: "Sin nombre", online: "en línea",
-    colorDefault: "Predeterminado", loadError: "No se pudieron leer los ajustes", fix: "Arréglalo en config.toml y vuelve a abrir esta ventana.",
+    notSaved: "No se guardó", colorDefault: "Predeterminado", loadError: "No se pudieron leer los ajustes", fix: "Arréglalo en config.toml y vuelve a abrir esta ventana.",
     discarded: "Cambios descartados.",
     m: { name: "Nombre", model: "Modelo (GGUF)", mmproj: "Proyector de visión (mmproj)", claude: "Modelo de Claude (en vez de los archivos)", extra_args: "Argumentos extra de llama-server", input_price: "Precio de entrada (US$ por millón)", output_price: "Precio de salida (US$ por millón)" },
   },
@@ -172,7 +173,7 @@ const T = {
     defaultsLoaded: "Defaults loaded: check them and press Save.",
     keyStored: "Stored in the Windows Credential Manager.", keyMissing: "None is stored.",
     keyHow: "Store or change it with", modelsAdd: "Add a model", unnamed: "Unnamed", online: "online",
-    colorDefault: "Default", loadError: "The settings could not be read", fix: "Fix it in config.toml and open this window again.",
+    notSaved: "Not saved", colorDefault: "Default", loadError: "The settings could not be read", fix: "Fix it in config.toml and open this window again.",
     discarded: "Changes discarded.",
     m: { name: "Name", model: "Model (GGUF)", mmproj: "Vision projector (mmproj)", claude: "Claude model (instead of the files)", extra_args: "Extra llama-server arguments", input_price: "Input price (US$ per million)", output_price: "Output price (US$ per million)" },
   },
@@ -717,7 +718,7 @@ async function save() {
     const r = await api("save", { config: cur.config, state: cur.state, preferences: cur.prefs, autostart: cur.autostart });
     await load();
     toast(r.restart ? t.savedRestart : t.saved);
-  } catch (e) { toast(e.message, true); }
+  } catch (e) { toast(`${t.notSaved}: ${e.message}`, true); }
 }
 
 $("#save").addEventListener("click", save);

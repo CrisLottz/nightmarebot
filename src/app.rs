@@ -369,7 +369,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_PAUSE => {
             if phase() == Phase::Doing {
                 info!("the user took over: paused");
-                with_app(|app| app.flags.paused.store(true, Ordering::Relaxed));
+                with_app(|app| {
+                    app.flags.paused.store(true, Ordering::Relaxed);
+                    app.wake.set_paused(true);
+                });
             }
         }
         WM_CONFIRM => {
@@ -380,6 +383,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 info!("Shift: listening");
                 with_app(|app| {
                     app.wake.want_tap();
+                    app.wake.set_paused(false);
                     app.flags.interject.store(true, Ordering::Relaxed);
                 });
             } else {
@@ -401,6 +405,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 info!("Shift held: listening until it is let go");
                 with_app(|app| {
                     app.wake.want_tap();
+                    app.wake.set_paused(false);
                     app.flags.holding.store(true, Ordering::Relaxed);
                     app.flags.interject.store(true, Ordering::Relaxed);
                 });
@@ -470,11 +475,34 @@ fn start_request(mode: Mode) -> bool {
     true
 }
 
-/// A name was heard: the same as the hotkey when nothing is going on.
+/// A name was heard: the same as the hotkey. When nothing is going on it starts a request;
+/// during a paused task (the only time the name is listened for in one) what is said next is a
+/// new request, or "go on".
 fn on_wake() {
-    if phase() != Phase::Idle || !start_request(Mode::Teach) {
+    let heard = match phase() {
+        Phase::Idle => start_request(Mode::Teach),
+        Phase::Doing => {
+            talk_after_pause();
+            true
+        }
+        Phase::Listening | Phase::Thinking => false,
+    };
+    if !heard {
         with_app(|app| app.wake.close_tap());
     }
+}
+
+/// The name or the hotkey during a paused task: the task listens, and what is said replaces it,
+/// unless it is "go on" ("sigue") or "stop".
+fn talk_after_pause() {
+    info!("listening during the pause: a new request, or \"go on\"");
+    remember_origin();
+    with_app(|app| {
+        app.wake.want_tap();
+        app.wake.set_paused(false);
+        app.flags.restart.store(true, Ordering::Relaxed);
+        app.flags.interject.store(true, Ordering::Relaxed);
+    });
 }
 
 fn start_wake(config: &Config) {
@@ -515,19 +543,19 @@ fn on_hotkey(mode: Mode) {
             with_app(|app| app.flags.stop_listening.store(true, Ordering::Relaxed));
         }
         Phase::Thinking => {}
-        // While doing a task, the hotkey pauses it, or goes on after a pause.
+        // While doing a task, the hotkey pauses it; during a pause it listens, as the name does.
         Phase::Doing => {
-            with_app(|app| {
-                let paused = app.flags.paused.load(Ordering::Relaxed);
-                if paused {
-                    remember_origin();
-                    info!("going on");
-                } else {
-                    PAUSE_SENT.store(true, Ordering::Relaxed);
-                    info!("paused by the hotkey");
-                }
-                app.flags.paused.store(!paused, Ordering::Relaxed);
-            });
+            let paused = with_app(|app| app.flags.paused.load(Ordering::Relaxed)).unwrap_or(false);
+            if paused {
+                talk_after_pause();
+            } else {
+                PAUSE_SENT.store(true, Ordering::Relaxed);
+                info!("paused by the hotkey");
+                with_app(|app| {
+                    app.flags.paused.store(true, Ordering::Relaxed);
+                    app.wake.set_paused(true);
+                });
+            }
         }
     }
 }
@@ -740,7 +768,12 @@ fn gate_key(vk: u32) {
 fn on_phase() {
     let phase = phase();
     set_hook(phase != Phase::Idle);
-    with_app(|app| app.wake.set_busy(phase != Phase::Idle));
+    with_app(|app| {
+        app.wake.set_busy(phase != Phase::Idle);
+        if phase != Phase::Doing {
+            app.wake.set_paused(false);
+        }
+    });
     with_app(|app| {
         let icon = app.icons[phase as usize];
         modify_icon(app.hwnd, icon, &app.tip);

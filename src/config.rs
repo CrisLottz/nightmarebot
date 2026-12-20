@@ -35,7 +35,8 @@ pub struct Config {
     /// The key that starts a "do it" request: Wayfinder carries the task out instead of pointing.
     /// Empty: only by saying "do it…" / "hazlo…".
     pub do_hotkey: String,
-    /// The most steps one "do it" request may take.
+    /// The most calls to the model one "do it" request may make (steps planned together count
+    /// once; four times as many steps at most).
     pub max_steps: usize,
     /// Let the model reason before each "do it" step. Measured on a 4B model: without it, it lost
     /// track of multi-step tasks (12 × 7 became 7 × 123456…); with it, about 5 s a step instead of 3.

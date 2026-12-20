@@ -610,6 +610,35 @@ pub fn is_stop(text: &str) -> bool {
         && words.iter().all(|w| STOPS.contains(w) || ALSO.contains(w))
 }
 
+/// Whether what the user said during a pause asks the task to go on ("sigue", "continúa",
+/// "go on"): only such words and courtesy.
+pub fn is_go_on(text: &str) -> bool {
+    const GO_ON: &[&str] = &[
+        "sigue",
+        "siguele",
+        "seguir",
+        "continua",
+        "continuale",
+        "continuar",
+        "adelante",
+        "dale",
+        "go",
+        "continue",
+        "resume",
+        "keep",
+    ];
+    const ALSO: &[&str] = &[
+        "on", "going", "ahead", "nomas", "ya", "si", "yes", "con", "eso", "lo", "tuyo", "la",
+        "tarea", "it", "please", "por", "favor", "ahora", "now",
+    ];
+    let plain = without_fillers(text);
+    let words: Vec<&str> = plain.split_whitespace().collect();
+    !words.is_empty()
+        && words.len() <= 6
+        && words.iter().any(|w| GO_ON.contains(w))
+        && words.iter().all(|w| GO_ON.contains(w) || ALSO.contains(w))
+}
+
 /// Requests that take the drawings off the screen.
 const CLEAR_STARTS: &[&str] = &[
     "clear marks",
@@ -813,6 +842,16 @@ mod tests {
         assert!(is_stop("Ya, detente por favor"));
         assert!(is_stop("Stop, stop, stop"));
         assert!(!is_stop("No, usa la carpeta Descargas"));
+        assert!(is_go_on("Sigue."));
+        assert!(is_go_on("Sí, continúa"));
+        assert!(is_go_on("Okay, go on"));
+        assert!(is_go_on("Dale, sigue con lo tuyo"));
+        assert!(!is_go_on("Abre el correo y escribe hola"));
+        assert!(
+            !is_go_on("Sigue las instrucciones del correo"),
+            "a request, not go on"
+        );
+        assert!(!is_go_on("Go to settings"));
         assert!(!is_stop("Para la música"));
         assert!(wants_clear("Borra los dibujos"));
         assert!(wants_clear("Clear."));

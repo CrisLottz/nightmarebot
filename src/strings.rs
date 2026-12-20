@@ -17,6 +17,8 @@ pub struct Strings {
     pub paused: &'static str,
     /// Shift during a task.
     pub listening_more: &'static str,
+    /// The name or the hotkey during a pause.
+    pub listening_new: &'static str,
     /// What the user added during a task; `{what}` is it.
     pub added: &'static str,
     pub heard_nothing: &'static str,
@@ -120,8 +122,9 @@ pub static EN: Strings = Strings {
     blocked: "This window is in blocked_windows: Wayfinder leaves it alone.",
     doing: "Doing",
     what_to_do: "What should I do? Say the task after \"do it\".",
-    paused: "Paused: you took over. The hotkey goes on, Esc stops.",
+    paused: "Paused: you took over. Call me or press the hotkey to go on or to ask for something else; Esc stops.",
     listening_more: "Listening: add to the task, or say “stop”.",
+    listening_new: "Listening: ask for something else, or say “go on”.",
     added: "Got it, going on with: {what}",
     heard_nothing: "I heard nothing; going on.",
     stopped_by_voice: "Stopped, as you said.",
@@ -213,8 +216,9 @@ pub static ES: Strings = Strings {
     blocked: "Esta ventana está en blocked_windows: Wayfinder no la toca.",
     doing: "Haciendo",
     what_to_do: "¿Qué hago? Di la tarea después de «hazlo».",
-    paused: "Pausado: tomaste el control. El atajo sigue, Esc para.",
+    paused: "Pausado: tomaste el control. Llámame o pulsa el atajo para seguir o pedir otra cosa; Esc para.",
     listening_more: "Te escucho: añade algo a la tarea o di «para».",
+    listening_new: "Te escucho: pide otra cosa o di «sigue».",
     added: "Entendido, sigo con: {what}",
     heard_nothing: "No oí nada; sigo.",
     stopped_by_voice: "Detenido, como dijiste.",

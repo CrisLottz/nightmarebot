@@ -446,6 +446,8 @@ impl Detector {
 #[derive(Default)]
 pub struct Shared {
     busy: AtomicBool,
+    /// A task is paused (the user took over): the name is listened for, to talk to it.
+    paused: AtomicBool,
     /// Shift during a task: the listener opens a tap at once, so nothing said is lost while the
     /// task finishes its step.
     wanted: AtomicBool,
@@ -486,6 +488,15 @@ impl Shared {
 
     fn busy(&self) -> bool {
         self.busy.load(Ordering::Relaxed)
+    }
+
+    /// A task was paused, or goes on: while it is paused the name is listened for.
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Relaxed);
+    }
+
+    fn deaf(&self) -> bool {
+        self.busy() && !self.paused.load(Ordering::Relaxed)
     }
 
     /// Shift during a task: keep the sound from now on for it (see `take_tap`).
@@ -684,7 +695,7 @@ fn listen(
         if shared.feed_tap(&raw) {
             continue;
         }
-        if shared.busy() {
+        if shared.deaf() {
             detector.reset();
             resampler.reset();
             continue;

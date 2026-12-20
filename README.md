@@ -27,7 +27,7 @@ By default everything runs on your own computer: the speech recognition, the mod
 - **Risky steps by itself.** Deleting, paying, closing without saving, confirming: it points and waits for your click, every time. Sending is read back to you and waits for your "sí". From the terminal those tasks stop there.
 - **Tasks in windows without accessible controls**: canvases, games, remote desktops, some old apps. There it can point and answer from a screenshot, but not act yet.
 - **Anything outside the windows**: no files, commands, web searches or messages of its own; it acts only through what a window offers, like you would. It never presses the Windows key and never types into a password field.
-- **Long tasks**: at most 12 steps (`max_steps`). With the local 4B model a task of more than a few steps often goes wrong; Claude is much steadier.
+- **Long tasks**: at most 12 calls to the model (`max_steps`); the steps it plans together in one call (typing 12 × 8 in Calculator) count once. With the local 4B model a task of more than a few steps often goes wrong; Claude is much steadier.
 - **Inside a VM**: no opening apps and no dragging; scrolling only with Page Down / Page Up.
 - **Dragging between windows**: only within one window.
 - **Remembering past conversations**: only the last four exchanges, for five minutes. Preferences and lessons are what lasts.
@@ -48,7 +48,7 @@ By default everything runs on your own computer: the speech recognition, the mod
 | "Remember that…", "forget what I told you" | Keeps or drops a preference |
 | "Do it" / "hazlo" after an answer, or **Ctrl+Alt+Shift+Space** | Does what it just showed you, or does the task whatever it sounds like |
 | **Tap Shift** during a task | Listens: "stop" / "para" ends it, anything else is added to the task |
-| Move the mouse or press a key during a task | Pauses; the hotkey goes on |
+| Move the mouse or press a key during a task | Pauses. Call it by name or press the hotkey: "sigue" / "go on" goes on, anything else is a new request in place of the paused task. A pause ends the task after a minute |
 | **Esc** | Stops whatever it is doing, at once |
 | It reaches a risky step | Points at it and waits up to a minute for your own click; a send is read back and confirmed by voice |
 | You click the ring after an answer | Learns that it was right |
@@ -170,10 +170,10 @@ Controls are used through UI Automation (Invoke, Select, Toggle, Expand, SetValu
 
 **The safety gate does not depend on the model:**
 
-- **You can take over at any time.** A key, a click, the wheel or moving the mouse pauses the task (shortcuts with Ctrl, Alt or Win do not, so the hotkeys work). The hotkey goes on; **Esc** stops at any moment.
+- **You can take over at any time.** A key, a click, the wheel or moving the mouse pauses the task (shortcuts with Ctrl, Alt or Win do not, so the hotkeys work). During a pause the name and the hotkey both listen: "sigue" / "go on" goes on, anything else is a new request in place of the paused one (Shift still adds to it). A pause ends the task after a minute; **Esc** stops at any moment.
 - **Risky steps are yours.** A control whose name means sending, deleting, paying, buying, closing, accepting, signing, installing or confirming ("Send", "Eliminar", "Don't save", "Yes" in a confirmation dialog…), in English or Spanish, and the shortcuts that send, delete or close (Enter with any modifier, Delete, Alt+F4, Ctrl+W, Ctrl+Q, Ctrl+D), are never used by Wayfinder on its own. It points at the control and waits up to a minute for **your own physical click** on it (or the key); anything else you do stops the task. Input sent by programs, Wayfinder's included, cannot confirm.
 - **Sending, confirmed by voice.** A step that sends (a Send / Enviar button, or Enter) is read back first, out loud and in the caption: to whom, as the model says it, and the message it typed ("Envío el mensaje a Ana: «llego a las 8». ¿Lo envío? Di sí o no."). "Sí", "envíalo", "dale", "yes" and the like send it; a plain "no" stops the task; anything else ("no, ponle un saludo") goes to the task as a correction and it plans again. When nothing is heard, the send waits for your own click or key, as above. A misheard word would reach a real person: that is why it is read back. What was sent and to whom are not written to the log.
-- It stays in the app it started in (following that app's dialogs) unless the task opens another app; with Claude it stops at a window in `private`. It never types into a password field, never reads blocked windows, stops after `max_steps` (12) and stops when it repeats the same step.
+- It stays in the app it started in (following that app's dialogs) unless the task opens another app; with Claude it stops at a window in `private`. It never types into a password field, never reads blocked windows, stops after `max_steps` (12) calls to the model, or four times as many steps, and stops when it repeats the same step.
 
 The model reasons before each step (`do_thinking`). On a 4B model that is the difference between "12 × 7" done right and the model losing count (it typed 7 × 123456… without it); it costs about 5 s a step instead of 3. Measured on Windows Calculator with Holo3.1-4B:
 

@@ -8,6 +8,8 @@
 //! (`ElementFromHandleBuildCache` with a cache request for the subtree): asking for each property of
 //! each element separately would mean thousands of calls into the other app.
 
+use std::collections::HashSet;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -18,6 +20,7 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
 };
+use windows::Win32::System::Ole::SafeArrayDestroy;
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
@@ -422,14 +425,26 @@ unsafe fn read_tree(hwnd: HWND) -> Result<Vec<RawElement>> {
         }
         request.SetTreeScope(TreeScope_Subtree)?;
         request.SetTreeFilter(&automation.ControlViewCondition()?)?;
+        // A window that failed before fails again, after seconds of trying: it is read control by
+        // control from the start.
+        if LIVE_ONLY.lock().unwrap().contains(&(hwnd.0 as isize)) {
+            return read_tree_live(&automation, hwnd);
+        }
         let root = match automation.ElementFromHandleBuildCache(hwnd, &request) {
             Ok(root) => root,
             // Some apps (web views among them) send a tree UI Automation cannot read in one go
             // ("Malformed Cacheresponse"): it is read control by control instead.
             Err(e) => {
                 log::info!(
-                    "the tree could not be read in one go ({e}); reading it control by control"
+                    "the tree could not be read in one go ({e}); reading it control by control \
+                     from now on"
                 );
+                let mut live_only = LIVE_ONLY.lock().unwrap();
+                if live_only.len() >= LIVE_ONLY_MAX {
+                    live_only.remove(0);
+                }
+                live_only.push(hwnd.0 as isize);
+                drop(live_only);
                 return read_tree_live(&automation, hwnd);
             }
         };
@@ -438,6 +453,18 @@ unsafe fn read_tree(hwnd: HWND) -> Result<Vec<RawElement>> {
         walk(&root, 0, &mut out)?;
         Ok(out)
     }
+}
+
+/// The windows whose tree cannot be read in one go, newest last.
+static LIVE_ONLY: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+const LIVE_ONLY_MAX: usize = 32;
+
+/// A text worth listing: a web view's document holds its address, which says nothing.
+fn kept_text(control_type: i32, text: String) -> String {
+    let address = control_type == 50030
+        && (text.starts_with("https://") || text.starts_with("http://"))
+        && !text.contains(char::is_whitespace);
+    if address { String::new() } else { text }
 }
 
 /// The text a text box or a document holds (cut to `VALUE_CHARS`), never a password's.
@@ -458,7 +485,7 @@ unsafe fn cached_text(element: &IUIAutomationElement, control_type: i32) -> Stri
             return String::new();
         }
         let text = String::from_utf16_lossy(&inner.Anonymous.bstrVal);
-        text.chars().take(VALUE_CHARS).collect()
+        kept_text(control_type, text.chars().take(VALUE_CHARS).collect())
     }
 }
 
@@ -468,6 +495,10 @@ const LIVE_TIME: Duration = Duration::from_millis(2500);
 
 /// Reads the tree without a cache, one control at a time: slower, for windows whose tree cannot
 /// be read in one go.
+///
+/// Such a tree can hold itself: a web view's page lists the page again inside it, dozens of
+/// times (33,000 controls for 400 real ones). A control already read (the same runtime id) is
+/// skipped with all it holds, so the real tree is read whole, and quickly.
 unsafe fn read_tree_live(automation: &IUIAutomation, hwnd: HWND) -> Result<Vec<RawElement>> {
     unsafe {
         let root = automation
@@ -475,57 +506,99 @@ unsafe fn read_tree_live(automation: &IUIAutomation, hwnd: HWND) -> Result<Vec<R
             .context("reading the window's accessibility tree")?;
         let walker = automation.ControlViewWalker()?;
         let started = Instant::now();
-        let mut out = Vec::new();
-        walk_live(&walker, &root, 0, &mut out, started);
-        if out.len() >= LIVE_LIMIT || started.elapsed() >= LIVE_TIME {
-            log::info!(
-                "read {} controls one by one in {} ms (cut short)",
-                out.len(),
-                started.elapsed().as_millis()
-            );
-        }
-        Ok(out)
+        let mut walk = LiveWalk {
+            walker,
+            started,
+            seen: HashSet::new(),
+            repeats: 0,
+            out: Vec::new(),
+        };
+        walk.visit(&root, 0);
+        let cut = walk.out.len() >= LIVE_LIMIT || started.elapsed() >= LIVE_TIME;
+        log::info!(
+            "read {} controls one by one in {} ms{}{}",
+            walk.out.len(),
+            started.elapsed().as_millis(),
+            if walk.repeats > 0 {
+                format!(" ({} repeated parts of the tree skipped)", walk.repeats)
+            } else {
+                String::new()
+            },
+            if cut { " (cut short)" } else { "" }
+        );
+        Ok(walk.out)
     }
 }
 
-unsafe fn walk_live(
-    walker: &IUIAutomationTreeWalker,
-    element: &IUIAutomationElement,
-    depth: usize,
-    out: &mut Vec<RawElement>,
+/// A tree read control by control.
+struct LiveWalk {
+    walker: IUIAutomationTreeWalker,
     started: Instant,
-) {
-    unsafe {
-        let control_type = element.CurrentControlType().map(|t| t.0).unwrap_or(0);
-        out.push(RawElement {
-            name: element
-                .CurrentName()
-                .map(|b| String::from_utf16_lossy(&b))
-                .unwrap_or_default(),
-            value: current_text(element, control_type),
-            control_type,
-            rect: element
-                .CurrentBoundingRectangle()
-                .map(Rect::from)
-                .unwrap_or_default(),
-            offscreen: element
-                .CurrentIsOffscreen()
-                .map(|b| b.as_bool())
-                .unwrap_or(false),
-        });
-        let full =
-            |out: &Vec<RawElement>| out.len() >= LIVE_LIMIT || started.elapsed() >= LIVE_TIME;
-        if depth > 60 || full(out) {
-            return;
-        }
-        let mut child = walker.GetFirstChildElement(element).ok();
-        while let Some(c) = child {
-            walk_live(walker, &c, depth + 1, out, started);
-            if full(out) {
+    /// The runtime ids read so far.
+    seen: HashSet<Vec<i32>>,
+    repeats: usize,
+    out: Vec<RawElement>,
+}
+
+impl LiveWalk {
+    fn full(&self) -> bool {
+        self.out.len() >= LIVE_LIMIT || self.started.elapsed() >= LIVE_TIME
+    }
+
+    unsafe fn visit(&mut self, element: &IUIAutomationElement, depth: usize) {
+        unsafe {
+            if let Some(id) = runtime_id(element)
+                && !self.seen.insert(id)
+            {
+                self.repeats += 1;
                 return;
             }
-            child = walker.GetNextSiblingElement(&c).ok();
+            let control_type = element.CurrentControlType().map(|t| t.0).unwrap_or(0);
+            self.out.push(RawElement {
+                name: element
+                    .CurrentName()
+                    .map(|b| String::from_utf16_lossy(&b))
+                    .unwrap_or_default(),
+                value: current_text(element, control_type),
+                control_type,
+                rect: element
+                    .CurrentBoundingRectangle()
+                    .map(Rect::from)
+                    .unwrap_or_default(),
+                offscreen: element
+                    .CurrentIsOffscreen()
+                    .map(|b| b.as_bool())
+                    .unwrap_or(false),
+            });
+            if depth > 60 || self.full() {
+                return;
+            }
+            let mut child = self.walker.GetFirstChildElement(element).ok();
+            while let Some(c) = child {
+                self.visit(&c, depth + 1);
+                if self.full() {
+                    return;
+                }
+                child = self.walker.GetNextSiblingElement(&c).ok();
+            }
         }
+    }
+}
+
+/// The element's runtime id: the same control has the same one wherever it is reached from.
+unsafe fn runtime_id(element: &IUIAutomationElement) -> Option<Vec<i32>> {
+    unsafe {
+        let array = element.GetRuntimeId().ok()?;
+        if array.is_null() {
+            return None;
+        }
+        let a = &*array;
+        let id = (a.cDims == 1 && !a.pvData.is_null()).then(|| {
+            std::slice::from_raw_parts(a.pvData as *const i32, a.rgsabound[0].cElements as usize)
+                .to_vec()
+        });
+        let _ = SafeArrayDestroy(array);
+        id.filter(|id| !id.is_empty())
     }
 }
 
@@ -546,7 +619,7 @@ unsafe fn current_text(element: &IUIAutomationElement, control_type: i32) -> Str
             return String::new();
         }
         let text = String::from_utf16_lossy(&inner.Anonymous.bstrVal);
-        text.chars().take(VALUE_CHARS).collect()
+        kept_text(control_type, text.chars().take(VALUE_CHARS).collect())
     }
 }
 
@@ -724,6 +797,17 @@ fn is_interactive(control_type: i32) -> bool {
 /// Keeps the elements worth showing to the model: visible, inside the window, and either
 /// interactive or named. Interactive ones come first when the list must be cut; the order of the
 /// tree (roughly top to bottom) is kept.
+/// `room` of `items`: half from the start, half from the end.
+fn both_ends(items: &[usize], room: usize) -> impl Iterator<Item = usize> + '_ {
+    let room = room.min(items.len());
+    let tail = room / 2;
+    let head = room - tail;
+    items[..head]
+        .iter()
+        .chain(&items[items.len() - tail..])
+        .copied()
+}
+
 pub fn select_elements(
     raw: Vec<RawElement>,
     window: &Rect,
@@ -744,33 +828,23 @@ pub fn select_elements(
         .filter(|e| seen.insert((e.name.clone(), e.control_type, e.rect.left, e.rect.top)))
         .collect();
 
+    // Controls come first, then text. When there are too many, both ends of the window are kept:
+    // its top (menus, headings) and its bottom (the newest messages of a chat, its text box and
+    // Send button), and the middle is left out.
     let keep: Vec<bool> = if visible.len() <= max {
         vec![true; visible.len()]
     } else {
-        let interactive = visible
-            .iter()
-            .filter(|e| is_interactive(e.control_type))
-            .count();
-        let mut room_for_text = max.saturating_sub(interactive);
-        let mut room_for_interactive = max;
-        visible
-            .iter()
-            .map(|e| {
-                if is_interactive(e.control_type) {
-                    if room_for_interactive > 0 {
-                        room_for_interactive -= 1;
-                        true
-                    } else {
-                        false
-                    }
-                } else if room_for_text > 0 {
-                    room_for_text -= 1;
-                    true
-                } else {
-                    false
-                }
-            })
-            .collect()
+        let (interactive, text): (Vec<usize>, Vec<usize>) =
+            (0..visible.len()).partition(|&i| is_interactive(visible[i].control_type));
+        let room_for_interactive = max.min(interactive.len());
+        let room_for_text = max - room_for_interactive;
+        let mut keep = vec![false; visible.len()];
+        for i in
+            both_ends(&interactive, room_for_interactive).chain(both_ends(&text, room_for_text))
+        {
+            keep[i] = true;
+        }
+        keep
     };
 
     visible
@@ -898,6 +972,48 @@ mod tests {
         // Tree order is kept: the two paragraphs that fit come before the button.
         assert_eq!(elements.last().unwrap().name, "Settings");
         assert_eq!(elements.iter().map(|e| e.id).collect::<Vec<_>>(), [1, 2, 3]);
+    }
+
+    #[test]
+    fn a_long_chat_keeps_its_newest_messages_and_its_text_box() {
+        let mut input = vec![raw("Search", 50004, (0, 0, 300, 20))];
+        for i in 0..40 {
+            input.push(raw(
+                &format!("Message {i}"),
+                50020,
+                (0, 30 + i * 10, 500, 38 + i * 10),
+            ));
+        }
+        input.push(raw("Type a message", 50004, (0, 460, 450, 480)));
+        input.push(raw("Send", 50000, (460, 460, 490, 480)));
+        let names: Vec<String> = select_elements(input, &WINDOW, "Chat", 9)
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "Search",
+                "Message 0",
+                "Message 1",
+                "Message 2",
+                "Message 37",
+                "Message 38",
+                "Message 39",
+                "Type a message",
+                "Send"
+            ]
+        );
+    }
+
+    #[test]
+    fn web_addresses_are_not_texts() {
+        assert_eq!(kept_text(50030, "https://example.com/?a=1".into()), "");
+        assert_eq!(
+            kept_text(50004, "https://example.com".into()),
+            "https://example.com"
+        );
+        assert_eq!(kept_text(50030, "Hello there".into()), "Hello there");
     }
 
     #[test]

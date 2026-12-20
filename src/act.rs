@@ -304,13 +304,22 @@ pub fn set_text(window: isize, control: &IUIAutomationElement, text: &str) -> Re
         bail!("that is a password field; Wayfinder never types into one");
     }
     unsafe {
-        if let Ok(p) = control.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+        // In a web page or a web-view app the page's own editor never hears of a text put in
+        // through UI Automation: the box shows it, but Send sends what the editor had (a draft,
+        // or nothing). There the text is typed, as a person would.
+        let web = control
+            .CurrentFrameworkId()
+            .is_ok_and(|f| String::from_utf16_lossy(&f) == "Chrome");
+        if !web
+            && let Ok(p) =
+                control.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
             && !p.CurrentIsReadOnly().map(|b| b.as_bool()).unwrap_or(true)
             && p.SetValue(&BSTR::from(text)).is_ok()
         {
             return Ok(Used::SetValue);
         }
-        // No Value pattern: focus the control and type, after selecting what is there.
+        // No Value pattern, or a web page: focus the control and type, after selecting what is
+        // there.
         control
             .SetFocus()
             .context("the field does not take the focus")?;

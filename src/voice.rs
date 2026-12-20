@@ -38,7 +38,7 @@ use crate::strings;
 use crate::teach::{self, Question, Sight};
 use crate::uia::{ForegroundWindow, Rect, UiElement};
 use crate::wake;
-use crate::{guest, screen, tts, uia};
+use crate::{capture, guest, screen, tts, uia};
 
 /// Silence after speech that ends the request.
 const END_SILENCE: Duration = Duration::from_millis(900);
@@ -878,15 +878,34 @@ impl Assistant {
         if read.is_empty() {
             return self.explain(request, lang, window, flags);
         }
-        let png = screen::picture(&window, self.config.screenshot_max_side).ok();
+        // Every monitor, with what blocked windows (and private ones, for Claude) show of
+        // themselves painted black.
+        let open: Vec<(uia::Rect, bool)> = uia::open_windows(64)
+            .iter()
+            .filter(|w| w.rect.left > -32000)
+            .map(|w| (w.rect, self.blocked(w) || (!local && self.is_private(w))))
+            .collect();
+        let pngs: Vec<Vec<u8>> = capture::monitors()
+            .into_iter()
+            .filter_map(|m| {
+                capture::monitor_without(m, &open)
+                    .and_then(|image| image.fit(self.config.screenshot_max_side).to_png())
+                    .map_err(|e| info!("a monitor could not be captured: {e:#}"))
+                    .ok()
+            })
+            .collect();
+        info!(
+            "{} monitor(s) captured, {} window(s) painted out",
+            pngs.len(),
+            open.iter().filter(|(_, hidden)| *hidden).count()
+        );
         let loading = format!("{}: {request}", say.loading);
         let Some(waited) = self.wait_for_local(local, &loading, &thinking, anchor, flags)? else {
             return Ok(Outcome::Cancelled);
         };
         let mut notes = preferences::notes(&preferences::load());
         notes.extend(self.conversation.notes(!local));
-        let words =
-            brain.answer_about_screen(request, lang, &read, &listed, png.as_deref(), &notes);
+        let words = brain.answer_about_screen(request, lang, &read, &listed, &pngs, &notes);
         self.servers.touch();
         let words = words?;
         if flags.cancelled() {
@@ -1054,6 +1073,13 @@ impl Assistant {
                 None
             }
         };
+        // Before a send: the question out loud, then the answer.
+        let ask = |question: &str| -> Option<String> {
+            let url = whisper.as_ref()?;
+            self.say(question, lang);
+            tts::wait_until_said(Duration::from_secs(30));
+            self.interjection(flags, url)
+        };
         let job = Task {
             request: task,
             lang,
@@ -1063,6 +1089,7 @@ impl Assistant {
             think: self.config.do_thinking && !State::load().quick_steps,
             pace: State::load().pace,
             hear: Some(&hear),
+            ask: Some(&ask),
         };
         let config = &self.config;
         let journal = &self.journal;

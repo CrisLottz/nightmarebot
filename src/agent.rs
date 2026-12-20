@@ -89,6 +89,9 @@ impl Gate for NoGate {
     }
 }
 
+/// Says a question out loud and returns what the user answered.
+pub type Ask<'a> = dyn Fn(&str) -> Option<String> + 'a;
+
 pub struct Task<'a> {
     pub request: &'a str,
     pub lang: Language,
@@ -102,6 +105,8 @@ pub struct Task<'a> {
     pub pace: Pace,
     /// Listens to the user when they tap Shift during the run ("para", or more to the task).
     pub hear: Option<&'a dyn Fn() -> Option<String>>,
+    /// Says a question out loud and returns what the user answered (before a send).
+    pub ask: Option<&'a Ask<'a>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -174,6 +179,8 @@ fn steps_until_the_end(
     let mut opened: Option<ForegroundWindow> = None;
     // Steps the model planned to follow the last one, in the same window.
     let mut queue: std::collections::VecDeque<Step> = std::collections::VecDeque::new();
+    // What the task last typed: the message a send sends.
+    let mut last_typed: Option<String> = None;
     let mut notes = task.notes.clone();
     for n in 1..=task.max_steps.max(1) {
         if !wait_while_paused(flags, &show, say, window.rect) {
@@ -315,7 +322,56 @@ fn steps_until_the_end(
                 say.drag_risky.replace("{name}", &what.name),
             ));
         }
-        let by_user = if let Some((rect, key)) = risky(&planned) {
+        // A message or a form to send: it is read back and the user answers by voice. Other
+        // risky steps, and a send nobody answered, are left to the user's own click or key.
+        let mut said_yes = false;
+        if risky(&planned).is_some()
+            && is_send(&planned)
+            && let Some(ask) = task.ask
+        {
+            let what = step.reply.trim().trim_end_matches(['.', '…', ' ']);
+            let message = last_typed
+                .clone()
+                .or_else(|| snapshot.values.last().map(|(_, v)| v.clone()))
+                .filter(|m| !m.trim().is_empty());
+            let question = match &message {
+                Some(m) => say
+                    .send_question
+                    .replace("{what}", what)
+                    .replace("{message}", &short(m.trim(), 300)),
+                None => say.send_question_bare.replace("{what}", what),
+            };
+            show(Status::Confirm, &question, anchor);
+            // What is sent and to whom stay out of the log.
+            info!("asking by voice before a send: {line}");
+            let answer = ask(&question);
+            if flags.cancel.load(Ordering::Relaxed) {
+                return Ok(Ending::Cancelled);
+            }
+            match answer.as_deref().map(intent::yes_or_no) {
+                Some(Some(true)) => {
+                    info!("the user said yes");
+                    said_yes = true;
+                }
+                Some(Some(false)) => {
+                    info!("the user said no");
+                    return Ok(Ending::Stopped(say.not_sent.into()));
+                }
+                Some(None) => {
+                    info!("the user answered with more to the task");
+                    if let Some(said) = answer {
+                        notes.push(format!(
+                            "Asked whether to send, the user said (it goes before the original \
+                             request where they differ): {said}"
+                        ));
+                    }
+                    queue.clear();
+                    continue;
+                }
+                None => info!("no answer heard: the send is left to the user"),
+            }
+        }
+        let by_user = if let Some((rect, key)) = risky(&planned).filter(|_| !said_yes) {
             let what = match key {
                 Some(_) => say.your_turn_key.replace("{key}", &step.text),
                 None => say.your_turn.to_string(),
@@ -361,6 +417,13 @@ fn steps_until_the_end(
             }
             false
         };
+        match &planned {
+            Planned::Use { action, text, .. } if action == "type" => {
+                last_typed = Some(text.clone())
+            }
+            Planned::Keys { text } => last_typed = Some(text.clone()),
+            _ => {}
+        }
         let scrolled = matches!(planned, Planned::Scroll { .. });
         steps.push(planned.into_done(by_user));
         std::thread::sleep(task.pace.settle());
@@ -756,6 +819,31 @@ fn risky(planned: &Planned) -> Option<(Option<Rect>, Option<u16>)> {
             Some((None, Some(shortcut.key.0)))
         }
         _ => None,
+    }
+}
+
+/// Whether a risky step sends something: a Send / Enviar button, or Enter.
+fn is_send(planned: &Planned) -> bool {
+    const SEND: &[&str] = &[
+        "send",
+        "enviar",
+        "envia",
+        "mandar",
+        "manda",
+        "reply",
+        "responder",
+        "post",
+        "publicar",
+        "submit",
+    ];
+    match planned {
+        Planned::Use {
+            action, element, ..
+        } if action == "click" => apps::plain(&element.name)
+            .split_whitespace()
+            .any(|w| SEND.contains(&w)),
+        Planned::Press { shortcut, .. } => shortcut.key == VK_RETURN,
+        _ => false,
     }
 }
 

@@ -24,7 +24,7 @@ By default everything runs on your own computer: the speech recognition, the mod
 ### What it does not do (yet)
 
 - **Hear you while it works or talks, unless you ask.** During a task, tap Shift to be heard; a spoken answer is cut short only by a new request or Esc, not by talking over it.
-- **Risky steps by itself.** Sending, deleting, paying, closing without saving, confirming: it points and waits for your click, every time. From the terminal those tasks stop there.
+- **Risky steps by itself.** Deleting, paying, closing without saving, confirming: it points and waits for your click, every time. Sending is read back to you and waits for your "sí". From the terminal those tasks stop there.
 - **Tasks in windows without accessible controls**: canvases, games, remote desktops, some old apps. There it can point and answer from a screenshot, but not act yet.
 - **Anything outside the windows**: no files, commands, web searches or messages of its own; it acts only through what a window offers, like you would. It never presses the Windows key and never types into a password field.
 - **Long tasks**: at most 12 steps (`max_steps`). With the local 4B model a task of more than a few steps often goes wrong; Claude is much steadier.
@@ -50,7 +50,7 @@ By default everything runs on your own computer: the speech recognition, the mod
 | **Tap Shift** during a task | Listens: "stop" / "para" ends it, anything else is added to the task |
 | Move the mouse or press a key during a task | Pauses; the hotkey goes on |
 | **Esc** | Stops whatever it is doing, at once |
-| It reaches a risky step | Points at it and waits up to a minute for your own click |
+| It reaches a risky step | Points at it and waits up to a minute for your own click; a send is read back and confirmed by voice |
 | You click the ring after an answer | Learns that it was right |
 
 ## Using it
@@ -116,7 +116,7 @@ La suma de los artículos de la lista es de 20.50.
 ### Another window, or the whole screen
 
 - **A window by its name**: a question that names another open window by its app or the end of its title ("what does the error in Notepad say?", "¿qué dice el correo en Outlook?", "resume el PDF en Chrome") is answered from that window, as if it were in front, without bringing it forward. Blocked windows and VM windows are never picked.
-- **The whole screen**: "what do I have open?", "summarize my screen", "¿qué tengo abierto?", "resume mi pantalla" reads the window in front and up to three more, each on its own as above, lists up to eight others by app and title, and answers about all of them, saying which window something is in. Only the front window's own picture is sent: never a capture of the whole screen, which would hold whatever is on top (a password manager, a chat). Blocked windows are left out altogether, and so are private windows when a Claude model answers (a private window in front makes the local model answer, as always). With the local 4B model it took about 10 s for four windows.
+- **The whole screen**: "what do I have open?", "summarize my screen", "¿qué tengo abierto?", "resume mi pantalla" reads the window in front and up to three more, each on its own as above, lists up to eight others by app and title, and answers about all of them, saying which window something is in. "Can you see both of my screens?", "¿qué ves?" go here too. With them goes a picture of each monitor, in which every blocked window, and every private window when a Claude model answers, is painted black where it shows (a private window covered by another one hides nothing of it; the windows are laid back to front). Blocked windows are left out of the text altogether, and so are private windows when a Claude model answers (a private window in front makes the local model answer, as always). With the local 4B model it took about 10 s for four windows.
 
 ## Follow-ups
 
@@ -171,7 +171,8 @@ Controls are used through UI Automation (Invoke, Select, Toggle, Expand, SetValu
 **The safety gate does not depend on the model:**
 
 - **You can take over at any time.** A key, a click, the wheel or moving the mouse pauses the task (shortcuts with Ctrl, Alt or Win do not, so the hotkeys work). The hotkey goes on; **Esc** stops at any moment.
-- **Risky steps are yours.** A control whose name means sending, deleting, paying, buying, closing, accepting, signing, installing or confirming ("Send", "Eliminar", "Don't save", "Yes" in a confirmation dialog…), in English or Spanish, and the shortcuts that send, delete or close (Enter with any modifier, Delete, Alt+F4, Ctrl+W, Ctrl+Q, Ctrl+D), are never used by Wayfinder. It points at the control and waits up to a minute for **your own physical click** on it (or the key); anything else you do stops the task. Input sent by programs, Wayfinder's included, cannot confirm.
+- **Risky steps are yours.** A control whose name means sending, deleting, paying, buying, closing, accepting, signing, installing or confirming ("Send", "Eliminar", "Don't save", "Yes" in a confirmation dialog…), in English or Spanish, and the shortcuts that send, delete or close (Enter with any modifier, Delete, Alt+F4, Ctrl+W, Ctrl+Q, Ctrl+D), are never used by Wayfinder on its own. It points at the control and waits up to a minute for **your own physical click** on it (or the key); anything else you do stops the task. Input sent by programs, Wayfinder's included, cannot confirm.
+- **Sending, confirmed by voice.** A step that sends (a Send / Enviar button, or Enter) is read back first, out loud and in the caption: to whom, as the model says it, and the message it typed ("Envío el mensaje a Ana: «llego a las 8». ¿Lo envío? Di sí o no."). "Sí", "envíalo", "dale", "yes" and the like send it; a plain "no" stops the task; anything else ("no, ponle un saludo") goes to the task as a correction and it plans again. When nothing is heard, the send waits for your own click or key, as above. A misheard word would reach a real person: that is why it is read back. What was sent and to whom are not written to the log.
 - It stays in the app it started in (following that app's dialogs) unless the task opens another app; with Claude it stops at a window in `private`. It never types into a password field, never reads blocked windows, stops after `max_steps` (12) and stops when it repeats the same step.
 
 The model reasons before each step (`do_thinking`). On a 4B model that is the difference between "12 × 7" done right and the model losing count (it typed 7 × 123456… without it); it costs about 5 s a step instead of 3. Measured on Windows Calculator with Holo3.1-4B:

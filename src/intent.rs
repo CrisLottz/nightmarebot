@@ -436,6 +436,21 @@ pub fn wants_tour(text: &str) -> bool {
 /// `apps::plain` leaves them (without "the", "el" or "la").
 const SCREEN_PHRASES: &[&str] = &[
     "my screen",
+    "my screens",
+    "both screens",
+    "my monitors",
+    "both monitors",
+    "can you see",
+    "do you see",
+    "what do you see",
+    "mis pantallas",
+    "ambas pantallas",
+    "dos pantallas",
+    "mis monitores",
+    "puedes ver",
+    "que ves",
+    "ves mi",
+    "ves mis",
     "on screen",
     "whole screen",
     "entire screen",
@@ -457,6 +472,64 @@ const SCREEN_PHRASES: &[&str] = &[
     "mis ventanas",
     "ventanas abiertas",
 ];
+
+/// The answer to "shall I send it?": `Some(true)` for yes, `Some(false)` for a plain no, `None`
+/// for anything else ("no, ponle un saludo"), which is more to the task.
+pub fn yes_or_no(text: &str) -> Option<bool> {
+    const YES: &[&str] = &[
+        "si",
+        "yes",
+        "yeah",
+        "yep",
+        "sure",
+        "ok",
+        "okay",
+        "vale",
+        "dale",
+        "claro",
+        "envialo",
+        "envia",
+        "enviar",
+        "mandalo",
+        "manda",
+        "send",
+        "hazlo",
+        "adelante",
+        "correcto",
+        "listo",
+        "afirmativo",
+        "go",
+    ];
+    const NO: &[&str] = &[
+        "no",
+        "nope",
+        "nah",
+        "cancel",
+        "cancela",
+        "cancelalo",
+        "para",
+        "espera",
+        "detente",
+        "stop",
+        "negativo",
+    ];
+    // Words that may go with a plain no: "no, no lo envíes todavía".
+    const WITH_NO: &[&str] = &[
+        "lo", "envies", "mandes", "todavia", "aun", "ya", "mejor", "gracias", "it", "dont", "send",
+        "yet", "thanks", "por", "favor", "please",
+    ];
+    let plain = without_fillers(text);
+    let words: Vec<&str> = plain.split_whitespace().collect();
+    if words.is_empty() {
+        return None;
+    }
+    if words.iter().any(|w| NO.contains(w)) {
+        let plain_no =
+            words.len() <= 6 && words.iter().all(|w| NO.contains(w) || WITH_NO.contains(w));
+        return plain_no.then_some(false);
+    }
+    (words.len() <= 6 && words.iter().any(|w| YES.contains(w))).then_some(true)
+}
 
 /// Whether a question is about the whole screen: "what do I have open?", "resume mi pantalla".
 pub fn wants_screen(text: &str) -> bool {
@@ -599,6 +672,26 @@ pub fn wants_answer(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_send_is_answered_yes_no_or_with_more() {
+        assert_eq!(yes_or_no("Sí."), Some(true));
+        assert_eq!(yes_or_no("Sí, envíalo"), Some(true));
+        assert_eq!(yes_or_no("Dale"), Some(true));
+        assert_eq!(yes_or_no("Yes, send it."), Some(true));
+        assert_eq!(yes_or_no("No."), Some(false));
+        assert_eq!(yes_or_no("No, no lo envíes todavía"), Some(false));
+        assert_eq!(yes_or_no("No, ponle un saludo primero"), None);
+        assert_eq!(yes_or_no("Cámbialo a mañana"), None);
+        assert_eq!(yes_or_no(""), None);
+    }
+
+    #[test]
+    fn questions_about_both_screens_are_about_the_screen() {
+        assert!(wants_screen("Can you see both of my screens?"));
+        assert!(wants_screen("¿Puedes ver mis dos pantallas?"));
+        assert!(wants_screen("¿Qué ves?"));
+    }
 
     #[test]
     fn commands_are_told_from_questions() {

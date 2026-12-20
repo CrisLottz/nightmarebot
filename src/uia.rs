@@ -8,7 +8,7 @@
 //! (`ElementFromHandleBuildCache` with a cache request for the subtree): asking for each property of
 //! each element separately would mean thousands of calls into the other app.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
@@ -22,10 +22,10 @@ use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation8, IUIAutomation, IUIAutomationElement, TreeScope_Subtree,
-    UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_IsEnabledPropertyId,
-    UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_NamePropertyId,
-    UIA_ValueValuePropertyId,
+    CUIAutomation8, IUIAutomation, IUIAutomationElement, IUIAutomationTreeWalker,
+    TreeScope_Subtree, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
+    UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
+    UIA_NamePropertyId, UIA_ValueValuePropertyId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW,
@@ -422,9 +422,17 @@ unsafe fn read_tree(hwnd: HWND) -> Result<Vec<RawElement>> {
         }
         request.SetTreeScope(TreeScope_Subtree)?;
         request.SetTreeFilter(&automation.ControlViewCondition()?)?;
-        let root = automation
-            .ElementFromHandleBuildCache(hwnd, &request)
-            .context("reading the window's accessibility tree")?;
+        let root = match automation.ElementFromHandleBuildCache(hwnd, &request) {
+            Ok(root) => root,
+            // Some apps (web views among them) send a tree UI Automation cannot read in one go
+            // ("Malformed Cacheresponse"): it is read control by control instead.
+            Err(e) => {
+                log::info!(
+                    "the tree could not be read in one go ({e}); reading it control by control"
+                );
+                return read_tree_live(&automation, hwnd);
+            }
+        };
 
         let mut out = Vec::new();
         walk(&root, 0, &mut out)?;
@@ -443,6 +451,94 @@ unsafe fn cached_text(element: &IUIAutomationElement, control_type: i32) -> Stri
             return String::new();
         }
         let Ok(value) = element.GetCachedPropertyValue(UIA_ValueValuePropertyId) else {
+            return String::new();
+        };
+        let inner = &value.Anonymous.Anonymous;
+        if inner.vt != windows::Win32::System::Variant::VT_BSTR {
+            return String::new();
+        }
+        let text = String::from_utf16_lossy(&inner.Anonymous.bstrVal);
+        text.chars().take(VALUE_CHARS).collect()
+    }
+}
+
+/// How many controls, and how long, a tree read control by control may take.
+const LIVE_LIMIT: usize = 1500;
+const LIVE_TIME: Duration = Duration::from_millis(2500);
+
+/// Reads the tree without a cache, one control at a time: slower, for windows whose tree cannot
+/// be read in one go.
+unsafe fn read_tree_live(automation: &IUIAutomation, hwnd: HWND) -> Result<Vec<RawElement>> {
+    unsafe {
+        let root = automation
+            .ElementFromHandle(hwnd)
+            .context("reading the window's accessibility tree")?;
+        let walker = automation.ControlViewWalker()?;
+        let started = Instant::now();
+        let mut out = Vec::new();
+        walk_live(&walker, &root, 0, &mut out, started);
+        if out.len() >= LIVE_LIMIT || started.elapsed() >= LIVE_TIME {
+            log::info!(
+                "read {} controls one by one in {} ms (cut short)",
+                out.len(),
+                started.elapsed().as_millis()
+            );
+        }
+        Ok(out)
+    }
+}
+
+unsafe fn walk_live(
+    walker: &IUIAutomationTreeWalker,
+    element: &IUIAutomationElement,
+    depth: usize,
+    out: &mut Vec<RawElement>,
+    started: Instant,
+) {
+    unsafe {
+        let control_type = element.CurrentControlType().map(|t| t.0).unwrap_or(0);
+        out.push(RawElement {
+            name: element
+                .CurrentName()
+                .map(|b| String::from_utf16_lossy(&b))
+                .unwrap_or_default(),
+            value: current_text(element, control_type),
+            control_type,
+            rect: element
+                .CurrentBoundingRectangle()
+                .map(Rect::from)
+                .unwrap_or_default(),
+            offscreen: element
+                .CurrentIsOffscreen()
+                .map(|b| b.as_bool())
+                .unwrap_or(false),
+        });
+        let full =
+            |out: &Vec<RawElement>| out.len() >= LIVE_LIMIT || started.elapsed() >= LIVE_TIME;
+        if depth > 60 || full(out) {
+            return;
+        }
+        let mut child = walker.GetFirstChildElement(element).ok();
+        while let Some(c) = child {
+            walk_live(walker, &c, depth + 1, out, started);
+            if full(out) {
+                return;
+            }
+            child = walker.GetNextSiblingElement(&c).ok();
+        }
+    }
+}
+
+/// `cached_text`, read live.
+unsafe fn current_text(element: &IUIAutomationElement, control_type: i32) -> String {
+    if control_type != 50004 && control_type != 50030 {
+        return String::new();
+    }
+    unsafe {
+        if element.CurrentIsPassword().is_ok_and(|p| p.as_bool()) {
+            return String::new();
+        }
+        let Ok(value) = element.GetCurrentPropertyValue(UIA_ValueValuePropertyId) else {
             return String::new();
         };
         let inner = &value.Anonymous.Anonymous;

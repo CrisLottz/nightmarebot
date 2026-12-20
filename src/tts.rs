@@ -63,6 +63,25 @@ pub fn kokoro_script() -> Result<PathBuf> {
 static PLAYING: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 /// Counts the calls to `stop`: a reply asked for before the last one is not said, or not finished.
 static STOPS: AtomicU64 = AtomicU64::new(0);
+/// Replies asked for, and the latest the voice is done with (said, cut short or replaced).
+static ASKED: AtomicU64 = AtomicU64::new(0);
+static FINISHED: AtomicU64 = AtomicU64::new(0);
+/// When the last sound played ends.
+static SOUND_ENDS: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Waits until every reply asked for has been said (at most `limit`): before listening for an
+/// answer, so the microphone does not hear the question.
+pub fn wait_until_said(limit: Duration) {
+    let started = Instant::now();
+    while started.elapsed() < limit {
+        let done = FINISHED.load(Ordering::SeqCst) >= ASKED.load(Ordering::SeqCst);
+        let ends = *SOUND_ENDS.lock().unwrap_or_else(|e| e.into_inner());
+        if done && ends.is_none_or(|e| Instant::now() >= e) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
 
 /// Plays a WAV file held in memory, without waiting for it to end.
 pub fn play(wav: Vec<u8>) {
@@ -432,6 +451,8 @@ enum Say {
         kokoro_url: String,
         /// `STOPS` when it was asked for: a `stop` since then cancels it.
         stops: u64,
+        /// Its number among the replies asked for (`ASKED`).
+        id: u64,
     },
 }
 
@@ -475,6 +496,7 @@ impl Speaker {
             voice,
             kokoro_url,
             stops: STOPS.load(Ordering::SeqCst),
+            id: ASKED.fetch_add(1, Ordering::SeqCst) + 1,
         });
     }
 }
@@ -504,10 +526,12 @@ fn speak_replies(rx: Receiver<Say>) {
             voice,
             kokoro_url,
             stops,
+            id,
         } = next;
         let voice = voice.as_str();
         let stopped = || STOPS.load(Ordering::SeqCst) != stops;
         if stopped() {
+            FINISHED.fetch_max(id, Ordering::SeqCst);
             continue;
         }
         let kokoro = settings.engine.eq_ignore_ascii_case("kokoro");
@@ -557,6 +581,7 @@ fn speak_replies(rx: Receiver<Say>) {
             }
             // A little past its length, so the next part does not cut off its last sound.
             let ends = Instant::now() + wav_length(&wav) + Duration::from_millis(80);
+            *SOUND_ENDS.lock().unwrap_or_else(|e| e.into_inner()) = Some(ends);
             play(wav);
             index += 1;
             let Some(part) = parts.get(index) else {
@@ -585,6 +610,7 @@ fn speak_replies(rx: Receiver<Say>) {
                 break;
             }
         }
+        FINISHED.fetch_max(id, Ordering::SeqCst);
     }
 }
 

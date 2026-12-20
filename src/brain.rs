@@ -502,14 +502,24 @@ impl Brain {
         lang: Language,
         read: &[UiSnapshot],
         listed: &[String],
-        png: Option<&[u8]>,
+        pngs: &[Vec<u8>],
         notes: &[String],
     ) -> Result<Words> {
         let started = Instant::now();
-        let prompt = screen_prompt(request, lang, read, listed, notes);
+        let mut prompt = screen_prompt(request, lang, read, listed, notes);
+        if !pngs.is_empty() {
+            prompt.insert_str(
+                0,
+                &format!(
+                    "The pictures show the {} monitor(s), left to right. Black areas are \
+                     private windows kept out: say nothing about them.\n",
+                    pngs.len()
+                ),
+            );
+        }
         log::debug!("screen prompt: {} characters", prompt.chars().count());
         let mut user = Vec::new();
-        if let Some(png) = png {
+        for png in pngs {
             let image = base64::engine::general_purpose::STANDARD.encode(png);
             user.push(json!({ "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{image}") } }));
         }
@@ -692,7 +702,8 @@ pub fn step_prompt(
          next step depends on what this one shows. After them you see the window again and say \
          \"done\" only when it shows the result the user asked for. \
          {BEHIND_A_MENU_LIST} Write `reply` first, in {}: for a step, a few words on what you do \
-         now; for \"done\" or \"stop\", the result or the reason.",
+         now (for a step that sends a message or a mail, say to whom: it is read back to the user \
+         before it goes); for \"done\" or \"stop\", the result or the reason.",
         lang.name()
     ));
     out

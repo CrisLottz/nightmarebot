@@ -107,7 +107,9 @@ const ID_CLEAR: usize = 12;
 const ID_THINK: usize = 13;
 /// "Language you speak": detect it, Spanish, English.
 const ID_SPEECH: usize = 20;
-const SPEECH_CHOICES: [&str; 3] = ["", "es", "en"];
+const SPEECH_CHOICES: [&str; 2] = ["es", "en"];
+/// "Voice": the voices of `tts::VOICES`, by their index.
+const ID_VOICE: usize = 60;
 /// "Speed of the steps": deliberate, balanced, fast.
 const ID_PACE: usize = 30;
 const ID_CAPTION_STYLE: usize = 40;
@@ -899,6 +901,14 @@ fn show_menu(hwnd: HWND) {
             let _ = DestroyMenu(paces);
             return;
         };
+        let Ok(voices) = CreatePopupMenu() else {
+            let _ = DestroyMenu(menu);
+            let _ = DestroyMenu(models);
+            let _ = DestroyMenu(languages);
+            let _ = DestroyMenu(paces);
+            let _ = DestroyMenu(captions);
+            return;
+        };
         let item = |m: HMENU, flags, id: usize, text: &str| {
             let _ = AppendMenuW(m, flags, id, &HSTRING::from(text));
         };
@@ -918,21 +928,46 @@ fn show_menu(hwnd: HWND) {
             item(models, MF_STRING | check, ID_MODEL + i, &choice.name);
         }
         item(menu, MF_POPUP, models.0 as usize, ui.model);
-        let speech = State::load().speech_language;
+        let state = State::load();
+        let language = state.language(&config.ui_language);
         for (i, code) in SPEECH_CHOICES.iter().enumerate() {
-            let check = if speech == *code {
+            let check = if language.code() == *code {
                 MF_CHECKED
             } else {
                 Default::default()
             };
-            let label = match *code {
-                "es" => "Español",
-                "en" => "English",
-                _ => ui.detect_language,
-            };
+            let label = if *code == "es" { "Español" } else { "English" };
             item(languages, MF_STRING | check, ID_SPEECH + i, label);
         }
         item(menu, MF_POPUP, languages.0 as usize, ui.speech_language);
+        if config.voice.speak {
+            let current = tts::voice_for(language, &config.voice, &state).1;
+            let mut online = false;
+            for (i, voice) in tts::VOICES.iter().enumerate() {
+                if voice.lang != language {
+                    continue;
+                }
+                if voice.online && !online {
+                    online = true;
+                    let _ = AppendMenuW(voices, MF_SEPARATOR, 0, PCWSTR::null());
+                }
+                let check = if current == voice.id {
+                    MF_CHECKED
+                } else {
+                    Default::default()
+                };
+                let gender = if voice.female { ui.female } else { ui.male };
+                let label = if voice.online {
+                    format!("{} — {gender}, {}", voice.name, ui.online)
+                } else {
+                    format!("{} — {gender}", voice.name)
+                };
+                item(voices, MF_STRING | check, ID_VOICE + i, &label);
+            }
+            item(menu, MF_POPUP, voices.0 as usize, ui.voice);
+        } else {
+            let _ = DestroyMenu(voices);
+        }
         let pace = State::load().pace;
         for (i, choice) in Pace::ALL.iter().enumerate() {
             let check = if pace == *choice {
@@ -1153,12 +1188,21 @@ fn show_menu(hwnd: HWND) {
             }
         }
         ID_QUIT => quit(),
+        id if (ID_VOICE..ID_VOICE + tts::VOICES.len()).contains(&id) => {
+            let voice = &tts::VOICES[id - ID_VOICE];
+            info!("voice for {:?}: {}", voice.lang, voice.id);
+            let mut state = State::load();
+            match voice.lang {
+                crate::brain::Language::Spanish => state.voice_es = voice.id.to_string(),
+                crate::brain::Language::English => state.voice_en = voice.id.to_string(),
+            }
+            if let Err(e) = state.save() {
+                warn!("could not save the voice: {e:#}");
+            }
+        }
         id if (ID_SPEECH..ID_SPEECH + SPEECH_CHOICES.len()).contains(&id) => {
             let code = SPEECH_CHOICES[id - ID_SPEECH];
-            info!(
-                "language spoken: {}",
-                if code.is_empty() { "detected" } else { code }
-            );
+            info!("language: {code} (menu, listening, replies and voice)");
             let state = State {
                 speech_language: code.to_string(),
                 ..State::load()

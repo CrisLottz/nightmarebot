@@ -102,7 +102,10 @@ impl Server {
     /// The Kokoro voice's server, when the settings use it (see `tts`).
     pub fn kokoro(config: &Config) -> Option<Self> {
         let c = &config.voice;
-        if !c.uses_kokoro() {
+        // A voice picked in the menu is said by this server whatever the settings' engine.
+        let state = crate::config::State::load();
+        let picked = !state.voice_es.is_empty() || !state.voice_en.is_empty();
+        if !(c.uses_kokoro() || (c.speak && picked)) {
             return None;
         }
         let script = match crate::tts::kokoro_script() {

@@ -68,7 +68,8 @@ The microphone is opened when you press the hotkey and closed as soon as you sto
 The icon's menu:
 
 - **Model**: switch between the models listed in the settings (for example a computer-use model, a general one, or [Claude](#claude-optional-and-paid)). The new one loads on the next request.
-- **Language you speak**: Spanish, English, or detect it on each request. Pick yours if you speak one language: when Whisper guesses wrong (a request that starts with an English name, such as the wake word, tips it towards English), it translates the request instead of writing it down.
+- **Language**: Spanish or English, for everything at once: the menu and captions, what Whisper listens for, the replies and their voice. Nothing is detected: with Spanish picked, a request is written down as Spanish and answered in Spanish. (Whisper guessing the language got it wrong often enough to matter: a request that starts with an English name, such as the wake word, tipped it towards English, and then it translates the request instead of writing it down.) Before a pick, it is the language of Windows or `ui_language`.
+- **Voice** (with spoken answers on): female and male voices for the language picked, the local Kokoro voices first, then Microsoft's online neural voices, marked as such because the reply's text goes to Microsoft to be said (see [Spoken answers](#spoken-answers)).
 - **Free the memory now**: unloads both models at once, before a game for instance. They also unload by themselves after 30 idle minutes (`idle_unload_minutes`).
 - **Open settings**, **Open logs**, **Open what it learned**, **Open my preferences**, **Forget my preferences** (see [Preferences](#preferences)), **Clear the drawings** (see [What it draws](#what-it-draws)), **Speed of the steps** (see [Do it](#do-it)), **Caption** (its style and size: see [What it draws](#what-it-draws)), **Think before each step** (see [Choosing a tier](#choosing-a-tier)), **Start with Windows** (a value under your user's `Run` key; no admin rights).
 - **Listen for "Wayfinder"**: the wake word, on and off (when the settings enable it).
@@ -236,12 +237,14 @@ Then bring the VM's window to the front and ask, or say "do it", as usual.
 
 ## Spoken answers
 
-With `[voice] speak = true` it also says the answer, in the language you asked in, and how a task ended. A new request, or Esc, cuts it short. Two voices:
+With `[voice] speak = true` it also says the answer, in the language picked in the menu, and how a task ended. A new request, or Esc, cuts it short. Two voices:
 
 | `engine` | What | Setup | A short answer |
 | --- | --- | --- | --- |
 | `windows` | The voices installed in Windows (Settings → Time & language → Speech), through WinRT | none; a language with no voice installed stays silent | about 0.2 s |
 | `kokoro` | [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) (Apache 2.0), a small neural voice that sounds far more natural, in English and Spanish among others | a Python with `kokoro-onnx`, and its two model files | about 1.5 s a sentence on 2 CPU threads |
+
+**Online voices.** The same server also says replies in Microsoft's online neural voices (the menu's **Voice** lists the best of them, such as Dalia, Jorge, Elvira, Ava and Andrew; any other is `spanish = "edge:<voice name>"` in `[voice]`). They are free and sound natural, but the text of each reply goes to Microsoft's speech service, so they are off until you pick one, and the menu says it. They need `pip install edge-tts` in the Python that runs Kokoro; the sound comes back as MP3, which Wayfinder decodes itself.
 
 Kokoro runs in a small local server (`tts/kokoro_server.py`, built into Wayfinder and written next to its data) that starts and stops with the model servers, listens on 127.0.0.1 only, runs at low priority and never logs what it says. It runs on the CPU: Kokoro's model does not run on DirectML today (it stops at one of its layers), and if that Python has `onnxruntime-directml` the server finds out while loading and uses the CPU. The answer is on screen first and the voice follows a sentence at a time: the first sentence is heard about 1.5 s after the answer, and the next is made while it plays. `threads = 4` in `[voice]` makes each sentence about a quarter faster, for more CPU while it speaks.
 
@@ -351,9 +354,9 @@ All of them are click-through, always-on-top layered windows that never take the
 | Screen model | [Holo3.1-4B](https://huggingface.co/Hcompany) (Apache 2.0), a 4B vision model trained to use computers, in [llama.cpp](https://github.com/ggml-org/llama.cpp) `llama-server` | GPU (Vulkan, so AMD and NVIDIA alike), about 4 GB of VRAM |
 | Wake word | openWakeWord's melspectrogram and speech-embedding models (in tract), then a small network per name | CPU, about 4 ms every 80 ms |
 | Guest agent | `wayfinder-guest.exe` inside a Hyper-V VM: UI Automation there, over a Hyper-V socket | the VM's CPU, only when asked |
-| Voice | Windows' own voices, or [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) through kokoro-onnx (optional), a sentence at a time | CPU, about 1.5 s before the first sentence |
+| Voice | Windows' own voices, or [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) through kokoro-onnx (optional), or Microsoft's online neural voices through edge-tts when picked (the reply's text goes to Microsoft), a sentence at a time | CPU, about 1.5 s before the first sentence |
 | Claude (optional) | A Claude model through the Anthropic API, picked in the Model menu; never for private windows | Anthropic's servers, paid per question |
-| Speech | Whisper large-v3-turbo in [whisper.cpp](https://github.com/ggml-org/whisper.cpp) `whisper-server`, language detected per request; its encoder looks at 15 s of audio instead of 30, which halves the time per request (0.6 s for a short question) | GPU, about 1.6 GB of VRAM |
+| Speech | Whisper large-v3-turbo in [whisper.cpp](https://github.com/ggml-org/whisper.cpp) `whisper-server`, in the language picked in the menu, with a short prompt of everyday requests in that language; its encoder looks at 15 s of audio instead of 30, which halves the time per request (0.6 s for a short question) | GPU, about 1.6 GB of VRAM |
 
 The model servers are started on first use as hidden child processes inside a Windows job object, so they can never outlive Wayfinder, and they are stopped after 30 idle minutes (configurable) to give the memory back.
 

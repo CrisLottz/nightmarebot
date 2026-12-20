@@ -59,7 +59,11 @@ pub struct Strings {
     pub speak_answers: &'static str,
     pub private_needs_local: &'static str,
     pub speech_language: &'static str,
-    pub detect_language: &'static str,
+    /// The voice submenu, and how each voice is described: female, male, and an online one.
+    pub voice: &'static str,
+    pub female: &'static str,
+    pub male: &'static str,
+    pub online: &'static str,
     pub action_speed: &'static str,
     /// Deliberate, balanced, fast.
     pub paces: [&'static str; 3],
@@ -147,8 +151,11 @@ pub static EN: Strings = Strings {
     no_guest: "This VM has no Wayfinder agent: run wayfinder-guest.exe inside it",
     speak_answers: "Say the answers out loud",
     private_needs_local: "This window is private and Claude never sees private windows: add a local model to the settings to ask about it.",
-    speech_language: "Language you speak",
-    detect_language: "Detect it on each request",
+    speech_language: "Language (menu, listening, replies)",
+    voice: "Voice",
+    female: "female",
+    male: "male",
+    online: "online: the reply text goes to Microsoft",
     action_speed: "Speed of the steps",
     paces: ["Deliberate", "Balanced", "Fast"],
     caption: "Caption",
@@ -232,8 +239,11 @@ pub static ES: Strings = Strings {
     no_guest: "Esta VM no tiene el agente de Wayfinder: abre wayfinder-guest.exe dentro de ella",
     speak_answers: "Decir las respuestas en voz alta",
     private_needs_local: "Esta ventana es privada y Claude nunca ve ventanas privadas: agrega un modelo local en la configuración para preguntar por ella.",
-    speech_language: "Idioma en que hablas",
-    detect_language: "Detectarlo en cada petición",
+    speech_language: "Idioma (menú, escucha, respuestas)",
+    voice: "Voz",
+    female: "femenina",
+    male: "masculina",
+    online: "en línea: el texto de la respuesta va a Microsoft",
     action_speed: "Velocidad de los pasos",
     paces: ["Pausada", "Equilibrada", "Rápida"],
     caption: "Texto en pantalla",
@@ -279,8 +289,10 @@ pub fn for_language(lang: Language) -> &'static Strings {
 }
 
 /// The interface language: `setting` ("es", "en") or, when empty, Windows' display language.
+/// The menu's and captions' words: the language picked in the menu, else `setting` (the
+/// settings' `ui_language`) or Windows'.
 pub fn interface(setting: &str) -> &'static Strings {
-    for_language(interface_language(setting))
+    for_language(crate::config::State::load().language(setting))
 }
 
 pub fn interface_language(setting: &str) -> Language {

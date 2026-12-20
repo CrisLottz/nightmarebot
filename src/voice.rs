@@ -40,6 +40,17 @@ use crate::uia::{ForegroundWindow, Rect, UiElement};
 use crate::wake;
 use crate::{capture, guest, screen, tts, uia};
 
+/// How a task came to be done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DoAs {
+    /// Asked for with "do it" (its hotkey or "hazlo…").
+    Asked,
+    /// Heard as a command: shown first, so a misheard one can still be stopped.
+    Auto,
+    /// "Enséñame cómo…": a lesson, where the user does each click.
+    Lesson,
+}
+
 /// Silence after speech that ends the request.
 const END_SILENCE: Duration = Duration::from_millis(900);
 /// With no speech at all for this long, there is no request.
@@ -422,7 +433,7 @@ impl Assistant {
                 let (app, private) = (window.app.clone(), self.is_private(&window));
                 let result = self.start_servers().and_then(|_| {
                     let lang = State::load().language(&self.config.ui_language);
-                    self.do_task(task, lang, window, flags, &|_| {}, false)
+                    self.do_task(task, lang, window, flags, &|_| {}, DoAs::Asked)
                 });
                 self.remember(&result, &app, private);
                 result
@@ -636,7 +647,8 @@ impl Assistant {
             } else {
                 (task, lang)
             };
-            return self.do_task(&task, lang, window, flags, phase, auto);
+            let how = if auto { DoAs::Auto } else { DoAs::Asked };
+            return self.do_task(&task, lang, window, flags, phase, how);
         }
 
         // "No, it's in the View menu" right after an answer in the same window: ask the same
@@ -676,10 +688,14 @@ impl Assistant {
         let teach = !obey
             || intent::wants_teaching(&heard.text)
             || (conversation::follows_up(&heard.text) && self.conversation.last_pointed());
+        // "Enséñame cómo…", "show me how…": a lesson, across windows, one pointer at a time.
+        if obey && intent::wants_teaching(&heard.text) {
+            return self.do_task(&heard.text, lang, window, flags, phase, DoAs::Lesson);
+        }
         if teach {
             return self.point(&heard.text, lang, window, flags, None);
         }
-        self.do_task(&heard.text, lang, window, flags, phase, true)
+        self.do_task(&heard.text, lang, window, flags, phase, DoAs::Auto)
     }
 
     /// Keeps a preference, or forgets them all, and says so.
@@ -1013,8 +1029,9 @@ impl Assistant {
         window: ForegroundWindow,
         flags: &Flags,
         phase: &dyn Fn(Phase),
-        auto: bool,
+        how: DoAs,
     ) -> Result<Outcome> {
+        let (auto, teach) = (how == DoAs::Auto, how == DoAs::Lesson);
         let anchor = Some(window.rect);
         let say = strings::for_language(lang);
         self.last = None;
@@ -1073,6 +1090,7 @@ impl Assistant {
                 None
             }
         };
+        let say_aloud = |text: &str| self.say(text, lang);
         // Before a send: the question out loud, then the answer.
         let ask = |question: &str| -> Option<String> {
             let url = whisper.as_ref()?;
@@ -1090,6 +1108,8 @@ impl Assistant {
             pace: State::load().pace,
             hear: Some(&hear),
             ask: Some(&ask),
+            teach,
+            say_aloud: Some(&say_aloud),
         };
         let config = &self.config;
         let journal = &self.journal;

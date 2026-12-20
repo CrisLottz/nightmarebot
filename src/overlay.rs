@@ -18,7 +18,10 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use tiny_skia::{FillRule, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::{
+    Color, FillRule, GradientStop, IntSize, LinearGradient, Mask, Paint, Path, PathBuilder, Pixmap,
+    PixmapPaint, Point, RadialGradient, Shader, SpreadMode, Stroke, Transform,
+};
 use windows::Win32::Foundation::{
     COLORREF, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SIZE,
     WPARAM,
@@ -42,8 +45,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
+use crate::config::{CaptionSize, CaptionStyle};
 use crate::text::{Fonts, Pen, Weight};
 use crate::uia::Rect;
+use crate::{capture, glass};
 
 const ACCENT: [u8; 4] = [255, 61, 127, 255];
 const RING_SHADOW: [u8; 4] = [0, 0, 0, 110];
@@ -56,6 +61,9 @@ const TEXT: [u8; 4] = [255, 255, 255, 245];
 const PULSE_SECONDS: f32 = 1.8;
 const PULSE_PERIOD: f32 = 0.6;
 const FRAME_MS: u32 = 33;
+/// How often the glass behind the caption is copied and blurred again while it stays on screen:
+/// often enough to follow a page that scrolls behind it, rarely enough to cost next to nothing.
+const GLASS_REFRESH: Duration = Duration::from_millis(300);
 /// The most drawings on screen at once (a tour, or answers kept side by side).
 const MAX_MARKS: usize = 6;
 /// How long kept drawings stay, unless cleared first.
@@ -111,6 +119,15 @@ pub struct Options {
     pub visible_to_capture: bool,
     /// The color of the rings, labels and answers (the `accent` setting), instead of the default.
     pub accent: Option<[u8; 3]>,
+    /// How the caption looks, as picked in the menu.
+    pub caption: Caption,
+}
+
+/// How the caption under the window looks: its style and its size.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Caption {
+    pub style: CaptionStyle,
+    pub size: CaptionSize,
 }
 
 /// A color written as `#RRGGBB` (or `RRGGBB`).
@@ -143,6 +160,8 @@ enum Command {
         anchor: Option<Rect>,
     },
     Hide,
+    /// Another style or size for the caption, from the menu.
+    Caption(Caption),
     QuitWhenIdle,
     Quit,
 }
@@ -226,6 +245,11 @@ impl Overlay {
         self.send(Command::Hide);
     }
 
+    /// Draws the caption in another style or size from now on.
+    pub fn caption(&self, caption: Caption) {
+        self.send(Command::Caption(caption));
+    }
+
     /// A handle another thread can use to take everything off the screen (Esc, while the thread
     /// that owns the overlay is waiting for the model).
     pub fn remote(&self) -> Remote {
@@ -260,7 +284,22 @@ pub struct Remote {
 
 impl Remote {
     pub fn hide(&self) {
-        if self.tx.send(Command::Hide).is_ok() {
+        self.send(Command::Hide);
+    }
+
+    /// Draws the caption in another style or size from now on, and shows `sample` in it at the
+    /// bottom of the screen for a few seconds, so the choice can be seen.
+    pub fn caption(&self, caption: Caption, sample: &str) {
+        self.send(Command::Caption(caption));
+        self.send(Command::Status {
+            status: Status::Answer,
+            text: sample.to_string(),
+            anchor: None,
+        });
+    }
+
+    fn send(&self, command: Command) {
+        if self.tx.send(command).is_ok() {
             unsafe {
                 let _ = PostThreadMessageW(self.thread_id, WM_APP, WPARAM(0), LPARAM(0));
             }
@@ -289,6 +328,16 @@ struct PointState {
     number: Option<usize>,
 }
 
+/// The glass drawn behind the caption, with its shadow, sheen and edge: built from a copy of the
+/// screen and kept between frames, since copying and blurring on every frame of the pulse would
+/// cost CPU for nothing.
+struct GlassSurface {
+    /// Where on the screen it goes (the caption and the margin for its shadow).
+    area: Rect,
+    taken: Instant,
+    pixmap: Pixmap,
+}
+
 struct PillState {
     status: Status,
     text: String,
@@ -301,6 +350,12 @@ struct Ui {
     fonts: Fonts,
     point_seconds: f32,
     accent: [u8; 4],
+    caption: Caption,
+    /// The overlay shows up in screen captures (recording a demo): the glass cannot copy the
+    /// screen while the caption is on it, or it would blur itself.
+    visible_to_capture: bool,
+    /// The glass behind the caption, kept between frames.
+    glass: Option<GlassSurface>,
     rings: Vec<Layer>,
     pill: Layer,
     points: Vec<PointState>,
@@ -444,6 +499,9 @@ impl Ui {
                 fonts: Fonts::load(),
                 point_seconds: options.point_seconds.max(1.0),
                 accent,
+                caption: options.caption,
+                visible_to_capture: options.visible_to_capture,
+                glass: None,
                 rings,
                 pill: make()?,
                 points: Vec::new(),
@@ -568,7 +626,15 @@ impl Ui {
                 self.clear_points();
                 self.hide_cursor();
                 self.pill_state = None;
+                self.glass = None;
                 self.pill.hide();
+            }
+            Command::Caption(caption) => {
+                self.caption = caption;
+                self.glass = None;
+                if self.pill_state.is_some() {
+                    self.draw_pill();
+                }
             }
             Command::QuitWhenIdle => self.quit_when_idle = true,
             Command::Quit => return false,
@@ -667,6 +733,7 @@ impl Ui {
         if let Some(pill) = &self.pill_state {
             if pill.until.is_some_and(|until| now >= until) {
                 self.pill_state = None;
+                self.glass = None;
                 self.pill.hide();
             } else if pill.status.animated() {
                 self.draw_pill();
@@ -845,60 +912,424 @@ impl Ui {
 
     fn draw_pill(&mut self) {
         let Some(pill) = &self.pill_state else { return };
-        let monitor = monitor_for(&pill.anchor.unwrap_or(Rect {
+        let (status, since, anchor) = (pill.status, pill.since, pill.anchor);
+        let monitor = monitor_for(&anchor.unwrap_or(Rect {
             left: 0,
             top: 0,
             right: 1,
             bottom: 1,
         }));
-        let s = monitor.scale;
+        let s = monitor.scale * self.caption.size.scale();
+        let max_w = (560.0 * s).min(monitor.work.width() as f32 * 0.9);
+        let layout = PillLayout::new(&self.fonts, &pill.text, s, max_w, self.caption.style);
+        let place = place_pill(
+            layout.size,
+            anchor.as_ref(),
+            &monitor.work,
+            (10.0 * monitor.scale) as i32,
+        );
+        let mut color = status.color(self.accent);
+        if status.animated() {
+            let t = since.elapsed().as_secs_f32();
+            let wave = 0.5 + 0.5 * (t * std::f32::consts::TAU / 1.1).sin();
+            color[3] = (255.0 * (0.35 + 0.65 * wave)) as u8;
+        }
+        let (mut pixmap, margin) = match self.caption.style {
+            CaptionStyle::Classic => match classic_surface(&layout, s) {
+                Some(p) => (p, 0),
+                None => return,
+            },
+            CaptionStyle::Glass => {
+                let margin = glass_margin(s);
+                let area = Rect {
+                    left: place.left - margin,
+                    top: place.top - margin,
+                    right: place.right + margin,
+                    bottom: place.bottom + margin,
+                };
+                // While the caption is on screen and the overlay shows in captures, a new copy
+                // of the screen would hold the caption itself: keep the glass already made.
+                let frozen = self.visible_to_capture && self.pill.visible;
+                let fresh = self.glass.as_ref().is_some_and(|g| {
+                    g.area == area && (frozen || g.taken.elapsed() < GLASS_REFRESH)
+                });
+                if !fresh {
+                    let behind = (!frozen)
+                        .then(|| screen_backdrop(area, monitor.rect, margin, s))
+                        .flatten();
+                    let Some(pixmap) = glass_surface(&layout, margin, s, behind.as_ref()) else {
+                        return;
+                    };
+                    self.glass = Some(GlassSurface {
+                        area,
+                        taken: Instant::now(),
+                        pixmap,
+                    });
+                }
+                match &self.glass {
+                    Some(g) => (g.pixmap.clone(), margin),
+                    None => return,
+                }
+            }
+        };
+        draw_pill_content(
+            &self.fonts,
+            &mut pixmap,
+            &layout,
+            color,
+            self.caption.style,
+            margin as f32,
+            s,
+        );
+        self.pill
+            .present(&pixmap, place.left - margin, place.top - margin);
+    }
+}
+
+/// The caption's text laid out at a scale: where everything goes, for both styles.
+struct PillLayout {
+    lines: Vec<String>,
+    px: f32,
+    line_h: f32,
+    ascent: f32,
+    pad_x: f32,
+    pad_y: f32,
+    dot: f32,
+    gap: f32,
+    /// The caption's own size, without the room for the glass's shadow.
+    size: (i32, i32),
+    radius: f32,
+}
+
+impl PillLayout {
+    fn new(fonts: &Fonts, text: &str, s: f32, max_w: f32, style: CaptionStyle) -> Self {
         let px = 15.0 * s;
-        let line_h = self.fonts.line_height(Weight::Regular, px);
-        let lines = self
-            .fonts
-            .wrap(&pill.text, Weight::Regular, px, 560.0 * s, 8);
+        let line_h = fonts.line_height(Weight::Regular, px);
+        let lines = fonts.wrap(text, Weight::Regular, px, max_w, 8);
         let text_w = lines
             .iter()
-            .map(|l| self.fonts.width(l, Weight::Regular, px))
+            .map(|l| fonts.width(l, Weight::Regular, px))
             .fold(0.0, f32::max);
-        let (pad_x, pad_y, dot, gap) = (16.0 * s, 10.0 * s, 10.0 * s, 10.0 * s);
+        let (pad_x, pad_y) = match style {
+            CaptionStyle::Classic => (16.0 * s, 10.0 * s),
+            CaptionStyle::Glass => (18.0 * s, 12.0 * s),
+        };
+        let (dot, gap) = (10.0 * s, 10.0 * s);
         let text_h = (lines.len().max(1) as f32 * line_h).max(dot);
         let size = (
             (pad_x + dot + gap + text_w + pad_x).ceil() as i32,
             (text_h + 2.0 * pad_y).ceil() as i32,
         );
-        let place = place_pill(size, pill.anchor.as_ref(), &monitor.work, (10.0 * s) as i32);
-        let Some(mut pixmap) = Pixmap::new(size.0 as u32, size.1 as u32) else {
-            return;
+        let round = match style {
+            CaptionStyle::Classic => 20.0 * s,
+            CaptionStyle::Glass => 16.0 * s,
         };
-        let (w, h) = (size.0 as f32, size.1 as f32);
-        if let Some(path) = rounded(0.5, 0.5, w - 1.0, h - 1.0, (h / 2.0).min(20.0 * s)) {
-            fill(&mut pixmap, &path, PANEL);
-            stroke(&mut pixmap, &path, PANEL_EDGE, 1.0 * s);
+        Self {
+            ascent: fonts.ascent(Weight::Regular, px),
+            lines,
+            px,
+            line_h,
+            pad_x,
+            pad_y,
+            dot,
+            gap,
+            size,
+            radius: (size.1 as f32 / 2.0).min(round),
         }
-        let mut color = pill.status.color(self.accent);
-        if pill.status.animated() {
-            let t = pill.since.elapsed().as_secs_f32();
-            let wave = 0.5 + 0.5 * (t * std::f32::consts::TAU / 1.1).sin();
-            color[3] = (255.0 * (0.35 + 0.65 * wave)) as u8;
-        }
-        let dot_cy = pad_y + line_h / 2.0;
-        if let Some(path) = PathBuilder::from_circle(pad_x + dot / 2.0, dot_cy, dot / 2.0) {
-            fill(&mut pixmap, &path, color);
-        }
-        let ascent = self.fonts.ascent(Weight::Regular, px);
-        for (i, line) in lines.iter().enumerate() {
-            let baseline = pad_y + ascent + i as f32 * line_h;
-            let pen = Pen {
-                weight: Weight::Regular,
-                px,
-                rgba: TEXT,
-            };
-            self.fonts
-                .draw(&mut pixmap, line, &pen, pad_x + dot + gap, baseline);
-        }
-        self.pill.present(&pixmap, place.left, place.top);
     }
+}
+
+/// The classic caption: a solid dark pill with a faint edge.
+fn classic_surface(layout: &PillLayout, s: f32) -> Option<Pixmap> {
+    let mut pixmap = Pixmap::new(layout.size.0 as u32, layout.size.1 as u32)?;
+    let (w, h) = (layout.size.0 as f32, layout.size.1 as f32);
+    if let Some(path) = rounded(0.5, 0.5, w - 1.0, h - 1.0, layout.radius) {
+        fill(&mut pixmap, &path, PANEL);
+        stroke(&mut pixmap, &path, PANEL_EDGE, 1.0 * s);
+    }
+    Some(pixmap)
+}
+
+/// The room around the glass caption for its shadow (and for the blur to have pixels to take
+/// from at the edges).
+fn glass_margin(s: f32) -> i32 {
+    (22.0 * s).ceil() as i32
+}
+
+/// What the glass shows: the screen behind the caption, blurred, and how bright its brightest
+/// point is under the caption.
+struct Backdrop {
+    pixmap: Pixmap,
+    brightest: f32,
+}
+
+/// Copies the screen in `area` and blurs it. The part of `area` off the monitor (`bounds`)
+/// repeats the monitor's edge.
+fn screen_backdrop(area: Rect, bounds: Rect, margin: i32, s: f32) -> Option<Backdrop> {
+    let inside = Rect {
+        left: area.left.max(bounds.left),
+        top: area.top.max(bounds.top),
+        right: area.right.min(bounds.right),
+        bottom: area.bottom.min(bounds.bottom),
+    };
+    if inside.is_empty() {
+        return None;
+    }
+    let image = match capture::screen_area(inside) {
+        Ok(image) => image,
+        Err(e) => {
+            log::debug!("the glass has nothing behind it: {e:#}");
+            return None;
+        }
+    };
+    let (w, h) = (area.width() as usize, area.height() as usize);
+    let mut rgba = vec![255u8; w * h * 4];
+    for y in 0..h {
+        let sy = (area.top + y as i32).clamp(inside.top, inside.bottom - 1) - inside.top;
+        for x in 0..w {
+            let sx = (area.left + x as i32).clamp(inside.left, inside.right - 1) - inside.left;
+            let from = (sy as usize * image.width as usize + sx as usize) * 3;
+            let to = (y * w + x) * 4;
+            rgba[to..to + 3].copy_from_slice(&image.rgb[from..from + 3]);
+        }
+    }
+    frost(rgba, w, h, margin as usize, s)
+}
+
+/// Blurs opaque RGBA pixels into the glass's backdrop.
+fn frost(mut rgba: Vec<u8>, w: usize, h: usize, margin: usize, s: f32) -> Option<Backdrop> {
+    let radius = (12.0 * s).round().max(2.0) as usize;
+    glass::blur(&mut rgba, w, h, radius, 3);
+    glass::vivid(&mut rgba);
+    let mut brightest = 0.0f32;
+    for y in margin.min(h)..h.saturating_sub(margin) {
+        for x in margin.min(w)..w.saturating_sub(margin) {
+            let i = (y * w + x) * 4;
+            brightest = brightest.max(glass::luminance([rgba[i], rgba[i + 1], rgba[i + 2]]));
+        }
+    }
+    let pixmap = Pixmap::from_vec(rgba, IntSize::from_wh(w as u32, h as u32)?)?;
+    Some(Backdrop { pixmap, brightest })
+}
+
+/// The glass caption without its text: a soft shadow, the blurred backdrop inside the caption's
+/// shape, a tint dark enough for white text, a sheen at the top and a light edge. Without a
+/// backdrop (the screen could not be copied) the tint alone, a little stronger.
+fn glass_surface(
+    layout: &PillLayout,
+    margin: i32,
+    s: f32,
+    backdrop: Option<&Backdrop>,
+) -> Option<Pixmap> {
+    let (w, h) = (layout.size.0 as f32, layout.size.1 as f32);
+    let m = margin as f32;
+    let full = (
+        (layout.size.0 + 2 * margin) as u32,
+        (layout.size.1 + 2 * margin) as u32,
+    );
+    let mut pixmap = Pixmap::new(full.0, full.1)?;
+    // The shadow: a little lower than the caption, blurred, so it lifts off the window.
+    if let Some(path) = rounded(m, m + 4.0 * s, w, h, layout.radius) {
+        let mut shadow = Pixmap::new(full.0, full.1)?;
+        fill(&mut shadow, &path, [0, 0, 0, 110]);
+        let radius = (7.0 * s).round().max(1.0) as usize;
+        glass::blur(
+            shadow.data_mut(),
+            full.0 as usize,
+            full.1 as usize,
+            radius,
+            3,
+        );
+        pixmap.draw_pixmap(
+            0,
+            0,
+            shadow.as_ref(),
+            &PixmapPaint::default(),
+            Transform::identity(),
+            None,
+        );
+    }
+    let panel = rounded(m + 0.5, m + 0.5, w - 1.0, h - 1.0, layout.radius)?;
+    let mut mask = Mask::new(full.0, full.1)?;
+    mask.fill_path(&panel, FillRule::Winding, true, Transform::identity());
+    let tint = match backdrop {
+        Some(b) => {
+            pixmap.draw_pixmap(
+                0,
+                0,
+                b.pixmap.as_ref(),
+                &PixmapPaint::default(),
+                Transform::identity(),
+                Some(&mask),
+            );
+            glass::tint_alpha(b.brightest)
+        }
+        None => 0.82,
+    };
+    let [r, g, b] = glass::TINT;
+    fill(&mut pixmap, &panel, [r, g, b, (tint * 255.0).round() as u8]);
+    let white = |alpha: f32| Color::from_rgba(1.0, 1.0, 1.0, alpha).unwrap_or(Color::WHITE);
+    // The sheen: light on the top half, as on a pane of glass lit from above.
+    if let Some(shader) = LinearGradient::new(
+        Point::from_xy(0.0, m),
+        Point::from_xy(0.0, m + h * 0.6),
+        vec![
+            GradientStop::new(0.0, white(0.13)),
+            GradientStop::new(1.0, white(0.0)),
+        ],
+        SpreadMode::Pad,
+        Transform::identity(),
+    ) {
+        fill_with(&mut pixmap, &panel, shader);
+    }
+    // The edge: brighter at the top, where the light catches it.
+    if let Some(shader) = LinearGradient::new(
+        Point::from_xy(0.0, m),
+        Point::from_xy(0.0, m + h),
+        vec![
+            GradientStop::new(0.0, white(0.42)),
+            GradientStop::new(1.0, white(0.1)),
+        ],
+        SpreadMode::Pad,
+        Transform::identity(),
+    ) {
+        let paint = Paint {
+            shader,
+            anti_alias: true,
+            ..Default::default()
+        };
+        let stroke = Stroke {
+            width: (1.0 * s).max(1.0),
+            ..Default::default()
+        };
+        pixmap.stroke_path(&panel, &paint, &stroke, Transform::identity(), None);
+    }
+    Some(pixmap)
+}
+
+/// The status dot and the text, `offset` pixels in from the pixmap's corner. On glass the dot
+/// glows and the text has a faint shadow, to read on any backdrop.
+fn draw_pill_content(
+    fonts: &Fonts,
+    pixmap: &mut Pixmap,
+    layout: &PillLayout,
+    color: [u8; 4],
+    style: CaptionStyle,
+    offset: f32,
+    s: f32,
+) {
+    let dot_cx = offset + layout.pad_x + layout.dot / 2.0;
+    let dot_cy = offset + layout.pad_y + layout.line_h / 2.0;
+    if style == CaptionStyle::Glass {
+        let glow = layout.dot * 1.8;
+        let tone = |alpha: f32| {
+            Color::from_rgba8(
+                color[0],
+                color[1],
+                color[2],
+                (alpha * color[3] as f32) as u8,
+            )
+        };
+        if let (Some(shader), Some(path)) = (
+            RadialGradient::new(
+                Point::from_xy(dot_cx, dot_cy),
+                0.0,
+                Point::from_xy(dot_cx, dot_cy),
+                glow,
+                vec![
+                    GradientStop::new(0.0, tone(0.55)),
+                    GradientStop::new(1.0, tone(0.0)),
+                ],
+                SpreadMode::Pad,
+                Transform::identity(),
+            ),
+            PathBuilder::from_circle(dot_cx, dot_cy, glow),
+        ) {
+            fill_with(pixmap, &path, shader);
+        }
+    }
+    if let Some(path) = PathBuilder::from_circle(dot_cx, dot_cy, layout.dot / 2.0) {
+        fill(pixmap, &path, color);
+    }
+    let x = offset + layout.pad_x + layout.dot + layout.gap;
+    for (i, line) in layout.lines.iter().enumerate() {
+        let baseline = offset + layout.pad_y + layout.ascent + i as f32 * layout.line_h;
+        if style == CaptionStyle::Glass {
+            let shadow = Pen {
+                weight: Weight::Regular,
+                px: layout.px,
+                rgba: [0, 0, 0, 110],
+            };
+            fonts.draw(pixmap, line, &shadow, x, baseline + 1.0 * s);
+        }
+        let pen = Pen {
+            weight: Weight::Regular,
+            px: layout.px,
+            rgba: TEXT,
+        };
+        fonts.draw(pixmap, line, &pen, x, baseline);
+    }
+}
+
+/// The caption drawn over `background`, a picture standing in for the screen, centred a little
+/// above its bottom: to see a style and size without the overlay, and for pictures of it.
+pub fn render_caption(
+    caption: Caption,
+    status: Status,
+    text: &str,
+    accent: Option<[u8; 3]>,
+    mut background: Pixmap,
+    scale: f32,
+) -> Option<Pixmap> {
+    let fonts = Fonts::load();
+    let s = scale * caption.size.scale();
+    let max_w = (560.0 * s).min(background.width() as f32 * 0.9);
+    let layout = PillLayout::new(&fonts, text, s, max_w, caption.style);
+    let (bw, bh) = (background.width() as i32, background.height() as i32);
+    let left = (bw - layout.size.0) / 2;
+    let top = bh - layout.size.1 - (bh as f32 * 0.12) as i32;
+    let color = status.color(accent.map(|[r, g, b]| [r, g, b, 255]).unwrap_or(ACCENT));
+    let (mut pixmap, margin) = match caption.style {
+        CaptionStyle::Classic => (classic_surface(&layout, s)?, 0),
+        CaptionStyle::Glass => {
+            let margin = glass_margin(s);
+            let (w, h) = (
+                (layout.size.0 + 2 * margin) as usize,
+                (layout.size.1 + 2 * margin) as usize,
+            );
+            let mut rgba = vec![255u8; w * h * 4];
+            let data = background.data();
+            for y in 0..h {
+                let sy = (top - margin + y as i32).clamp(0, bh - 1) as usize;
+                for x in 0..w {
+                    let sx = (left - margin + x as i32).clamp(0, bw - 1) as usize;
+                    let from = (sy * bw as usize + sx) * 4;
+                    let to = (y * w + x) * 4;
+                    rgba[to..to + 3].copy_from_slice(&data[from..from + 3]);
+                }
+            }
+            let behind = frost(rgba, w, h, margin as usize, s);
+            (glass_surface(&layout, margin, s, behind.as_ref())?, margin)
+        }
+    };
+    draw_pill_content(
+        &fonts,
+        &mut pixmap,
+        &layout,
+        color,
+        caption.style,
+        margin as f32,
+        s,
+    );
+    background.draw_pixmap(
+        left - margin,
+        top - margin,
+        pixmap.as_ref(),
+        &PixmapPaint::default(),
+        Transform::identity(),
+        None,
+    );
+    Some(background)
 }
 
 impl Drop for Ui {
@@ -929,6 +1360,9 @@ fn reading_time(text: &str) -> Duration {
 }
 
 struct Monitor {
+    /// The whole monitor.
+    rect: Rect,
+    /// The monitor minus the taskbar.
     work: Rect,
     scale: f32,
 }
@@ -951,6 +1385,7 @@ fn monitor_for(rect: &Rect) -> Monitor {
         let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
         let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
         Monitor {
+            rect: info.rcMonitor.into(),
             work: info.rcWork.into(),
             scale: dpi_x.max(96) as f32 / 96.0,
         }
@@ -1051,6 +1486,15 @@ fn fill(pixmap: &mut Pixmap, path: &Path, rgba: [u8; 4]) {
         Transform::identity(),
         None,
     );
+}
+
+fn fill_with(pixmap: &mut Pixmap, path: &Path, shader: Shader<'static>) {
+    let paint = Paint {
+        shader,
+        anti_alias: true,
+        ..Default::default()
+    };
+    pixmap.fill_path(path, &paint, FillRule::Winding, Transform::identity(), None);
 }
 
 fn stroke(pixmap: &mut Pixmap, path: &Path, rgba: [u8; 4], width: f32) {

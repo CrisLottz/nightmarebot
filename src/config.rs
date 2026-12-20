@@ -435,6 +435,55 @@ pub struct State {
     pub pace: Pace,
     /// "Think before each step" was turned off in the menu (it follows `do_thinking` otherwise).
     pub quick_steps: bool,
+    /// How the caption under the window looks, picked in the menu.
+    pub caption_style: CaptionStyle,
+    /// How big the caption is, picked in the menu.
+    pub caption_size: CaptionSize,
+}
+
+/// How the caption (what was heard, what it is doing, the answer) looks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CaptionStyle {
+    /// A solid dark pill.
+    Classic,
+    /// Frosted glass: what is behind it, blurred, under a tint that keeps the text readable.
+    #[default]
+    Glass,
+}
+
+impl CaptionStyle {
+    pub const ALL: [CaptionStyle; 2] = [CaptionStyle::Classic, CaptionStyle::Glass];
+}
+
+/// How big the caption's text is, on top of the monitor's own scaling.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CaptionSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+    Huge,
+}
+
+impl CaptionSize {
+    pub const ALL: [CaptionSize; 4] = [
+        CaptionSize::Small,
+        CaptionSize::Medium,
+        CaptionSize::Large,
+        CaptionSize::Huge,
+    ];
+
+    /// How much bigger than the medium size it is drawn.
+    pub fn scale(self) -> f32 {
+        match self {
+            CaptionSize::Small => 0.85,
+            CaptionSize::Medium => 1.0,
+            CaptionSize::Large => 1.25,
+            CaptionSize::Huge => 1.55,
+        }
+    }
 }
 
 /// How fast a task's steps go: how long Wayfinder's cursor takes to reach what is about to be
@@ -552,6 +601,24 @@ pub fn parse_hotkey(text: &str) -> Result<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_caption_look_is_kept_and_defaults_to_medium_glass() {
+        let old: State = serde_json::from_str(r#"{"model":"Holo3.1-4B"}"#).unwrap();
+        assert_eq!(old.caption_style, CaptionStyle::Glass);
+        assert_eq!(old.caption_size, CaptionSize::Medium);
+        let picked: State =
+            serde_json::from_str(r#"{"caption_style":"classic","caption_size":"huge"}"#).unwrap();
+        assert_eq!(picked.caption_style, CaptionStyle::Classic);
+        assert_eq!(picked.caption_size, CaptionSize::Huge);
+        let saved = serde_json::to_string(&picked).unwrap();
+        assert!(saved.contains(r#""caption_size":"huge""#), "{saved}");
+        assert!(
+            CaptionSize::ALL
+                .windows(2)
+                .all(|w| w[0].scale() < w[1].scale())
+        );
+    }
 
     #[test]
     fn the_speed_of_the_steps_is_kept_and_defaults_to_balanced() {

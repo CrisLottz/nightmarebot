@@ -446,11 +446,9 @@ impl Detector {
 #[derive(Default)]
 pub struct Shared {
     busy: AtomicBool,
-    /// A task is paused (the user took over): the name is listened for, to talk to it.
-    paused: AtomicBool,
-    /// A send asked about by voice got no answer and waits: the name is listened for, so "the
-    /// name, yes" answers it without a key.
-    answering: AtomicBool,
+    /// A request is being recorded: the name is not listened for (it may be part of it). At any
+    /// other time it is, a task and a spoken answer included: the name is the same as Shift.
+    recording: AtomicBool,
     /// Shift during a task: the listener opens a tap at once, so nothing said is lost while the
     /// task finishes its step.
     wanted: AtomicBool,
@@ -493,20 +491,13 @@ impl Shared {
         self.busy.load(Ordering::Relaxed)
     }
 
-    /// A task was paused, or goes on: while it is paused the name is listened for.
-    pub fn set_paused(&self, paused: bool) {
-        self.paused.store(paused, Ordering::Relaxed);
-    }
-
-    /// See `answering`.
-    pub fn set_answering(&self, answering: bool) {
-        self.answering.store(answering, Ordering::Relaxed);
+    /// See `recording`.
+    pub fn set_recording(&self, recording: bool) {
+        self.recording.store(recording, Ordering::Relaxed);
     }
 
     fn deaf(&self) -> bool {
-        self.busy()
-            && !self.paused.load(Ordering::Relaxed)
-            && !self.answering.load(Ordering::Relaxed)
+        self.recording.load(Ordering::Relaxed)
     }
 
     /// Waits until a tap asked for with `want_tap` is open (at most `limit`): the listener opens
@@ -548,7 +539,19 @@ impl Shared {
     }
 
     fn open_tap(&self, rate: u32, floor_db: Option<f32>, unclaimed: Duration) {
-        *self.tap.lock().unwrap() = Tap {
+        let mut tap = self.tap.lock().unwrap();
+        // Already open and not yet taken (the name, then Shift or the task asking for it): it
+        // keeps what it holds, since the user may have begun to talk, and waits longer.
+        if let Some(since) = tap.since
+            && tap.open
+            && !tap.taken
+            && tap.rate == rate
+            && since.elapsed() <= tap.unclaimed
+        {
+            tap.unclaimed = tap.unclaimed.max(since.elapsed() + unclaimed);
+            return;
+        }
+        *tap = Tap {
             open: true,
             taken: false,
             since: Some(Instant::now()),
@@ -788,6 +791,29 @@ pub fn strip_name<'a>(text: &'a str, phrases: &[String]) -> &'a str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_name_is_heard_except_while_a_request_is_recorded() {
+        let shared = Shared::default();
+        shared.set_busy(true);
+        assert!(!shared.deaf());
+        shared.set_recording(true);
+        assert!(shared.deaf());
+    }
+
+    #[test]
+    fn a_tap_not_yet_taken_keeps_its_sound_when_asked_again() {
+        let shared = Shared::default();
+        shared.open_tap(16_000, None, Duration::from_secs(3));
+        assert!(shared.feed_tap(&[0.5; 160]));
+        shared.open_tap(16_000, None, Duration::from_secs(15));
+        assert_eq!(shared.tap.lock().unwrap().samples.len(), 160);
+        assert!(shared.tap.lock().unwrap().unclaimed >= Duration::from_secs(15));
+        // Once taken, asking again starts afresh.
+        assert!(shared.take_tap().is_some());
+        shared.open_tap(16_000, None, Duration::from_secs(15));
+        assert!(shared.tap.lock().unwrap().samples.is_empty());
+    }
 
     #[test]
     fn the_built_in_word_loads() {

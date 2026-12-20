@@ -118,20 +118,13 @@ pub struct Task<'a> {
     /// Makes the sound of a question ahead of time (the send it reads back), so it is said the
     /// moment it is asked.
     pub ready: Option<&'a dyn Fn(&str)>,
-    /// While a send nobody answered waits, the name answers it too (`None`: names are off).
-    pub by_name: Option<ByName<'a>>,
+    /// The first name, as it is shown, when names are on: a send nobody answered says that the
+    /// name and "sí" still send it.
+    pub wake_name: Option<String>,
 }
 
 /// Says the first text and shows the second, together, where the anchor is.
 pub type SayAloud<'a> = dyn Fn(&str, &str, Option<Rect>) + 'a;
-
-/// See `Task::by_name`.
-pub struct ByName<'a> {
-    /// The first name, as it is shown.
-    pub name: String,
-    /// Listens for the name (`true`) or stops (`false`).
-    pub listen: &'a dyn Fn(bool),
-}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ending {
@@ -279,9 +272,13 @@ fn steps_until_the_end(
                         Some(window.rect),
                     );
                     notes.push(format!(
-                        "While you worked, the user added (it goes before the original request \
-                         where they differ): {said}"
+                        "While you worked, the user said this. It changes only what it names: \
+                         the rest of the original request still stands, and what is already \
+                         done stays done (do not do it again). Where the two differ, this goes \
+                         first: {said}"
                     ));
+                    // Steps planned before it may be what it changes.
+                    queue.clear();
                 }
                 None => show(Status::Acting, say.heard_nothing, Some(window.rect)),
             }
@@ -511,8 +508,8 @@ fn steps_until_the_end(
                 }
                 info!("lesson: left to the user: {line}");
             } else if unanswered_send {
-                let waits = match &task.by_name {
-                    Some(by_name) => say.send_waits.replace("{name}", &by_name.name),
+                let waits = match &task.wake_name {
+                    Some(name) => say.send_waits.replace("{name}", name),
                     None => say.send_waits_shift.to_string(),
                 };
                 show(Status::Confirm, &waits, anchor);
@@ -525,15 +522,7 @@ fn steps_until_the_end(
                 show(Status::Confirm, &format!("{progress} — {what}"), anchor);
                 info!("risky step left to the user: {line}");
             }
-            let by_name = task.by_name.as_ref().filter(|_| unanswered_send);
-            if let Some(by_name) = by_name {
-                (by_name.listen)(true);
-            }
-            let confirmed = gate.confirm(flags, rect, key);
-            if let Some(by_name) = by_name {
-                (by_name.listen)(false);
-            }
-            match confirmed {
+            match gate.confirm(flags, rect, key) {
                 Confirmation::Done => true,
                 // Shift after a send question nobody answered: "sí" sends it, "no" stops.
                 // Shift, or the name, after a send question nobody answered: "sí" sends it.

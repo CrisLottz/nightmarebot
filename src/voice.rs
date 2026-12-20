@@ -1135,6 +1135,9 @@ impl Assistant {
                 }
                 self.turn_to_answer(anchor, say);
                 if let Some(answer) = self.interjection(flags, url) {
+                    // The name said before the answer ("Wayfinder, sí") asked to talk: this was it.
+                    flags.interject.store(false, Ordering::Relaxed);
+                    flags.restart.store(false, Ordering::Relaxed);
                     return Some(answer);
                 }
                 if flags.cancelled() {
@@ -1144,17 +1147,11 @@ impl Assistant {
             None
         };
         let ready = |text: &str| self.prepare(text, lang);
-        let listen_for_name = |on: bool| {
-            if let Some(wake) = &self.wake {
-                wake.set_answering(on);
-            }
-        };
-        let by_name = self.wake.as_ref().and_then(|_| {
-            Some(agent::ByName {
-                name: wake::display_name(self.config.wake.words.first()?),
-                listen: &listen_for_name,
-            })
-        });
+        let wake_name = self
+            .wake
+            .as_ref()
+            .and_then(|_| self.config.wake.words.first())
+            .map(|w| wake::display_name(w));
         let job = Task {
             request: task,
             lang,
@@ -1168,7 +1165,7 @@ impl Assistant {
             teach,
             say_aloud: Some(&say_aloud),
             ready: Some(&ready),
-            by_name,
+            wake_name,
         };
         let config = &self.config;
         let journal = &self.journal;

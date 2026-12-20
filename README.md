@@ -8,7 +8,7 @@ By default everything runs on your own computer: the speech recognition, the mod
 
 *Asked "¿dónde saco la raíz cuadrada?" and then "how do I switch to the scientific calculator?": a ring and a label on what to use, and the answer under the window, about 2 seconds each, all on the local GPU.*
 
-**Status: work in progress.** *Do it*, *Teach me*, the wake word, Hyper-V VMs and spoken answers work: call it by name or press the hotkey, ask out loud, and it does it for you, answers about what the window shows, or points at what to use when you ask to be taught, on this PC or inside a VM.
+**Status: work in progress, version 0.7.1** ([changelog](CHANGELOG.md)). *Do it*, *Teach me*, the wake word, Hyper-V VMs and spoken answers work: call it by name or press the hotkey, ask out loud, and it does it for you, answers about what the window shows, or points at what to use when you ask to be taught, on this PC or inside a VM.
 
 ## At a glance
 
@@ -417,11 +417,15 @@ cargo build --release
 
 1. **Teach me** — overlay that points with a ring and a label, hotkey, voice questions; questions about what the window shows are answered in words, also about another open window or the whole screen; follow-ups go on from the last few exchanges; a tour of a window with numbered rings. *Done.*
    - **Lessons and session log** — learns from your clicks and corrections; a digest of each session for your notes. *Done.*
-2. **Do it** — clicks, typing, shortcuts, scrolling, dragging, opening apps and switching to open windows through UI Automation, behind a safety gate: your input pauses it, Esc stops it, risky steps are left to your own click; a request is carried out unless you ask to be taught, and a tap of Shift during a task stops it or adds to it. *Done.* Next: tasks in windows without accessible controls (from a screenshot).
+2. **Do it** — clicks, typing, shortcuts, scrolling, dragging, opening apps and switching to open windows through UI Automation, behind a safety gate: your input pauses it, Esc stops it, risky steps are left to your own click; a request is carried out unless you ask to be taught, and its name or a tap of Shift during a task stops it or adds to it. *Done.* Next: tasks in windows without accessible controls (from a screenshot).
 3. **Wake word** — a tiny on-device model that only knows "Wayfinder", so nothing else you say is ever processed; your own voice and names trained locally. *Done.*
 4. **Hyper-V guests** — a small agent inside a Hyper-V VM, reached over a Hyper-V socket, so Wayfinder can work inside the VM too. *Done.*
 5. **Spoken answers** — Windows' voices or Kokoro, local. *Done.* A heavier model is a settings entry (see [How well it points](#how-well-it-points)).
 6. **Claude, optional** — a Claude model in the Model menu through the Anthropic API, with a monthly limit and private windows kept local; a quick and a careful tier. *Done.*
+
+## Versions
+
+The current version is **0.7.1**. [CHANGELOG.md](CHANGELOG.md) sums up what changed in each version, newest first; each version is a tag `vX.Y.Z` on `main`. Problems found while testing are [issues](https://github.com/CrisLottz/wayfinder/issues), closed by the pull request that fixes them.
 
 ## Development
 
@@ -430,6 +434,8 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 ```
+
+A pull request that changes what Wayfinder does adds a line under **Unreleased** in the changelog.
 
 ## License
 

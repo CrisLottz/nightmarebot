@@ -44,8 +44,11 @@ use crate::voice::Flags;
 const PAUSE_LIMIT: Duration = Duration::from_secs(180);
 /// The same step this many times in a row means it is stuck.
 const SAME_STEP_LIMIT: usize = 4;
-/// How long an app that was opened has to come to the front.
+/// How long an app that was opened has to show its window.
 const APP_START: Duration = Duration::from_secs(10);
+/// How long a window that just came to the front has to show its controls (Settings and other
+/// Store apps draw their window first and fill it a moment later).
+const CONTROLS_WAIT: Duration = Duration::from_secs(3);
 /// How long a window the task switched to has to come to the front.
 const SWITCH_WAIT: Duration = Duration::from_secs(2);
 /// How many other open windows the model is told about.
@@ -199,8 +202,16 @@ fn steps_until_the_end(
             }
         }
         let snapshot = screen::snapshot(&window, MAX_ELEMENTS)?;
-        if snapshot.elements.len() < MIN_ELEMENTS {
-            return Ok(Ending::Stopped(say.no_controls.into()));
+        // Few controls (a terminal, a game, the desktop): opening an app, switching windows and
+        // keys still work, so the model is asked anyway; a step that needs a control ends it.
+        let bare = snapshot.elements.len() < MIN_ELEMENTS;
+        if bare {
+            info!(
+                "\"{}\" ({}) shows {} controls: only opening, switching and keys can work in it",
+                window.title,
+                window.app,
+                snapshot.elements.len()
+            );
         }
         let done: Vec<String> = steps.iter().map(|s| s.line.clone()).collect();
         let others = other_windows(&window, blocked);
@@ -229,6 +240,7 @@ fn steps_until_the_end(
         let planned = match plan(&step, &snapshot.elements, &others) {
             Ok(Planned::Finished(ending)) => return Ok(ending),
             Ok(p) => p,
+            Err(_) if bare => return Ok(Ending::Stopped(say.no_controls.into())),
             Err(why) => return Ok(Ending::Stopped(why)),
         };
         let line = planned.line();
@@ -293,7 +305,7 @@ fn steps_until_the_end(
                 continue;
             }
             if let Planned::Open { app } = &planned {
-                match open_app(app, &window, flags, blocked, say) {
+                match open_app(app, task.request, &window, flags, blocked, say) {
                     Ok(front) => opened = Some(front),
                     Err(why) => return Ok(Ending::Stopped(why)),
                 }
@@ -318,6 +330,7 @@ fn steps_until_the_end(
         if let Some(front) = opened.take() {
             info!("going on in \"{}\" ({})", front.title, front.app);
             window = screen::current(&front).unwrap_or(front);
+            wait_for_controls(&window, flags);
             continue;
         }
 
@@ -676,9 +689,16 @@ pub fn is_risky_shortcut(shortcut: &Shortcut) -> bool {
         || (shortcut.has(VK_CONTROL) && (letter(b'W') || letter(b'Q') || letter(b'D')))
 }
 
-/// Starts the app the task asked for and returns its window once it is in front.
+/// Starts the app the task asked for and returns its window once it is in front. An app that is
+/// already open is switched to instead, unless the request asks for a new one.
+///
+/// Windows keeps a program in the background from taking the front: after the hotkey Wayfinder
+/// has the user's last key and its app comes forward, after the wake word it has nothing and the
+/// app opens behind. So the new window is looked for and brought forward the way a switch does
+/// it, and both ways of asking behave the same.
 fn open_app(
     app: &str,
+    request: &str,
     from: &ForegroundWindow,
     flags: &Flags,
     blocked: &dyn Fn(&ForegroundWindow) -> Option<String>,
@@ -690,9 +710,22 @@ fn open_app(
     let found = apps::find(app)
         .map_err(|e| format!("{e:#}"))?
         .ok_or_else(|| say.app_not_found.replace("{app}", app))?;
+    let open_now = crate::uia::open_windows(64);
+    if !asks_for_a_new_one(request) {
+        if is_window_of(&found.name, from) {
+            info!("\"{}\" is already in front", found.name);
+            return Ok(from.clone());
+        }
+        if let Some(open) = open_now.iter().find(|w| is_window_of(&found.name, w)) {
+            info!("\"{}\" is already open: switching to it", found.name);
+            return switch_to(open, blocked, say);
+        }
+    }
+    let before: Vec<isize> = open_now.iter().map(|w| w.hwnd).collect();
     found.start().map_err(|e| format!("{e:#}"))?;
     info!("opened \"{}\"", found.name);
     let since = Instant::now();
+    let mut brought: Option<isize> = None;
     while since.elapsed() < APP_START {
         // Cancelled: the next step sees it and ends the run.
         if flags.cancel.load(Ordering::Relaxed) {
@@ -706,9 +739,82 @@ fn open_app(
                 None => Ok(front),
             };
         }
-        std::thread::sleep(Duration::from_millis(150));
+        // Still behind: find the window it opened and bring it forward (once each).
+        if let Some(new) = new_window_of(&found.name, &before)
+            && brought != Some(new.hwnd)
+        {
+            brought = Some(new.hwnd);
+            let in_front = act::bring_to_front(new.hwnd);
+            info!(
+                "\"{}\" opened behind; brought to the front: {in_front}",
+                found.name
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
     Err(say.app_not_front.replace("{app}", &found.name))
+}
+
+/// Whether a request asks for another window of an app rather than the one already open.
+fn asks_for_a_new_one(request: &str) -> bool {
+    apps::plain(request).split_whitespace().any(|w| {
+        matches!(
+            w,
+            "new" | "another" | "nueva" | "nuevo" | "otra" | "otro" | "aparte"
+        )
+    })
+}
+
+/// Whether `window` is one of the app the Start menu calls `name`: its title is the name, or ends
+/// with it the way windows put their app last ("Untitled - Notepad"), or its program is named
+/// after it (`CalculatorApp.exe` for Calculator).
+fn is_window_of(name: &str, window: &ForegroundWindow) -> bool {
+    let name = apps::plain(name);
+    if name.is_empty() {
+        return false;
+    }
+    let title = apps::plain(&window.title);
+    let program = apps::plain(&app_label(&window.app));
+    title == name
+        || title.ends_with(&format!(" {name}"))
+        || program.starts_with(&name.replace(' ', ""))
+}
+
+/// The window an app opened since `before` was listed: one of the app's own, else the only new
+/// one.
+fn new_window_of(name: &str, before: &[isize]) -> Option<ForegroundWindow> {
+    let new: Vec<ForegroundWindow> = crate::uia::open_windows(64)
+        .into_iter()
+        .filter(|w| !before.contains(&w.hwnd))
+        .collect();
+    if let Some(own) = new.iter().find(|w| is_window_of(name, w)) {
+        return Some(own.clone());
+    }
+    (new.len() == 1).then(|| new[0].clone())
+}
+
+/// Waits until a window that just came to the front shows its controls: at least a few, and the
+/// same number twice in a row, or `CONTROLS_WAIT` at most.
+fn wait_for_controls(window: &ForegroundWindow, flags: &Flags) {
+    let since = Instant::now();
+    let mut last = usize::MAX;
+    while since.elapsed() < CONTROLS_WAIT && !flags.cancel.load(Ordering::Relaxed) {
+        let count = screen::snapshot(window, MAX_ELEMENTS).map_or(0, |s| s.elements.len());
+        if count > MIN_ELEMENTS && count == last {
+            if since.elapsed() > Duration::from_millis(400) {
+                info!("its controls showed in {} ms", since.elapsed().as_millis());
+            }
+            return;
+        }
+        last = count;
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    info!(
+        "\"{}\" still shows {} controls after {} ms",
+        window.title,
+        last,
+        since.elapsed().as_millis()
+    );
 }
 
 /// Words a task that only asks to scroll is made of: "scroll down", "scroll the list down a bit",
@@ -1069,6 +1175,63 @@ pub fn do_prefix(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn window(title: &str, app: &str) -> ForegroundWindow {
+        ForegroundWindow {
+            hwnd: 1,
+            title: title.into(),
+            process: app.into(),
+            app: app.into(),
+            rect: Rect::default(),
+            vm: None,
+        }
+    }
+
+    #[test]
+    fn an_open_app_is_recognized_by_its_window() {
+        assert!(is_window_of(
+            "Notepad",
+            &window("Untitled - Notepad", "Notepad.exe")
+        ));
+        assert!(is_window_of(
+            "Calculator",
+            &window("Calculator", "CalculatorApp.exe")
+        ));
+        assert!(is_window_of(
+            "Settings",
+            &window("Settings", "SystemSettings.exe")
+        ));
+        assert!(is_window_of(
+            "File Explorer",
+            &window("This PC - File Explorer", "explorer.exe")
+        ));
+        assert!(is_window_of(
+            "Spotify",
+            &window("Spotify Premium", "Spotify.exe")
+        ));
+        assert!(is_window_of(
+            "Windows Terminal",
+            &window("~", "WindowsTerminal.exe")
+        ));
+        // A settings page of another app is not Settings; a document named like an app is not it.
+        assert!(!is_window_of(
+            "Settings",
+            &window("Settings - Visual Studio Code", "Code.exe")
+        ));
+        assert!(!is_window_of(
+            "Notepad",
+            &window("notepad tips - Word", "WINWORD.EXE")
+        ));
+    }
+
+    #[test]
+    fn asking_for_a_new_window_is_heard() {
+        assert!(asks_for_a_new_one("abre otra ventana del bloc de notas"));
+        assert!(asks_for_a_new_one("open a new Notepad"));
+        assert!(!asks_for_a_new_one(
+            "abre la calculadora y calcula 12 por 8"
+        ));
+    }
 
     fn element(id: usize, kind: &'static str, name: &str) -> UiElement {
         UiElement {

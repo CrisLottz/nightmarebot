@@ -594,6 +594,13 @@ impl Drop for Listener {
     }
 }
 
+/// No sound at all from the microphone for this long means it is gone (a headset turned off or out
+/// of range, a cable out): a live one sends sound, silence included, every few milliseconds.
+const MIC_SILENT: Duration = Duration::from_secs(3);
+/// How often the listener checks that the microphone still sends sound, and whether another one
+/// should be used.
+const MIC_CHECK: Duration = Duration::from_secs(5);
+
 fn listen(
     microphone: &str,
     words: Vec<Word>,
@@ -606,15 +613,54 @@ fn listen(
     let models = Arc::new(FeatureModels::load(&dir)?);
     let mut detector = Detector::new(models, words);
     let mut recorder = Recorder::start(microphone)?;
-    let rate = recorder.rate();
+    let mut rate = recorder.rate();
     let mut resampler = Resampler::new(rate);
     // Only to know the room's noise floor, so the request can tell speech from it at once.
     let mut room = Vad::new(rate, Duration::from_secs(1));
     let names: Vec<String> = detector.words.iter().map(|w| w.phrase.clone()).collect();
     log::info!("listening for {}", names.join(", "));
+    let mut sound_at = Instant::now();
+    let mut checked_at = Instant::now();
+    let mut lost = false;
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(40));
         let raw = recorder.drain();
+        let now = Instant::now();
+        if !raw.is_empty() {
+            sound_at = now;
+            if lost {
+                log::info!("the microphone is back: {}", recorder.name());
+                lost = false;
+            }
+        }
+        // A microphone that went away is opened again, as many times as it takes, and a better
+        // one that comes back is switched to (not in the middle of a request).
+        if now.duration_since(checked_at) >= MIC_CHECK {
+            checked_at = now;
+            let silent = now.duration_since(sound_at) >= MIC_SILENT;
+            if silent && !lost {
+                log::warn!("no sound from the microphone; opening it again until it is back");
+                lost = true;
+            }
+            let switch = !silent && !shared.busy() && recorder.better_one_exists(microphone);
+            if silent || switch {
+                match Recorder::start(microphone) {
+                    Ok(new) => {
+                        if switch {
+                            log::info!("switching to the microphone {}", new.name());
+                        }
+                        recorder = new;
+                        rate = recorder.rate();
+                        resampler = Resampler::new(rate);
+                        room = Vad::new(rate, Duration::from_secs(1));
+                        detector.reset();
+                        continue;
+                    }
+                    Err(e) if switch => log::warn!("could not open the other microphone: {e:#}"),
+                    Err(_) => {} // still gone: tried again at the next check
+                }
+            }
+        }
         if raw.is_empty() {
             continue;
         }

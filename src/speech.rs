@@ -1,13 +1,15 @@
 //! Speech to text with `whisper-server`: one WAV in, the text and its language out.
 //!
-//! Whisper detects the language of each request, so Wayfinder answers in the language you
-//! spoke, unless the menu's "Language you speak" fixes it. The `vocabulary` setting goes in as Whisper's prompt, which nudges it towards those
-//! spellings (app names, people, projects).
+//! Whisper always listens for the language picked in the menu: it never guesses. A short prompt
+//! in that language, with the words of everyday requests and the `vocabulary` setting (app names,
+//! people, projects), nudges it towards those spellings.
 
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
+
+use crate::brain::Language;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Heard {
@@ -24,14 +26,50 @@ struct VerboseJson {
     language: String,
 }
 
-/// `language` is a code such as `es`, or `None` to let Whisper detect it. A wrong guess is worse
-/// than a mistranscription: given Spanish speech and told it is English, Whisper translates it
-/// into English instead of writing it down.
+/// Whisper's prompt for each language: requests of the kind Wayfinder hears, so their words (and
+/// the language) come out right over a poor microphone.
+fn prompt(lang: Language, vocabulary: &[String]) -> String {
+    let mut prompt = match lang {
+        Language::Spanish => {
+            "Abre la calculadora y saca la raíz cuadrada de 144. Abre la configuración de \
+             Bluetooth, el bloc de notas y el explorador de archivos. Escribe una lista. Para."
+        }
+        Language::English => {
+            "Open the calculator and work out the square root of 144. Open Bluetooth settings, \
+             Notepad and File Explorer. Write a list. Stop."
+        }
+    }
+    .to_string();
+    if !vocabulary.is_empty() {
+        prompt.push(' ');
+        prompt.push_str(&vocabulary.join(", "));
+        prompt.push('.');
+    }
+    prompt
+}
+
+/// Whether Whisper only wrote back (part of) its prompt, which it does on silence.
+fn echoes(text: &str, prompt: &str) -> bool {
+    let plain = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_alphanumeric() || c.is_whitespace())
+            .collect::<String>()
+            .to_lowercase()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let text = plain(text);
+    text.split_whitespace().count() >= 3 && plain(prompt).contains(&text)
+}
+
+/// Writes down what was said in `lang`. Never a guess: given Spanish speech and told it is
+/// English, Whisper translates it instead of writing it down, so the menu's language decides.
 pub fn transcribe(
     base_url: &str,
     wav: &[u8],
     vocabulary: &[String],
-    language: Option<&str>,
+    lang: Language,
 ) -> Result<Heard> {
     let started = Instant::now();
     let boundary = "wayfinder-7c1f0b2e9a";
@@ -46,10 +84,9 @@ pub fn transcribe(
     };
     field("response_format", "verbose_json");
     field("temperature", "0.0");
-    field("language", language.unwrap_or("auto"));
-    if !vocabulary.is_empty() {
-        field("prompt", &format!("{}.", vocabulary.join(", ")));
-    }
+    field("language", lang.code());
+    let prompt = prompt(lang, vocabulary);
+    field("prompt", &prompt);
     body.extend_from_slice(
         format!(
             "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"request.wav\"\r\n\
@@ -73,8 +110,13 @@ pub fn transcribe(
         .send(&body[..])
         .context("asking whisper-server")?;
     let reply: VerboseJson = response.body_mut().read_json()?;
+    let mut text = clean(&reply.text);
+    if echoes(&text, &prompt) {
+        log::info!("Whisper wrote back its prompt: nothing was said");
+        text.clear();
+    }
     Ok(Heard {
-        text: clean(&reply.text),
+        text,
         language: reply.language,
         took: started.elapsed(),
     })
@@ -104,6 +146,12 @@ const NOISE: &[&str] = &[
     "gracias por ver el video",
     "muchas gracias",
     "subtítulos realizados por la comunidad de amara.org",
+    "subtítulos por la comunidad de amara.org",
+    "gracias por ver el vídeo",
+    "suscríbete",
+    "música",
+    "bye",
+    "thanks",
     "thank you",
     "thanks for watching",
     "thank you for watching",

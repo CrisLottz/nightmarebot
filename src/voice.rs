@@ -22,7 +22,7 @@ use log::{info, warn};
 
 use crate::agent::{self, DoneStep, Ending, Gate, NoGate, Task};
 use crate::audio::{self, Recorder, Vad, Voice};
-use crate::brain::{Brain, Language, guess_language};
+use crate::brain::{Brain, Language};
 use crate::claude::Claude;
 use crate::clock::Stamp;
 use crate::config::{Config, ModelChoice, State};
@@ -381,7 +381,7 @@ impl Assistant {
             Ok(window) => {
                 let (app, private) = (window.app.clone(), self.is_private(&window));
                 let result = self.start_servers().and_then(|_| {
-                    let lang = guess_language(request);
+                    let lang = State::load().language(&self.config.ui_language);
                     if let Some(command) = preferences::command(request) {
                         let anchor = Some(window.rect);
                         self.preference(command, request, lang, anchor)
@@ -421,7 +421,8 @@ impl Assistant {
             Ok(window) => {
                 let (app, private) = (window.app.clone(), self.is_private(&window));
                 let result = self.start_servers().and_then(|_| {
-                    self.do_task(task, guess_language(task), window, flags, &|_| {}, false)
+                    let lang = State::load().language(&self.config.ui_language);
+                    self.do_task(task, lang, window, flags, &|_| {}, false)
                 });
                 self.remember(&result, &app, private);
                 result
@@ -575,12 +576,12 @@ impl Assistant {
         if !self.servers.whisper.wait_ready(&flags.cancel)? {
             return Ok(Outcome::Cancelled);
         }
-        let spoken = State::load().spoken_language();
+        let lang = State::load().language(&self.config.ui_language);
         let mut heard = speech::transcribe(
             &self.servers.whisper.base_url(),
             &audio::wav(&audio),
             &self.config.whisper.vocabulary,
-            spoken.map(Language::code),
+            lang,
         )?;
         // "Wayfinder, where is…": the name is how it was called, not part of the request.
         heard.text = wake::strip_name(&heard.text, &self.config.wake.words).to_string();
@@ -601,9 +602,6 @@ impl Assistant {
         if speech::is_noise(&heard.text) {
             return Ok(Outcome::NothingHeard);
         }
-        let lang = spoken
-            .or_else(|| Language::from_whisper(&heard.language))
-            .unwrap_or_else(|| guess_language(&heard.text));
         // "Recuerda que prefiero Outlook", "olvida lo que te dije".
         if let Some(command) = preferences::command(&heard.text) {
             return self.preference(command, &heard.text, lang, anchor);
@@ -1496,7 +1494,8 @@ impl Assistant {
             .as_ref()
             .map(|k| k.base_url())
             .unwrap_or_default();
-        self.speaker.say(text, lang, &self.config.voice, kokoro);
+        let (settings, voice) = tts::voice_for(lang, &self.config.voice, &State::load());
+        self.speaker.say(text, lang, &settings, voice, kokoro);
     }
 
     /// Records until the request is over. `None`: cancelled, or nothing was said. After a heard
@@ -1585,12 +1584,12 @@ impl Assistant {
                 return None;
             }
         };
-        let spoken = State::load().spoken_language();
+        let lang = State::load().language(&self.config.ui_language);
         let heard = match speech::transcribe(
             whisper,
             &audio::wav(&audio),
             &self.config.whisper.vocabulary,
-            spoken.map(Language::code),
+            lang,
         ) {
             Ok(heard) => heard,
             Err(e) => {

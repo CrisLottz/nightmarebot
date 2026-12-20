@@ -7,7 +7,9 @@
 //!   natural it sounds depends on the voices installed, and a language with no voice stays
 //!   silent.
 //! - `kokoro`: Kokoro-82M (Apache 2.0), a small neural voice that sounds far more natural, in
-//!   English and Spanish among others. `kokoro_server.py` runs it with a Python that has
+//!   English and Spanish among others. The same server also says replies in Microsoft's online
+//!   neural voices (a voice named `edge:<name>`, through edge-tts, when it is installed in that
+//!   Python): free and natural, but the reply's text goes to Microsoft, so the menu says so. `kokoro_server.py` runs it with a Python that has
 //!   kokoro-onnx; it starts and stops with the model servers, on the CPU at low priority (about
 //!   1.5 s for a sentence with 2 threads, 1.2 s with 4). With onnxruntime-directml it tries the
 //!   GPU first, but Kokoro's model does not run on DirectML today.
@@ -161,6 +163,128 @@ pub fn windows_wav(text: &str, lang: Language, voice: &str, speed: f32) -> Resul
     Ok(Some(wav))
 }
 
+/// A voice the menu offers.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Voice {
+    /// A Kokoro voice ("ef_dora"), or `edge:` and a Microsoft online voice.
+    pub id: &'static str,
+    pub name: &'static str,
+    pub lang: Language,
+    pub female: bool,
+    /// Said by Microsoft's online service: the reply's text leaves the computer.
+    pub online: bool,
+}
+
+const fn voice(id: &'static str, name: &'static str, lang: Language, female: bool) -> Voice {
+    Voice {
+        id,
+        name,
+        lang,
+        female,
+        online: id.len() > 5
+            && id.as_bytes()[0] == b'e'
+            && id.as_bytes()[1] == b'd'
+            && id.as_bytes()[4] == b':',
+    }
+}
+
+/// The voices the menu offers, the local ones first; the best-sounding of each kind.
+pub const VOICES: &[Voice] = &[
+    voice("ef_dora", "Dora", Language::Spanish, true),
+    voice("em_alex", "Alex", Language::Spanish, false),
+    voice("em_santa", "Santa", Language::Spanish, false),
+    voice(
+        "edge:es-MX-DaliaNeural",
+        "Dalia (México)",
+        Language::Spanish,
+        true,
+    ),
+    voice(
+        "edge:es-MX-JorgeNeural",
+        "Jorge (México)",
+        Language::Spanish,
+        false,
+    ),
+    voice(
+        "edge:es-ES-ElviraNeural",
+        "Elvira (España)",
+        Language::Spanish,
+        true,
+    ),
+    voice(
+        "edge:es-ES-AlvaroNeural",
+        "Álvaro (España)",
+        Language::Spanish,
+        false,
+    ),
+    voice(
+        "edge:es-US-PalomaNeural",
+        "Paloma (EE. UU.)",
+        Language::Spanish,
+        true,
+    ),
+    voice(
+        "edge:es-US-AlonsoNeural",
+        "Alonso (EE. UU.)",
+        Language::Spanish,
+        false,
+    ),
+    voice("af_heart", "Heart", Language::English, true),
+    voice("af_bella", "Bella", Language::English, true),
+    voice("am_michael", "Michael", Language::English, false),
+    voice("am_fenrir", "Fenrir", Language::English, false),
+    voice("bf_emma", "Emma (British)", Language::English, true),
+    voice("bm_george", "George (British)", Language::English, false),
+    voice("edge:en-US-AvaNeural", "Ava", Language::English, true),
+    voice(
+        "edge:en-US-AndrewNeural",
+        "Andrew",
+        Language::English,
+        false,
+    ),
+    voice("edge:en-US-EmmaNeural", "Emma", Language::English, true),
+    voice("edge:en-US-BrianNeural", "Brian", Language::English, false),
+    voice(
+        "edge:en-GB-HollieNeural",
+        "Hollie (British)",
+        Language::English,
+        true,
+    ),
+    voice(
+        "edge:en-GB-OliverNeural",
+        "Oliver (British)",
+        Language::English,
+        false,
+    ),
+];
+
+/// The voice settings and the voice to say a reply in `lang` with: the one picked in the menu,
+/// else the settings' (`english` / `spanish`), else Kokoro's default.
+pub fn voice_for(
+    lang: Language,
+    settings: &VoiceConfig,
+    state: &crate::config::State,
+) -> (VoiceConfig, String) {
+    let mut settings = settings.clone();
+    if let Some(picked) = state.voice(lang)
+        && VOICES.iter().any(|v| v.id == picked && v.lang == lang)
+    {
+        // The menu's voices are all said by the Kokoro server.
+        settings.engine = "kokoro".into();
+        return (settings, picked.to_string());
+    }
+    let voice = match lang {
+        Language::English => settings.english.clone(),
+        Language::Spanish => settings.spanish.clone(),
+    };
+    let voice = if voice.is_empty() && settings.engine.eq_ignore_ascii_case("kokoro") {
+        kokoro_default(lang).to_string()
+    } else {
+        voice
+    };
+    (settings, voice)
+}
+
 /// Kokoro's voice for the language when the settings name none.
 pub fn kokoro_default(lang: Language) -> &'static str {
     match lang {
@@ -204,7 +328,95 @@ pub fn kokoro_wav(
     let mut reply = ureq::post(&format!("{base_url}/speak"))
         .send_json(&body)
         .context("the Kokoro voice")?;
-    Ok(reply.body_mut().read_to_vec()?)
+    let mp3 = reply
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|kind| kind.contains("mpeg"));
+    let sound = reply.body_mut().read_to_vec()?;
+    // An online voice comes as MP3, which PlaySound does not play.
+    if mp3 { mp3_to_wav(sound) } else { Ok(sound) }
+}
+
+/// Decodes an MP3 (an online voice's reply) into a WAV that `PlaySound` plays.
+pub fn mp3_to_wav(mp3: Vec<u8>) -> Result<Vec<u8>> {
+    use symphonia::core::audio::SampleBuffer;
+    use symphonia::core::codecs::DecoderOptions;
+    use symphonia::core::errors::Error;
+    use symphonia::core::formats::FormatOptions;
+    use symphonia::core::io::MediaSourceStream;
+    use symphonia::core::meta::MetadataOptions;
+    use symphonia::core::probe::Hint;
+
+    let source = MediaSourceStream::new(Box::new(std::io::Cursor::new(mp3)), Default::default());
+    let mut hint = Hint::new();
+    hint.mime_type("audio/mpeg");
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            source,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .context("reading the online voice's MP3")?;
+    let mut format = probed.format;
+    let track = format
+        .default_track()
+        .context("the online voice sent no sound")?;
+    let track_id = track.id;
+    let mut decoder =
+        symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())?;
+    let mut rate = track.codec_params.sample_rate.unwrap_or(24_000);
+    let mut channels = 1u16;
+    let mut pcm: Vec<i16> = Vec::new();
+    loop {
+        let packet = match format.next_packet() {
+            Ok(packet) => packet,
+            Err(Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e.into()),
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        let decoded = match decoder.decode(&packet) {
+            Ok(decoded) => decoded,
+            // A damaged frame: the rest still plays.
+            Err(Error::DecodeError(_)) => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let spec = *decoded.spec();
+        rate = spec.rate;
+        channels = spec.channels.count() as u16;
+        let mut samples = SampleBuffer::<i16>::new(decoded.capacity() as u64, spec);
+        samples.copy_interleaved_ref(decoded);
+        pcm.extend_from_slice(samples.samples());
+    }
+    if pcm.is_empty() {
+        bail!("the online voice's MP3 held no sound");
+    }
+    Ok(pcm_wav(&pcm, rate, channels))
+}
+
+/// 16-bit PCM samples as a WAV file.
+fn pcm_wav(pcm: &[i16], rate: u32, channels: u16) -> Vec<u8> {
+    let data = (pcm.len() * 2) as u32;
+    let mut out = Vec::with_capacity(44 + data as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&(rate * u32::from(channels) * 2).to_le_bytes());
+    out.extend_from_slice(&(channels * 2).to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data.to_le_bytes());
+    for sample in pcm {
+        out.extend_from_slice(&sample.to_le_bytes());
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -215,6 +427,8 @@ enum Say {
         text: String,
         lang: Language,
         settings: VoiceConfig,
+        /// The voice to say it with (see `voice_for`).
+        voice: String,
         kokoro_url: String,
         /// `STOPS` when it was asked for: a `stop` since then cancels it.
         stops: u64,
@@ -242,7 +456,14 @@ impl Speaker {
     }
 
     /// Says `text` once it is made, unless a newer reply comes first.
-    pub fn say(&self, text: &str, lang: Language, settings: &VoiceConfig, kokoro_url: String) {
+    pub fn say(
+        &self,
+        text: &str,
+        lang: Language,
+        settings: &VoiceConfig,
+        voice: String,
+        kokoro_url: String,
+    ) {
         let text = speakable(text);
         if text.is_empty() {
             return;
@@ -251,6 +472,7 @@ impl Speaker {
             text,
             lang,
             settings: settings.clone(),
+            voice,
             kokoro_url,
             stops: STOPS.load(Ordering::SeqCst),
         });
@@ -279,18 +501,16 @@ fn speak_replies(rx: Receiver<Say>) {
             text,
             lang,
             settings,
+            voice,
             kokoro_url,
             stops,
         } = next;
+        let voice = voice.as_str();
         let stopped = || STOPS.load(Ordering::SeqCst) != stops;
         if stopped() {
             continue;
         }
         let kokoro = settings.engine.eq_ignore_ascii_case("kokoro");
-        let voice = match lang {
-            Language::English => &settings.english,
-            Language::Spanish => &settings.spanish,
-        };
         let make = |part: &str| {
             if kokoro {
                 kokoro_wav(&kokoro_url, part, lang, voice, settings.speed).map(Some)
@@ -476,6 +696,65 @@ pub fn speakable(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_language_has_female_and_male_voices_local_and_online() {
+        for lang in [Language::Spanish, Language::English] {
+            for online in [false, true] {
+                let of = |female| {
+                    VOICES
+                        .iter()
+                        .any(|v| v.lang == lang && v.online == online && v.female == female)
+                };
+                assert!(of(true) && of(false), "{lang:?}, online: {online}");
+            }
+            assert!(VOICES.iter().any(|v| v.id == kokoro_default(lang)));
+        }
+        let mut ids: Vec<&str> = VOICES.iter().map(|v| v.id).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), VOICES.len(), "a voice is listed twice");
+        assert!(VOICES.iter().all(|v| v.online == v.id.starts_with("edge:")));
+    }
+
+    #[test]
+    fn the_voice_picked_in_the_menu_wins() {
+        let settings = VoiceConfig {
+            engine: "windows".into(),
+            english: "Zira".into(),
+            ..VoiceConfig::default()
+        };
+        let mut state = crate::config::State::default();
+        let (s, voice) = voice_for(Language::English, &settings, &state);
+        assert_eq!((s.engine.as_str(), voice.as_str()), ("windows", "Zira"));
+        state.voice_en = "edge:en-US-AvaNeural".into();
+        let (s, voice) = voice_for(Language::English, &settings, &state);
+        assert_eq!(
+            (s.engine.as_str(), voice.as_str()),
+            ("kokoro", "edge:en-US-AvaNeural")
+        );
+        // A Spanish voice is never used for English.
+        state.voice_en = "ef_dora".into();
+        assert_eq!(voice_for(Language::English, &settings, &state).1, "Zira");
+    }
+
+    #[test]
+    fn a_wav_header_says_how_to_play_the_samples() {
+        let wav = pcm_wav(&[0, 1, -1, 2], 24_000, 1);
+        assert_eq!(&wav[..4], b"RIFF");
+        assert_eq!(wav.len(), 44 + 8);
+        assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 24_000);
+    }
+
+    /// Decodes a real MP3 when `WAYFINDER_TEST_MP3` names one (an online voice's reply).
+    #[test]
+    #[ignore]
+    fn an_online_voice_mp3_becomes_a_wav() {
+        let path = std::env::var("WAYFINDER_TEST_MP3").expect("WAYFINDER_TEST_MP3");
+        let wav = mp3_to_wav(std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(&wav[..4], b"RIFF");
+        assert!(wav.len() > 10_000, "{} bytes", wav.len());
+    }
 
     #[test]
     fn quotes_and_arrows_are_not_read_out() {

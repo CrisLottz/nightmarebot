@@ -10,6 +10,10 @@ The folder holds kokoro-v1.0.onnx and voices-v1.0.bin (from the kokoro-onnx rele
     GET  /health   200 once the model is loaded
     POST /speak    {"text": "...", "voice": "af_heart", "lang": "en-us", "speed": 1.0}
                    -> audio/wav, 16-bit mono
+
+A voice named "edge:<name>" (edge:es-MX-DaliaNeural) is one of Microsoft's online neural voices,
+through edge-tts when it is installed in this Python (pip install edge-tts): free and natural, but
+the text goes to Microsoft. It comes back as audio/mpeg (MP3), which Wayfinder decodes.
 """
 
 import argparse
@@ -60,6 +64,29 @@ def load(models: Path, threads: int):
         except Exception as e:
             print(f"the GPU cannot run Kokoro ({type(e).__name__}); using the CPU", flush=True)
     return on(["CPUExecutionProvider"])
+
+
+def online_voice(text: str, voice: str, speed: float) -> bytes:
+    """Microsoft's online neural voice, as MP3."""
+    try:
+        import edge_tts
+    except ImportError:
+        raise RuntimeError(
+            "the online voices need edge-tts in the Python that runs this server: "
+            "pip install edge-tts"
+        ) from None
+    import asyncio
+
+    rate = f"{round((speed - 1.0) * 100):+d}%"
+
+    async def make() -> bytes:
+        audio = bytearray()
+        async for chunk in edge_tts.Communicate(text, voice, rate=rate).stream():
+            if chunk["type"] == "audio":
+                audio.extend(chunk["data"])
+        return bytes(audio)
+
+    return asyncio.run(make())
 
 
 def to_wav(samples, rate: int) -> bytes:
@@ -116,6 +143,10 @@ def main():
                 ask = json.loads(self.rfile.read(min(length, 1 << 16)))
                 text = str(ask.get("text", "")).strip()[:2000]
                 voice = str(ask.get("voice", "af_heart"))
+                if voice.startswith("edge:") and text:
+                    speed = float(ask.get("speed", 1.0))
+                    mp3 = online_voice(text, voice[len("edge:"):], speed)
+                    return self.reply(200, mp3, "audio/mpeg")
                 if voice not in voices:
                     return self.reply(400, f"no voice {voice!r}".encode())
                 lang = str(ask.get("lang", "en-us"))
@@ -125,6 +156,7 @@ def main():
                 samples, rate = kokoro.create(text, voice=voice, speed=speed, lang=lang)
                 self.reply(200, to_wav(samples, rate), "audio/wav")
             except Exception as e:  # noqa: BLE001 - the caller gets the reason
+                print(f"could not speak: {type(e).__name__}: {e}", flush=True)
                 self.reply(500, str(e).encode())
 
     server = HTTPServer(("127.0.0.1", args.port), Handler)

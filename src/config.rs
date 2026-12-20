@@ -428,9 +428,14 @@ pub struct State {
     /// "Do what I ask" was turned off in the menu: a command is then only carried out when it
     /// starts with "hazlo" / "do it" or comes by the "do it" hotkey.
     pub obey_off: bool,
-    /// The language the user speaks, picked in the menu: `es`, `en`, or empty to let Whisper
-    /// detect it on each request.
+    /// The language picked in the menu, `es` or `en`, for everything: the menu and captions, what
+    /// Whisper listens for, the replies and their voice. Empty until one is picked: the interface
+    /// language (`ui_language`, or Windows').
     pub speech_language: String,
+    /// The voice picked in the menu for Spanish replies (see `tts::VOICES`); empty: the settings'.
+    pub voice_es: String,
+    /// The same for English replies.
+    pub voice_en: String,
     /// How fast a task's steps go, picked in the menu.
     pub pace: Pace,
     /// "Think before each step" was turned off in the menu (it follows `do_thinking` otherwise).
@@ -531,9 +536,20 @@ impl Pace {
 }
 
 impl State {
-    /// The language picked in the menu, or `None` when Whisper detects it.
-    pub fn spoken_language(&self) -> Option<crate::brain::Language> {
+    /// The language for everything, picked in the menu; before a pick, the interface language
+    /// (`ui_setting` is the settings' `ui_language`). Never detected: Spanish is all Spanish.
+    pub fn language(&self, ui_setting: &str) -> crate::brain::Language {
         crate::brain::Language::from_whisper(&self.speech_language)
+            .unwrap_or_else(|| crate::strings::interface_language(ui_setting))
+    }
+
+    /// The voice picked in the menu for `lang`, if any.
+    pub fn voice(&self, lang: crate::brain::Language) -> Option<&str> {
+        let voice = match lang {
+            crate::brain::Language::Spanish => &self.voice_es,
+            crate::brain::Language::English => &self.voice_en,
+        };
+        (!voice.is_empty()).then_some(voice.as_str())
     }
 }
 

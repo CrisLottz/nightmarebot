@@ -24,7 +24,8 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Accessibility::{
     CUIAutomation8, IUIAutomation, IUIAutomationElement, TreeScope_Subtree,
     UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_IsEnabledPropertyId,
-    UIA_IsOffscreenPropertyId, UIA_NamePropertyId,
+    UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_NamePropertyId,
+    UIA_ValueValuePropertyId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW,
@@ -118,6 +119,8 @@ pub struct UiElement {
 pub struct UiSnapshot {
     pub window: ForegroundWindow,
     pub elements: Vec<UiElement>,
+    /// The text in its text boxes and documents, by element id (passwords never).
+    pub values: Vec<(usize, String)>,
     /// Elements in the tree before filtering.
     pub total: usize,
     pub took_ms: u128,
@@ -127,6 +130,8 @@ pub struct UiSnapshot {
 #[derive(Debug, Clone)]
 pub struct RawElement {
     pub name: String,
+    /// The text of a text box or a document; empty for other controls and passwords.
+    pub value: String,
     pub control_type: i32,
     pub rect: Rect,
     pub offscreen: bool,
@@ -367,10 +372,30 @@ pub fn snapshot(window: ForegroundWindow, max_elements: usize) -> Result<UiSnaps
     let started = Instant::now();
     let raw = unsafe { read_tree(HWND(window.hwnd as *mut _)) }?;
     let total = raw.len();
+    let texts: Vec<(String, i32, Rect, String)> = raw
+        .iter()
+        .filter(|e| !e.value.trim().is_empty())
+        .map(|e| (e.name.clone(), e.control_type, e.rect, e.value.clone()))
+        .collect();
     let elements = select_elements(raw, &window.rect, &window.title, max_elements);
+    // Each text back to its element as listed (same kind and place; the name may be shortened).
+    let values = texts
+        .into_iter()
+        .filter_map(|(name, control_type, rect, value)| {
+            elements
+                .iter()
+                .find(|e| {
+                    e.rect == rect
+                        && e.kind == kind_name(control_type)
+                        && e.name == shorten(name.trim(), 80)
+                })
+                .map(|e| (e.id, value))
+        })
+        .collect();
     Ok(UiSnapshot {
         window,
         elements,
+        values,
         total,
         took_ms: started.elapsed().as_millis(),
     })
@@ -390,6 +415,8 @@ unsafe fn read_tree(hwnd: HWND) -> Result<Vec<RawElement>> {
             UIA_BoundingRectanglePropertyId,
             UIA_IsOffscreenPropertyId,
             UIA_IsEnabledPropertyId,
+            UIA_ValueValuePropertyId,
+            UIA_IsPasswordPropertyId,
         ] {
             request.AddProperty(property)?;
         }
@@ -405,18 +432,45 @@ unsafe fn read_tree(hwnd: HWND) -> Result<Vec<RawElement>> {
     }
 }
 
+/// The text a text box or a document holds (cut to `VALUE_CHARS`), never a password's.
+unsafe fn cached_text(element: &IUIAutomationElement, control_type: i32) -> String {
+    // UIA_EditControlTypeId and UIA_DocumentControlTypeId.
+    if control_type != 50004 && control_type != 50030 {
+        return String::new();
+    }
+    unsafe {
+        if element.CachedIsPassword().is_ok_and(|p| p.as_bool()) {
+            return String::new();
+        }
+        let Ok(value) = element.GetCachedPropertyValue(UIA_ValueValuePropertyId) else {
+            return String::new();
+        };
+        let inner = &value.Anonymous.Anonymous;
+        if inner.vt != windows::Win32::System::Variant::VT_BSTR {
+            return String::new();
+        }
+        let text = String::from_utf16_lossy(&inner.Anonymous.bstrVal);
+        text.chars().take(VALUE_CHARS).collect()
+    }
+}
+
+/// The most of a text box's or document's text that is read.
+const VALUE_CHARS: usize = 20_000;
+
 unsafe fn walk(
     element: &IUIAutomationElement,
     depth: usize,
     out: &mut Vec<RawElement>,
 ) -> Result<()> {
     unsafe {
+        let control_type = element.CachedControlType().map(|t| t.0).unwrap_or(0);
         out.push(RawElement {
             name: element
                 .CachedName()
                 .map(|b| String::from_utf16_lossy(&b))
                 .unwrap_or_default(),
-            control_type: element.CachedControlType().map(|t| t.0).unwrap_or(0),
+            value: cached_text(element, control_type),
+            control_type,
             rect: element
                 .CachedBoundingRectangle()
                 .map(Rect::from)
@@ -473,6 +527,7 @@ pub fn element_at(x: i32, y: i32) -> Result<(RawElement, isize)> {
             .ElementFromPoint(point)
             .context("reading the element under the pointer")?;
         let raw = RawElement {
+            value: String::new(),
             name: element
                 .CurrentName()
                 .map(|b| String::from_utf16_lossy(&b))
@@ -680,6 +735,7 @@ mod tests {
 
     fn raw(name: &str, control_type: i32, rect: (i32, i32, i32, i32)) -> RawElement {
         RawElement {
+            value: String::new(),
             name: name.into(),
             control_type,
             rect: Rect {
@@ -789,6 +845,7 @@ mod tests {
     #[test]
     fn the_prompt_uses_thousandths_of_the_window() {
         let snapshot = UiSnapshot {
+            values: Vec::new(),
             window: ForegroundWindow {
                 hwnd: 0,
                 title: "App".into(),

@@ -234,7 +234,8 @@ impl Quick {
     /// The thinking setting to send, and whether to ask for low effort.
     fn thinking(self) -> (ThinkingConfigParam, bool) {
         match self {
-            Quick::Off => (ThinkingConfigDisabled::new().into(), false),
+            // Low effort: terser answers, which is all a step needs.
+            Quick::Off => (ThinkingConfigDisabled::new().into(), true),
             Quick::BetweenTools => (ThinkingConfigBetweenTools::new().into(), false),
             Quick::ThinkLittle => (ThinkingConfigAdaptive::new().into(), true),
         }
@@ -446,6 +447,7 @@ mod tests {
             "low effort when it cannot stop thinking"
         );
         assert!(!Quick::BetweenTools.thinking().1);
+        assert!(Quick::Off.thinking().1, "low effort for terse steps");
     }
     use serde_json::json;
 

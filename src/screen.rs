@@ -53,6 +53,18 @@ pub fn press(window: &ForegroundWindow, key: &str, shortcut: &act::Shortcut) -> 
     act::press_shortcut(shortcut)
 }
 
+/// Types `text` on the keyboard into the window, which must be in front (keys of a calculation,
+/// a name to search).
+pub fn keys(window: &ForegroundWindow, text: &str) -> Result<()> {
+    if window.vm.is_some() {
+        anyhow::bail!("typing keys into a window inside a VM is not supported yet");
+    }
+    if uia::foreground_window().map(|w| w.hwnd).ok() != Some(window.hwnd) {
+        anyhow::bail!("bring the window to the front so I can type in it");
+    }
+    act::type_keys(text)
+}
+
 /// Scrolls a page down or up, in `element` or the window's main area (see `act::scroll`); inside
 /// a VM, with Page Down / Page Up. Says how, for the log.
 pub fn scroll(

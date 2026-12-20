@@ -537,6 +537,11 @@ fn key(vk: VIRTUAL_KEY, up: bool) -> INPUT {
     }
 }
 
+/// Types text on the keyboard as a person would, into the window in front.
+pub fn type_keys(text: &str) -> Result<()> {
+    type_text(text)
+}
+
 /// Types text as Unicode characters, whatever the keyboard layout.
 fn type_text(text: &str) -> Result<()> {
     let mut inputs = Vec::new();

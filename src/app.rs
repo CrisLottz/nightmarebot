@@ -105,6 +105,7 @@ const ID_PREFERENCES: usize = 10;
 const ID_FORGET: usize = 11;
 const ID_CLEAR: usize = 12;
 const ID_THINK: usize = 13;
+const ID_FINISH: usize = 14;
 /// "Language you speak": detect it, Spanish, English.
 const ID_SPEECH: usize = 20;
 const SPEECH_CHOICES: [&str; 2] = ["es", "en"];
@@ -1118,6 +1119,12 @@ fn show_menu(hwnd: HWND) {
             };
             item(menu, MF_STRING | check, ID_THINK, ui.think_steps);
         }
+        let check = if State::load().finish_unchecked {
+            MF_CHECKED
+        } else {
+            Default::default()
+        };
+        item(menu, MF_STRING | check, ID_FINISH, ui.finish_unchecked);
         let check = if autostart_on {
             MF_CHECKED
         } else {
@@ -1225,6 +1232,22 @@ fn show_menu(hwnd: HWND) {
             );
             if let Err(e) = (State {
                 quick_steps,
+                ..state
+            })
+            .save()
+            {
+                warn!("could not save the menu's state: {e:#}");
+            }
+        }
+        ID_FINISH => {
+            let state = State::load();
+            let finish_unchecked = !state.finish_unchecked;
+            info!(
+                "finishing without checking the result: {}",
+                if finish_unchecked { "on" } else { "off" }
+            );
+            if let Err(e) = (State {
+                finish_unchecked,
                 ..state
             })
             .save()

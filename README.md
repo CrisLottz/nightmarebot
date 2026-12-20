@@ -16,7 +16,7 @@ By default everything runs on your own computer: the speech recognition, the mod
 
 - **Does tasks in a window**, one step at a time: clicks, typing, shortcuts, scrolling, dragging, opening an app from the Start menu and switching to a window you have open. "Abre el bloc de notas y escribe hola", "where is the history?" and "switch to scientific mode" are all done for you. See [Do it](#do-it).
 - **Answers about what a window shows**: what an error means, a sum, a summary, a translation. It can also answer about another window you name, or about everything you have open. See [Answers in words](#answers-in-words).
-- **Teaches when you ask** ("explain to me how…", "enséñame…"): a ring on what to use, with the steps; "show me around" gives a numbered tour of the window. See [What it draws](#what-it-draws).
+- **Teaches when you ask** ("explain to me how…", "enséñame…"): a lesson, step by step and across windows. It opens the app the lesson needs, then points at each control, says what to do, and waits for your click before reading the window again and pointing at the next; "show me around" gives a numbered tour of the window. See [What it draws](#what-it-draws).
 - **Keeps the thread**: follow-ups for five minutes, corrections ("no, I meant…"), preferences you tell it to remember, and lessons from your clicks. See [Follow-ups](#follow-ups), [Preferences](#preferences) and [How it learns](#how-it-learns).
 - **Works inside Hyper-V VMs** through a small agent in the VM. See [Windows inside a VM](#windows-inside-a-vm).
 - **Stays in your hands**: your mouse or keyboard pauses a task, Esc stops anything, risky steps (send, delete, pay…) wait for your own click, and windows you block are never read.
@@ -40,7 +40,7 @@ By default everything runs on your own computer: the speech recognition, the mod
 | Say "Wayfinder, …", or press **Ctrl+Alt+Space**, and ask | Listens until you stop talking, then does it, answers or points (below) |
 | Ask for something: "abre el bloc de notas", "where is the history?", "¿cómo cambio el fondo?" | Shows what it heard for 2 s, then does it step by step |
 | Ask about the window: "what does this error mean?", "is there a dark mode?", "resume este correo" | Answers in words, under the window and out loud |
-| Ask to be taught: "explain to me how…", "show me where…", "walk me through…", "enséñame…", "dime dónde…" | A ring on what to use, with the steps |
+| Ask to be taught: "explain to me how…", "show me where…", "walk me through…", "enséñame…", "dime dónde…" | A lesson: it opens what is needed, points at each control in turn, says what to do and waits for your click |
 | "Show me around", "explícame esta ventana" | A tour: up to five numbered rings |
 | "What do I have open?", or a question naming another window | Answers from those windows |
 | "And the other one?", "ciérralo", within five minutes | Goes on from the last exchanges |
@@ -59,7 +59,7 @@ By default everything runs on your own computer: the speech recognition, the mod
 
 1. Press **Ctrl+Alt+Space** (`hotkey` in the settings) and ask: "where do I change the theme?", "¿dónde veo el historial?". Or, with the [wake word](#the-wake-word) on, just say it: "Wayfinder, where do I change the theme?".
 2. It stops listening a moment after you stop talking (or press the hotkey again), writes down what you said and finds it.
-3. It does it for you: what it heard is shown for 2 s, then a ring shows what each step is about to use. If you asked to be taught ("explain to me how…", "enséñame…"), a ring goes around what to use instead, with the answer under the window. **Esc** cancels at any time.
+3. It does it for you: what it heard is shown for 2 s, then a ring shows what each step is about to use. If you asked to be taught ("explain to me how…", "enséñame…"), it gives a lesson instead: it opens or switches to the window the lesson needs, and each click or key is yours. A ring goes around the control, the caption and the voice say what to do, and once you click it reads the window again and points at the next one. Clicking somewhere else just makes it look again; the title bar's controls are never pointed at. **Esc** cancels at any time.
 
 A question about what the window shows gets an answer in words instead: "what does this error mean?", "summarize this email", "how many files are selected?", "¿cuánto suma esta columna?", "léeme el asunto". See [Answers in words](#answers-in-words).
 

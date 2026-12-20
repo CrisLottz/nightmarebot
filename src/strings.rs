@@ -23,6 +23,9 @@ pub struct Strings {
     pub stopped_by_voice: &'static str,
     pub pause_too_long: &'static str,
     pub your_turn: &'static str,
+    /// A lesson's turn: click where it points, or press the key.
+    pub teach_click: &'static str,
+    pub teach_key: &'static str,
     pub your_turn_key: &'static str,
     pub not_confirmed: &'static str,
     /// Read back before a send: what the step does ("Envío el mensaje a Ana"), and the message.
@@ -124,6 +127,8 @@ pub static EN: Strings = Strings {
     stopped_by_voice: "Stopped, as you said.",
     pause_too_long: "Stopped: paused for too long.",
     your_turn: "Your turn: click it yourself to go on, within a minute. Shift: talk to me. Esc: stop.",
+    teach_click: "your turn: click where I point (Esc to stop)",
+    teach_key: "your turn: press {key} (Esc to stop)",
     your_turn_key: "Your turn: press {key} yourself to go on, within a minute. Shift: talk to me. Esc: stop.",
     not_confirmed: "Stopped: you did something else.",
     send_question: "{what}: “{message}”. Shall I send it? Say yes or no.",
@@ -215,6 +220,8 @@ pub static ES: Strings = Strings {
     stopped_by_voice: "Detenido, como dijiste.",
     pause_too_long: "Paré: estuvo pausado demasiado tiempo.",
     your_turn: "Te toca: haz clic tú para seguir; tienes un minuto. Shift: háblame. Esc: parar.",
+    teach_click: "te toca: haz clic donde señalo (Esc para parar)",
+    teach_key: "te toca: pulsa {key} (Esc para parar)",
     your_turn_key: "Te toca: pulsa {key} tú para seguir; tienes un minuto. Shift: háblame. Esc: parar.",
     not_confirmed: "Paré: hiciste otra cosa.",
     send_question: "{what}: «{message}». ¿Lo envío? Di sí o no.",

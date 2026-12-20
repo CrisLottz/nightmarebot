@@ -107,6 +107,10 @@ pub struct Task<'a> {
     pub hear: Option<&'a dyn Fn() -> Option<String>>,
     /// Says a question out loud and returns what the user answered (before a send).
     pub ask: Option<&'a Ask<'a>>,
+    /// The user asked to be taught: each click and key is theirs, pointed at and said first.
+    pub teach: bool,
+    /// Says a sentence out loud (a lesson's instructions).
+    pub say_aloud: Option<&'a dyn Fn(&str)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -182,7 +186,20 @@ fn steps_until_the_end(
     // What the task last typed: the message a send sends.
     let mut last_typed: Option<String> = None;
     let mut notes = task.notes.clone();
+    if task.teach {
+        notes.push(
+            "The user asked to be taught: after you point at each control they click it \
+             themselves, so choose one step at a time (`then` is []) and write `reply` as an \
+             instruction to them, in a few words: what to click or press, and what it is for. \
+             Open apps and switch windows yourself."
+                .into(),
+        );
+    }
     for n in 1..=task.max_steps.max(1) {
+        // In a lesson the user's hands are on the mouse by design: that is not taking over.
+        if task.teach {
+            flags.paused.store(false, Ordering::Relaxed);
+        }
         if !wait_while_paused(flags, &show, say, window.rect) {
             return Ok(if flags.cancel.load(Ordering::Relaxed) {
                 Ending::Cancelled
@@ -222,7 +239,10 @@ fn steps_until_the_end(
                 return Ok(Ending::Cancelled);
             }
         }
-        let snapshot = screen::snapshot(&window, MAX_ELEMENTS)?;
+        let mut snapshot = screen::snapshot(&window, MAX_ELEMENTS)?;
+        if task.teach {
+            without_title_bar(&mut snapshot);
+        }
         // Few controls (a terminal, a game, the desktop): opening an app, switching windows and
         // keys still work, so the model is asked anyway; a step that needs a control ends it.
         let bare = snapshot.elements.len() < MIN_ELEMENTS;
@@ -254,7 +274,10 @@ fn steps_until_the_end(
                     &notes,
                     task.think,
                 )?;
-                queue.extend(then);
+                // A lesson goes one pointer at a time.
+                if !task.teach {
+                    queue.extend(then);
+                }
                 step
             }
         };
@@ -271,7 +294,9 @@ fn steps_until_the_end(
             Ok(Planned::Finished(ending)) => return Ok(ending),
             other => other,
         };
-        if flags.paused.load(Ordering::Relaxed) || flags.interject.load(Ordering::Relaxed) {
+        if (!task.teach && flags.paused.load(Ordering::Relaxed))
+            || flags.interject.load(Ordering::Relaxed)
+        {
             // The user took over, or has something to say, while the model thought: hear them
             // and read the window again before acting.
             queue.clear();
@@ -325,7 +350,8 @@ fn steps_until_the_end(
         // A message or a form to send: it is read back and the user answers by voice. Other
         // risky steps, and a send nobody answered, are left to the user's own click or key.
         let mut said_yes = false;
-        if risky(&planned).is_some()
+        if !task.teach
+            && risky(&planned).is_some()
             && is_send(&planned)
             && let Some(ask) = task.ask
         {
@@ -371,18 +397,42 @@ fn steps_until_the_end(
                 None => info!("no answer heard: the send is left to the user"),
             }
         }
-        let by_user = if let Some((rect, key)) = risky(&planned).filter(|_| !said_yes) {
-            let what = match key {
-                Some(_) => say.your_turn_key.replace("{key}", &step.text),
-                None => say.your_turn.to_string(),
-            };
-            show(Status::Confirm, &format!("{progress} — {what}"), anchor);
-            info!("risky step left to the user: {line}");
+        let lesson = if task.teach {
+            lesson_turn(&planned)
+        } else {
+            None
+        };
+        let left_to_user = lesson.or_else(|| risky(&planned).filter(|_| !said_yes));
+        let by_user = if let Some((rect, key)) = left_to_user {
+            if lesson.is_some() {
+                let turn = match key {
+                    Some(_) => say.teach_key.replace("{key}", &step.text),
+                    None => say.teach_click.to_string(),
+                };
+                let instruction = step.reply.trim();
+                show(Status::Confirm, &format!("{instruction} — {turn}"), anchor);
+                if let Some(say_aloud) = task.say_aloud {
+                    say_aloud(instruction);
+                }
+                info!("lesson: left to the user: {line}");
+            } else {
+                let what = match key {
+                    Some(_) => say.your_turn_key.replace("{key}", &step.text),
+                    None => say.your_turn.to_string(),
+                };
+                show(Status::Confirm, &format!("{progress} — {what}"), anchor);
+                info!("risky step left to the user: {line}");
+            }
             match gate.confirm(flags, rect, key) {
                 Confirmation::Done => {}
                 // They want to talk first: hear them, then plan again.
                 Confirmation::Talk => continue,
                 _ if flags.cancel.load(Ordering::Relaxed) => return Ok(Ending::Cancelled),
+                // In a lesson the user may click elsewhere: the window is read again.
+                Confirmation::No if lesson.is_some() => {
+                    info!("lesson: the user did something else; reading the window again");
+                    continue;
+                }
                 Confirmation::TimedOut => {
                     info!("nobody confirmed the risky step");
                     return Ok(Ending::Stopped(say.not_confirmed_in_time.into()));
@@ -399,7 +449,9 @@ fn steps_until_the_end(
             if flags.cancel.load(Ordering::Relaxed) {
                 return Ok(Ending::Cancelled);
             }
-            if flags.paused.load(Ordering::Relaxed) || flags.interject.load(Ordering::Relaxed) {
+            if (!task.teach && flags.paused.load(Ordering::Relaxed))
+                || flags.interject.load(Ordering::Relaxed)
+            {
                 continue;
             }
             if let Planned::Open { app } = &planned {
@@ -820,6 +872,50 @@ fn risky(planned: &Planned) -> Option<(Option<Rect>, Option<u16>)> {
         }
         _ => None,
     }
+}
+
+/// In a lesson, a step the user does: a click (on the control pointed at) or a key.
+fn lesson_turn(planned: &Planned) -> Option<(Option<Rect>, Option<u16>)> {
+    match planned {
+        Planned::Use {
+            action, element, ..
+        } if action == "click" => Some((Some(element.rect), None)),
+        Planned::Press { shortcut, .. } => Some((None, Some(shortcut.key.0))),
+        _ => None,
+    }
+}
+
+/// Title-bar controls (the system menu, minimize, maximize, close): never what a lesson is about.
+const TITLE_BAR: &[&str] = &[
+    "system",
+    "sistema",
+    "minimize",
+    "maximize",
+    "restore",
+    "close",
+    "minimizar",
+    "maximizar",
+    "restaurar",
+    "cerrar",
+];
+
+/// Leaves the window's title-bar controls out of a lesson's list.
+fn without_title_bar(snapshot: &mut crate::uia::UiSnapshot) {
+    let top = snapshot.window.rect.top;
+    let before = snapshot.elements.len();
+    snapshot.elements.retain(|e| !is_title_bar_control(e, top));
+    let left_out = before - snapshot.elements.len();
+    if left_out > 0 {
+        info!("lesson: {left_out} title-bar control(s) left out");
+    }
+}
+
+fn is_title_bar_control(e: &UiElement, window_top: i32) -> bool {
+    let in_bar = e.rect.bottom <= window_top + 48 && e.rect.height() <= 40;
+    in_bar
+        && apps::plain(&e.name)
+            .split_whitespace()
+            .any(|w| TITLE_BAR.contains(&w))
 }
 
 /// Whether a risky step sends something: a Send / Enviar button, or Enter.
@@ -1451,6 +1547,29 @@ mod tests {
         assert!(!is_just_going_to("abre Chrome en YouTube"));
         assert!(!is_just_going_to("open Notepad to write a list"));
         assert!(!is_just_going_to("¿Dónde está el historial?"));
+    }
+
+    #[test]
+    fn a_lesson_never_points_at_the_title_bar() {
+        let element = |name: &str, top: i32, h: i32| UiElement {
+            id: 1,
+            name: name.into(),
+            kind: "menu item",
+            rect: Rect {
+                left: 10,
+                top,
+                right: 32,
+                bottom: top + h,
+            },
+        };
+        assert!(is_title_bar_control(&element("System", 102, 22), 100));
+        assert!(is_title_bar_control(&element("Minimizar", 100, 30), 100));
+        // The same words further down are the window's own controls.
+        assert!(!is_title_bar_control(&element("Sistema", 300, 30), 100));
+        assert!(!is_title_bar_control(
+            &element("Personalization", 102, 22),
+            100
+        ));
     }
 
     #[test]

@@ -1015,8 +1015,22 @@ fn open_app(
                 None => Ok(front),
             };
         }
-        // Still behind: find the window it opened and bring it forward (once each).
-        if let Some(new) = new_window_of(&found.name, &before)
+        // Still behind: find the window it opened and bring it forward (once each). A Settings
+        // page opens in the Settings window already open, which is not new.
+        let reused = || {
+            page.and_then(|_| {
+                open_now
+                    .iter()
+                    .find(|w| {
+                        matches!(
+                            apps::plain(&w.title).as_str(),
+                            "settings" | "configuracion" | "ajustes"
+                        )
+                    })
+                    .cloned()
+            })
+        };
+        if let Some(new) = new_window_of(&found.name, &before).or_else(reused)
             && brought != Some(new.hwnd)
         {
             brought = Some(new.hwnd);

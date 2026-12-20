@@ -126,6 +126,12 @@ pub struct Task<'a> {
     /// The first name, as it is shown, when names are on: a send nobody answered says that the
     /// name and "sí" still send it.
     pub wake_name: Option<String>,
+    /// The request is shown until then, so a misheard one can still be cancelled: the first step
+    /// is planned meanwhile, and only acting waits for it.
+    pub not_before: Option<Instant>,
+    /// The model may end its plan with "done" when the result needs no checking: the task then
+    /// ends after its last step, without one more call to the model to see that it worked.
+    pub finish_unchecked: bool,
 }
 
 /// Says the first text and shows the second, together, where the anchor is.
@@ -352,6 +358,7 @@ fn steps_until_the_end(
                     &listed,
                     &said,
                     task.think,
+                    task.finish_unchecked && !task.teach,
                 )?;
                 // A lesson goes one pointer at a time.
                 if !task.teach {
@@ -395,9 +402,30 @@ fn steps_until_the_end(
         }
         let planned = match plan(&step, &snapshot.elements, &others) {
             // Done or stopped needs no hands: taking over or Shift does not hold it up.
-            Ok(Planned::Finished(ending)) => return Ok(ending),
+            Ok(Planned::Finished(ending)) => {
+                if from_queue {
+                    info!("finished as planned, without checking the result");
+                }
+                return Ok(ending);
+            }
             other => other,
         };
+        // The request is still on screen: nothing is done before that moment is over.
+        if let Some(at) = task.not_before
+            && steps.is_empty()
+            && Instant::now() < at
+        {
+            while Instant::now() < at {
+                if flags.cancel.load(Ordering::Relaxed) {
+                    return Ok(Ending::Cancelled);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            // A hand on the mouse while the request was shown is not taking over: that is
+            // measured from here, as it was when the run began after it.
+            gate.watch(true);
+            flags.paused.store(false, Ordering::Relaxed);
+        }
         if (!task.teach && flags.paused.load(Ordering::Relaxed))
             || flags.interject.load(Ordering::Relaxed)
         {

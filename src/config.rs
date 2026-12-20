@@ -441,6 +441,9 @@ pub struct State {
     pub pace: Pace,
     /// "Think before each step" was turned off in the menu (it follows `do_thinking` otherwise).
     pub quick_steps: bool,
+    /// "Finish without checking" was turned on in the menu: a task may end right after its last
+    /// step, without reading the window again to see that it worked.
+    pub finish_unchecked: bool,
     /// How the caption under the window looks, picked in the menu.
     pub caption_style: CaptionStyle,
     /// How big the caption is, picked in the menu.

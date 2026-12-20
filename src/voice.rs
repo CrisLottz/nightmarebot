@@ -1055,23 +1055,17 @@ impl Assistant {
         let anchor = Some(window.rect);
         let say = strings::for_language(lang);
         self.last = None;
-        if auto {
-            // What was heard, before anything is done: a misheard command can still be stopped.
+        // What was heard, before anything is done: a misheard command can still be stopped. The
+        // first step is planned meanwhile; only acting waits for the end of it (see `agent`).
+        let not_before = auto.then(|| {
             phase(Phase::Doing);
             self.show(
                 Status::Confirm,
                 &format!("{}: «{task}» · {}", say.about_to, say.esc_cancels),
                 anchor,
             );
-            let until = Instant::now() + AUTO_PREVIEW;
-            while Instant::now() < until {
-                if flags.cancelled() {
-                    self.hide();
-                    return Ok(Outcome::Cancelled);
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        }
+            Instant::now() + AUTO_PREVIEW
+        });
         let private = self.is_private(&window);
         let (brain, local) = self.brain_for(private)?;
         if local && !self.servers.llama.is_ready() {
@@ -1081,7 +1075,10 @@ impl Assistant {
             }
         }
         phase(Phase::Doing);
-        self.show(Status::Acting, &format!("{}: {task}", say.doing), anchor);
+        // A request still shown stays on screen until the first step.
+        if !auto {
+            self.show(Status::Acting, &format!("{}: {task}", say.doing), anchor);
+        }
         let mut notes = Vec::new();
         if self.config.learn {
             for l in self.lessons.paths_for(&window.app, task) {
@@ -1166,6 +1163,8 @@ impl Assistant {
             say_aloud: Some(&say_aloud),
             ready: Some(&ready),
             wake_name,
+            not_before,
+            finish_unchecked: State::load().finish_unchecked,
         };
         let config = &self.config;
         let journal = &self.journal;

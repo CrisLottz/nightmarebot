@@ -412,8 +412,19 @@ impl Brain {
         others: &[String],
         notes: &[String],
         think: bool,
+        may_finish: bool,
     ) -> Result<(Step, Vec<Step>)> {
-        let prompt = step_prompt(task, lang, snapshot, done, others, notes);
+        let mut prompt = step_prompt(task, lang, snapshot, done, others, notes);
+        if may_finish {
+            prompt.push_str(&format!(
+                " When the steps you give, `then` included, surely finish the task and what they \
+                 show needs no checking (the song plays once its play button is clicked), end \
+                 `then` with {{\"action\":\"done\",\"name\":null,\"text\":…}}, `text` being \
+                 the result in {}: the task then ends without seeing the window again. Leave it \
+                 out when the result may not be what the user asked for.",
+                lang.name()
+            ));
+        }
         log::debug!("step prompt:\n{prompt}");
         // Written by hand to keep this order (serde_json sorts keys): first what the step is, in
         // words, then the action and the element. The grammar only lets the model write a name
@@ -428,8 +439,16 @@ impl Brain {
             }
         }
         let names = serde_json::to_string(&names)?;
+        let (then_actions, then_most) = if may_finish {
+            (
+                r#"["click","type","keys","press","scroll","done"]"#,
+                MAX_THEN + 1,
+            )
+        } else {
+            (r#"["click","type","keys","press","scroll"]"#, MAX_THEN)
+        };
         let schema = format!(
-            r#"{{"type":"object","properties":{{"reply":{{"type":"string"}},"action":{{"enum":["click","type","keys","press","scroll","drag","open","switch","done","stop"]}},"name":{{"anyOf":[{{"enum":{names}}},{{"type":"null"}}]}},"text":{{"type":"string"}},"then":{{"type":"array","maxItems":{MAX_THEN},"items":{{"type":"object","properties":{{"action":{{"enum":["click","type","keys","press","scroll"]}},"name":{{"anyOf":[{{"enum":{names}}},{{"type":"null"}}]}},"text":{{"type":"string"}}}},"required":["action","name","text"]}}}}}},"required":["reply","action","name","text","then"]}}"#
+            r#"{{"type":"object","properties":{{"reply":{{"type":"string"}},"action":{{"enum":["click","type","keys","press","scroll","drag","open","switch","done","stop"]}},"name":{{"anyOf":[{{"enum":{names}}},{{"type":"null"}}]}},"text":{{"type":"string"}},"then":{{"type":"array","maxItems":{then_most},"items":{{"type":"object","properties":{{"action":{{"enum":{then_actions}}},"name":{{"anyOf":[{{"enum":{names}}},{{"type":"null"}}]}},"text":{{"type":"string"}}}},"required":["action","name","text"]}}}}}},"required":["reply","action","name","text","then"]}}"#
         );
         let content = self.chat_raw(
             &self.do_system,
@@ -440,18 +459,7 @@ impl Brain {
         log::debug!("model answered: {content}");
         let answer: StepAnswer = serde_json::from_str(&content)
             .with_context(|| format!("the model answered {content:?}"))?;
-        // The steps after it say what they do through the first one's words.
-        let then = answer
-            .then
-            .into_iter()
-            .take(MAX_THEN)
-            .map(|t| Step {
-                action: t.action,
-                name: t.name,
-                text: t.text,
-                reply: answer.step.reply.clone(),
-            })
-            .collect();
+        let then = planned_after(answer.then, &answer.step.reply, may_finish);
         Ok((answer.step, then))
     }
 
@@ -637,6 +645,36 @@ impl Brain {
         };
         Ok(content.to_string())
     }
+}
+
+/// The steps the model planned after the first. They say what they do through the first one's
+/// words; a "done" (only when finishing unchecked is allowed) ends the plan with its `text` as
+/// the result, and nothing after it is kept.
+fn planned_after(then: Vec<NextStep>, reply: &str, may_finish: bool) -> Vec<Step> {
+    let mut out = Vec::new();
+    for t in then {
+        if t.action == "done" {
+            if may_finish && out.len() <= MAX_THEN {
+                out.push(Step {
+                    action: t.action,
+                    name: None,
+                    reply: t.text.clone(),
+                    text: t.text,
+                });
+            }
+            break;
+        }
+        if out.len() == MAX_THEN {
+            break;
+        }
+        out.push(Step {
+            action: t.action,
+            name: t.name,
+            text: t.text,
+            reply: reply.to_string(),
+        });
+    }
+    out
 }
 
 /// The prompt for one step of a task: the same element list as for pointing, the task, and what
@@ -990,5 +1028,46 @@ mod tests {
         assert_eq!(Language::from_whisper("spanish"), Some(Language::Spanish));
         assert_eq!(Language::from_whisper("es"), Some(Language::Spanish));
         assert_eq!(Language::from_whisper("french"), None);
+    }
+
+    fn next(action: &str, name: Option<&str>, text: &str) -> NextStep {
+        NextStep {
+            action: action.into(),
+            name: name.map(str::to_string),
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn a_plan_ends_with_done_only_when_finishing_unchecked() {
+        let then = vec![
+            next("click", Some("Play"), ""),
+            next("done", None, "Playing it"),
+            next("click", Some("Shuffle"), ""),
+        ];
+        // Allowed: the done ends the plan, with its text as the result.
+        let steps = planned_after(then.clone(), "Clicking play", true);
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].reply, "Clicking play");
+        assert_eq!(steps[1].action, "done");
+        assert_eq!(steps[1].reply, "Playing it");
+        assert_eq!(steps[1].name, None);
+        // Not allowed: the window is seen again before anything is called done.
+        let steps = planned_after(then, "Clicking play", false);
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].action, "click");
+    }
+
+    #[test]
+    fn a_plan_keeps_at_most_max_then_steps_and_one_done() {
+        let mut then: Vec<NextStep> = (0..MAX_THEN + 3)
+            .map(|i| next("press", None, &format!("Down {i}")))
+            .collect();
+        assert_eq!(planned_after(then.clone(), "", true).len(), MAX_THEN);
+        then.truncate(MAX_THEN);
+        then.push(next("done", None, "Done"));
+        let steps = planned_after(then, "", true);
+        assert_eq!(steps.len(), MAX_THEN + 1);
+        assert_eq!(steps.last().map(|s| s.action.as_str()), Some("done"));
     }
 }

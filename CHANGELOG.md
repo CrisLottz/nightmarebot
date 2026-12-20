@@ -9,7 +9,8 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
-Nothing yet.
+- The first step of a task said without "do it" is planned during the 2 s that show the request, instead of after them: about 1 to 1.5 s sooner (#54, closes #50).
+- **Finish without checking the result**, a menu option (off by default): a task may end right after its last step, without one more call to the model to see that it worked (#54, closes #52).
 
 ## 0.7.1 — 2026-12-20
 

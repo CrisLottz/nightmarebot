@@ -238,8 +238,22 @@ pub struct LlamaConfig {
     pub mmproj: PathBuf,
     pub port: u16,
     pub context: u32,
+    /// Flash attention: `auto` leaves it to llama.cpp. On an RX 6600 with Vulkan, `off` read a
+    /// task step's prompt 1.6 times as fast (see the README).
+    pub flash_attention: FlashAttention,
     /// Extra command-line arguments, passed as they are.
     pub extra_args: Vec<String>,
+}
+
+/// llama-server's `--flash-attn`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FlashAttention {
+    /// Not passed: llama.cpp decides (and builds older than the `on|off|auto` flag still start).
+    #[default]
+    Auto,
+    On,
+    Off,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -290,6 +304,7 @@ impl Default for LlamaConfig {
             mmproj: PathBuf::new(),
             port: 8231,
             context: 8192,
+            flash_attention: FlashAttention::Auto,
             extra_args: Vec::new(),
         }
     }

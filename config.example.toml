@@ -49,6 +49,9 @@ model = ""    # e.g. 'D:\Models\holo-3.1-4b\Holo-3.1-4B.Q6_K.gguf'
 mmproj = ""   # e.g. 'D:\Models\holo-3.1-4b\Holo-3.1-4B.mmproj-q8_0.gguf'
 port = 8231
 context = 8192
+# Flash attention: "auto" (llama.cpp decides), "on" or "off". On an AMD RX 6600 with Vulkan, "off"
+# made a task step 1.5 times as fast; with CUDA, "on" is usually faster. Measure on your card.
+flash_attention = "auto"
 extra_args = []
 
 [whisper]

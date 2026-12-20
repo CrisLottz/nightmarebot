@@ -47,6 +47,11 @@ const PAUSE_LIMIT: Duration = Duration::from_secs(60);
 const STEPS_PER_CALL: usize = 4;
 /// The same step this many times in a row means it is stuck.
 const SAME_STEP_LIMIT: usize = 4;
+/// Steps in a row that could not be used (a name not in the list, a control gone) before the
+/// task stops.
+const MISS_LIMIT: usize = 2;
+/// How long a window that was still changing gets before it is read again.
+const GONE_SETTLE: Duration = Duration::from_millis(500);
 /// How long an app that was opened has to show its window.
 const APP_START: Duration = Duration::from_secs(10);
 /// How long a window that just came to the front has to show its controls (Settings and other
@@ -204,6 +209,10 @@ fn steps_until_the_end(
     // The field the step just before typed into: Enter after typing into a search box searches.
     let mut typed_into: Option<UiElement> = None;
     let mut notes = task.notes.clone();
+    // Said to the model once, with the next call: what went wrong with the step before.
+    let mut retry_note: Option<String> = None;
+    // Steps in a row that could not be used (a name not in the list, a control gone).
+    let mut misses = 0;
     if task.teach {
         notes.push(
             "The user asked to be taught: after you point at each control they click it \
@@ -333,13 +342,15 @@ fn steps_until_the_end(
             None if calls == most_calls => break,
             None => {
                 calls += 1;
+                let mut said = notes.clone();
+                said.extend(retry_note.take());
                 let (step, then) = brain.next_step(
                     task.request,
                     task.lang,
                     &snapshot,
                     &done,
                     &listed,
-                    &notes,
+                    &said,
                     task.think,
                 )?;
                 // A lesson goes one pointer at a time.
@@ -404,6 +415,18 @@ fn steps_until_the_end(
                 continue;
             }
             Err(_) if bare => return Ok(Ending::Stopped(say.no_controls.into())),
+            // A name that is not in the list: the model is told, and chooses again.
+            Err(why) if misses < MISS_LIMIT => {
+                misses += 1;
+                // Steps planned after it were chosen with it in mind.
+                queue.clear();
+                info!("asking the model again: {why}");
+                retry_note = Some(format!(
+                    "Your last answer could not be used ({why}). Use only names exactly as the \
+                     list shows them, and choose again from the list as it is now."
+                ));
+                continue;
+            }
             Err(why) => return Ok(Ending::Stopped(why)),
         };
         let line = planned.line();
@@ -597,6 +620,18 @@ fn steps_until_the_end(
                     Err(why) => return Ok(Ending::Stopped(why)),
                 }
             } else if let Err(e) = carry_out(&planned, &window) {
+                // The window changed between reading it and using it: read it again.
+                if e.downcast_ref::<crate::act::Gone>().is_some() && misses < MISS_LIMIT {
+                    misses += 1;
+                    info!("{e:#}: reading the window again");
+                    retry_note = Some(format!(
+                        "{e:#} when it was used: the window was still changing. It has been \
+                         read again; choose from the list as it is now."
+                    ));
+                    queue.clear();
+                    std::thread::sleep(GONE_SETTLE);
+                    continue;
+                }
                 return Ok(Ending::Stopped(format!("{e:#}")));
             }
             false
@@ -617,6 +652,7 @@ fn steps_until_the_end(
         let scrolled = matches!(planned, Planned::Scroll { .. });
         // A window switched to was open already: its controls are there.
         let switched = matches!(planned, Planned::Switch { .. });
+        misses = 0;
         steps.push(planned.into_done(by_user));
         std::thread::sleep(task.pace.settle());
         // "Scroll down", "baja la lista": one page is the task. (A small model keeps scrolling.)
@@ -2086,6 +2122,17 @@ mod tests {
         assert!(is_just_a_scroll("Baja la lista un poco"));
         assert!(!is_just_a_scroll("Scroll down and open the last item"));
         assert!(!is_just_a_scroll("Abre el explorador"));
+    }
+
+    #[test]
+    fn a_control_gone_is_told_apart_from_other_failures() {
+        let gone = anyhow::Error::new(crate::act::Gone(
+            "button \"Play\" is no longer there".into(),
+        ))
+        .context("clicking");
+        assert!(gone.downcast_ref::<crate::act::Gone>().is_some());
+        let other = anyhow::anyhow!("the window has to be in front to type into it");
+        assert!(other.downcast_ref::<crate::act::Gone>().is_none());
     }
 
     #[test]

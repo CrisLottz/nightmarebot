@@ -507,7 +507,34 @@ const STOP_WORDS: &[&str] = &[
 /// Whether what the user said while a task runs asks to stop it ("stop", "para", "cancélalo").
 pub fn is_stop(text: &str) -> bool {
     let plain = without_fillers(text);
-    STOP_WORDS.contains(&plain.as_str())
+    if STOP_WORDS.contains(&plain.as_str()) {
+        return true;
+    }
+    // "Para, para", "para ya", "ya, detente por favor", "stop stop": only stop words and
+    // courtesy, with at least one word that means stop.
+    const STOPS: &[&str] = &[
+        "stop",
+        "cancel",
+        "abort",
+        "para",
+        "paralo",
+        "parale",
+        "detente",
+        "detenlo",
+        "cancela",
+        "cancelalo",
+        "basta",
+        "alto",
+    ];
+    const ALSO: &[&str] = &[
+        "ya", "ahora", "now", "it", "please", "por", "favor", "todo", "eso", "esto", "no", "right",
+        "wait", "espera",
+    ];
+    let words: Vec<&str> = plain.split_whitespace().collect();
+    !words.is_empty()
+        && words.len() <= 6
+        && words.iter().any(|w| STOPS.contains(w))
+        && words.iter().all(|w| STOPS.contains(w) || ALSO.contains(w))
 }
 
 /// Requests that take the drawings off the screen.
@@ -688,6 +715,12 @@ mod tests {
         assert!(is_stop("Okay, cancélalo"));
         assert!(!is_stop("Para el viernes"), "only the whole of it");
         assert!(!is_stop("Stop at the second folder"));
+        assert!(is_stop("Para, para."));
+        assert!(is_stop("¡Para ya!"));
+        assert!(is_stop("Ya, detente por favor"));
+        assert!(is_stop("Stop, stop, stop"));
+        assert!(!is_stop("No, usa la carpeta Descargas"));
+        assert!(!is_stop("Para la música"));
         assert!(wants_clear("Borra los dibujos"));
         assert!(wants_clear("Clear."));
         assert!(wants_clear("Ok, limpia la pantalla"));

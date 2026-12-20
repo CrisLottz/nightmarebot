@@ -62,9 +62,21 @@ pub trait Gate: Send + Sync {
     /// Watch the user's physical input from now on (it pauses the run), or stop watching.
     fn watch(&self, on: bool);
     /// Waits for the user to do a risky step themselves: a physical click inside `rect`, or the
-    /// physical `key`. Returns whether they did; anything else they do, Esc, or a minute of
-    /// nothing, is a no.
-    fn confirm(&self, flags: &Flags, rect: Option<Rect>, key: Option<u16>) -> bool;
+    /// physical `key`. Anything else they do or Esc is a no; Shift means they want to talk.
+    fn confirm(&self, flags: &Flags, rect: Option<Rect>, key: Option<u16>) -> Confirmation;
+}
+
+/// How a risky step left to the user ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Confirmation {
+    /// They did it themselves.
+    Done,
+    /// They did something else, or pressed Esc.
+    No,
+    /// They did nothing for a minute.
+    TimedOut,
+    /// They tapped or held Shift to say something first.
+    Talk,
 }
 
 /// The terminal's gate: nobody can confirm.
@@ -72,8 +84,8 @@ pub struct NoGate;
 
 impl Gate for NoGate {
     fn watch(&self, _on: bool) {}
-    fn confirm(&self, _flags: &Flags, _rect: Option<Rect>, _key: Option<u16>) -> bool {
-        false
+    fn confirm(&self, _flags: &Flags, _rect: Option<Rect>, _key: Option<u16>) -> Confirmation {
+        Confirmation::No
     }
 }
 
@@ -232,13 +244,17 @@ fn steps_until_the_end(
         if flags.cancel.load(Ordering::Relaxed) {
             return Ok(Ending::Cancelled);
         }
+        let planned = match plan(&step, &snapshot.elements, &others) {
+            // Done or stopped needs no hands: taking over or Shift does not hold it up.
+            Ok(Planned::Finished(ending)) => return Ok(ending),
+            other => other,
+        };
         if flags.paused.load(Ordering::Relaxed) || flags.interject.load(Ordering::Relaxed) {
             // The user took over, or has something to say, while the model thought: hear them
             // and read the window again before acting.
             continue;
         }
-        let planned = match plan(&step, &snapshot.elements, &others) {
-            Ok(Planned::Finished(ending)) => return Ok(ending),
+        let planned = match planned {
             Ok(p) => p,
             Err(_) if bare => return Ok(Ending::Stopped(say.no_controls.into())),
             Err(why) => return Ok(Ending::Stopped(why)),
@@ -284,12 +300,16 @@ fn steps_until_the_end(
             };
             show(Status::Confirm, &format!("{progress} — {what}"), anchor);
             info!("risky step left to the user: {line}");
-            if !gate.confirm(flags, rect, key) {
-                return Ok(if flags.cancel.load(Ordering::Relaxed) {
-                    Ending::Cancelled
-                } else {
-                    Ending::Stopped(say.not_confirmed.into())
-                });
+            match gate.confirm(flags, rect, key) {
+                Confirmation::Done => {}
+                // They want to talk first: hear them, then plan again.
+                Confirmation::Talk => continue,
+                _ if flags.cancel.load(Ordering::Relaxed) => return Ok(Ending::Cancelled),
+                Confirmation::TimedOut => {
+                    info!("nobody confirmed the risky step");
+                    return Ok(Ending::Stopped(say.not_confirmed_in_time.into()));
+                }
+                Confirmation::No => return Ok(Ending::Stopped(say.not_confirmed.into())),
             }
             true
         } else {
@@ -530,7 +550,14 @@ fn plan(
 ) -> Result<Planned, String> {
     match step.action.as_str() {
         "done" => Ok(Planned::Finished(Ending::Done(step.reply.clone()))),
-        "stop" => Ok(Planned::Finished(Ending::Stopped(step.reply.clone()))),
+        // Why it stops is in `text`; `reply` is what it would have said while acting.
+        "stop" => Ok(Planned::Finished(Ending::Stopped(
+            if step.text.trim().is_empty() {
+                step.reply.clone()
+            } else {
+                step.text.trim().to_string()
+            },
+        ))),
         "click" | "type" => {
             // Several elements may share a name: the first interactive one, else the first.
             let element = step
@@ -671,7 +698,11 @@ fn risky(planned: &Planned) -> Option<(Option<Rect>, Option<u16>)> {
         Planned::Use {
             action, element, ..
         } if action == "click" && is_risky_name(&element.name) => Some((Some(element.rect), None)),
-        Planned::Press { shortcut, .. } if is_risky_shortcut(shortcut) => {
+        // Delete in a text box or a document deletes text, which Ctrl+Z brings back.
+        Planned::Press { shortcut, .. }
+            if is_risky_shortcut(shortcut)
+                && !(shortcut.key == VK_DELETE && crate::uia::focus_is_text()) =>
+        {
             Some((None, Some(shortcut.key.0)))
         }
         _ => None,

@@ -772,6 +772,7 @@ fn on_phase() {
         app.wake.set_busy(phase != Phase::Idle);
         if phase != Phase::Doing {
             app.wake.set_paused(false);
+            app.wake.set_answering(false);
         }
     });
     with_app(|app| {

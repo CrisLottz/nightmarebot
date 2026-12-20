@@ -33,6 +33,14 @@ pub struct Strings {
     /// Read back before a send: what the step does ("Envío el mensaje a Ana"), and the message.
     pub send_question: &'static str,
     pub send_question_bare: &'static str,
+    /// After the tone: the microphone is open for the answer.
+    pub say_yes_or_no: &'static str,
+    /// The question again, short, when no answer was heard.
+    pub not_heard_ask_again: &'static str,
+    /// A send nobody answered, waiting: how to answer it still ({name}: the first name).
+    pub send_waits: &'static str,
+    /// The same, with the names off.
+    pub send_waits_shift: &'static str,
     pub not_sent: &'static str,
     /// A risky step waited a minute and the user did nothing.
     pub not_confirmed_in_time: &'static str,
@@ -134,8 +142,12 @@ pub static EN: Strings = Strings {
     teach_key: "your turn: press {key} (Esc to stop)",
     your_turn_key: "Your turn: press {key} yourself to go on, within a minute. Shift: talk to me. Esc: stop.",
     not_confirmed: "Stopped: you did something else.",
-    send_question: "{what}: “{message}”. Shall I send it? Say yes or no.",
-    send_question_bare: "{what}. Shall I send it? Say yes or no.",
+    send_question: "{what}: “{message}”. Shall I send it?",
+    send_question_bare: "{what}. Shall I send it?",
+    say_yes_or_no: "Your turn, now: say “yes” or “no”.",
+    not_heard_ask_again: "I didn't hear you. Shall I send it? Yes or no?",
+    send_waits: "Not sent yet. To send it, say “{name}, yes”, or Shift and “yes”. Esc: stop.",
+    send_waits_shift: "Not sent yet. To send it, press Shift and say “yes”. Esc: stop.",
     not_sent: "I didn't send it.",
     not_confirmed_in_time: "Stopped: I waited a minute for you to confirm.",
     no_controls: "This window does not expose its controls; here I can only point.",
@@ -228,8 +240,12 @@ pub static ES: Strings = Strings {
     teach_key: "te toca: pulsa {key} (Esc para parar)",
     your_turn_key: "Te toca: pulsa {key} tú para seguir; tienes un minuto. Shift: háblame. Esc: parar.",
     not_confirmed: "Paré: hiciste otra cosa.",
-    send_question: "{what}: «{message}». ¿Lo envío? Di sí o no.",
-    send_question_bare: "{what}. ¿Lo envío? Di sí o no.",
+    send_question: "{what}: «{message}». ¿Lo envío?",
+    send_question_bare: "{what}. ¿Lo envío?",
+    say_yes_or_no: "Te toca, ahora: di «sí» o «no».",
+    not_heard_ask_again: "No te oí. ¿Lo envío? ¿Sí o no?",
+    send_waits: "Aún no lo envié. Para enviarlo, di «{name}, sí», o Shift y «sí». Esc: parar.",
+    send_waits_shift: "Aún no lo envié. Para enviarlo, pulsa Shift y di «sí». Esc: parar.",
     not_sent: "No lo envié.",
     not_confirmed_in_time: "Paré: esperé un minuto a que confirmaras.",
     no_controls: "Esta ventana no expone sus controles; aquí solo puedo señalar.",

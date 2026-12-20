@@ -448,6 +448,9 @@ pub struct Shared {
     busy: AtomicBool,
     /// A task is paused (the user took over): the name is listened for, to talk to it.
     paused: AtomicBool,
+    /// A send asked about by voice got no answer and waits: the name is listened for, so "the
+    /// name, yes" answers it without a key.
+    answering: AtomicBool,
     /// Shift during a task: the listener opens a tap at once, so nothing said is lost while the
     /// task finishes its step.
     wanted: AtomicBool,
@@ -495,8 +498,24 @@ impl Shared {
         self.paused.store(paused, Ordering::Relaxed);
     }
 
+    /// See `answering`.
+    pub fn set_answering(&self, answering: bool) {
+        self.answering.store(answering, Ordering::Relaxed);
+    }
+
     fn deaf(&self) -> bool {
-        self.busy() && !self.paused.load(Ordering::Relaxed)
+        self.busy()
+            && !self.paused.load(Ordering::Relaxed)
+            && !self.answering.load(Ordering::Relaxed)
+    }
+
+    /// Waits until a tap asked for with `want_tap` is open (at most `limit`): the listener opens
+    /// it with the next sound it reads.
+    pub fn wait_for_tap(&self, limit: Duration) {
+        let started = std::time::Instant::now();
+        while started.elapsed() < limit && !self.tap.lock().unwrap().open {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Shift during a task: keep the sound from now on for it (see `take_tap`).

@@ -287,6 +287,15 @@ impl Remote {
         self.send(Command::Hide);
     }
 
+    /// See `Overlay::status`.
+    pub fn status(&self, status: Status, text: &str, anchor: Option<Rect>) {
+        self.send(Command::Status {
+            status,
+            text: text.to_string(),
+            anchor,
+        });
+    }
+
     /// Draws the caption in another style or size from now on, and shows `sample` in it at the
     /// bottom of the screen for a few seconds, so the choice can be seen.
     pub fn caption(&self, caption: Caption, sample: &str) {

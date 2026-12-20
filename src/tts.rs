@@ -245,14 +245,14 @@ pub const VOICES: &[Voice] = &[
     voice("edge:en-US-EmmaNeural", "Emma", Language::English, true),
     voice("edge:en-US-BrianNeural", "Brian", Language::English, false),
     voice(
-        "edge:en-GB-SoniaNeural",
-        "Sonia (British)",
+        "edge:en-GB-HollieNeural",
+        "Hollie (British)",
         Language::English,
         true,
     ),
     voice(
-        "edge:en-GB-RyanNeural",
-        "Ryan (British)",
+        "edge:en-GB-OliverNeural",
+        "Oliver (British)",
         Language::English,
         false,
     ),

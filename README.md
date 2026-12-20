@@ -377,6 +377,20 @@ The model servers are started on first use as hidden child processes inside a Wi
 
 Two things show. The accessibility list is far more reliable than pixels at this size. And on the list a general 4B model does as well as one trained for computer use, so it is worth trying the models you have with `bench` and your own questions.
 
+## How fast a step is
+
+A task step sends the model the window's controls (2,500 to 4,000 tokens for a busy window) and gets back a few dozen. On a local model the time goes almost all into reading that prompt. Measured on an RX 6600 (8 GB, Vulkan) with Holo3.1-4B Q6_K, on a fictitious window of 170 controls (3,800 tokens):
+
+| | Reads the prompt | Writes | One step |
+| --- | --- | --- | --- |
+| Holo3.1-4B, flash attention `auto` (llama.cpp's default, on with Vulkan) | 460 tokens/s | 47 tokens/s | 8.9 s |
+| Holo3.1-4B, `flash_attention = "off"` | 730 tokens/s | 47 tokens/s | **5.9 s** |
+| Claude Haiku 5.5, through the API | | | 0.7 to 1.7 s |
+
+- **Flash attention** is a `[llama]` setting. Without it, this card read the prompt 1.6 times as fast. With CUDA it is usually the other way round, so measure on your card.
+- **The prompt cache does not help between steps.** Holo's base, Qwen3.5, mixes attention layers with recurrent ones. llama.cpp can reuse a recurrent state only from a checkpoint, and it takes them near the end of a prompt, so a prompt is reused only when the next one adds to it, as in a chat. Each step lists the window anew, so each step reads its whole prompt again, whatever comes first in it.
+- **The batch size** (`-ub 512` or `1024`) made no difference here.
+
 **A heavier model** is one more `[[models]]` entry, picked in the icon's menu when a task needs it. One that does not fit in the GPU next to Whisper can keep part of its layers in RAM with `extra_args = ["-ngl", "24"]` (slower, but it runs); `bench` says whether it points better than the 4B on your windows.
 
 ## Try it

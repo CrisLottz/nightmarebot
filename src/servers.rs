@@ -22,7 +22,7 @@ use windows::Win32::System::JobObjects::{
 };
 use windows::core::PCWSTR;
 
-use crate::config::{Config, ModelChoice, data_dir};
+use crate::config::{Config, FlashAttention, ModelChoice, data_dir};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const READY_TIMEOUT: Duration = Duration::from_secs(180);
@@ -70,6 +70,11 @@ impl Server {
             "--port".into(),
             c.port.to_string(),
         ];
+        match c.flash_attention {
+            FlashAttention::Auto => {}
+            FlashAttention::On => args.extend(["--flash-attn".into(), "on".into()]),
+            FlashAttention::Off => args.extend(["--flash-attn".into(), "off".into()]),
+        }
         args.extend(c.extra_args.iter().cloned());
         args.extend(model.extra_args.iter().cloned());
         Self::new("llama-server", c.server.clone(), args, c.port)
@@ -420,5 +425,24 @@ mod tests {
         assert_eq!(audio_context(15), 832);
         assert_eq!(audio_context(5), 768);
         assert_eq!(audio_context(60), 1500);
+    }
+
+    #[test]
+    fn flash_attention_is_passed_only_when_chosen() {
+        let mut config = Config::default();
+        let model = ModelChoice::default();
+        let fa = |s: &Server| {
+            s.args
+                .iter()
+                .position(|a| a == "--flash-attn")
+                .map(|i| s.args[i + 1].clone())
+        };
+        assert_eq!(fa(&Server::llama(&config, &model)), None);
+        config.llama.flash_attention = FlashAttention::Off;
+        assert_eq!(fa(&Server::llama(&config, &model)).as_deref(), Some("off"));
+        config.llama.flash_attention = FlashAttention::On;
+        assert_eq!(fa(&Server::llama(&config, &model)).as_deref(), Some("on"));
+        let parsed: Config = toml::from_str("[llama]\nflash_attention = \"off\"\n").unwrap();
+        assert_eq!(parsed.llama.flash_attention, FlashAttention::Off);
     }
 }

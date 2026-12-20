@@ -1501,7 +1501,7 @@ impl Assistant {
     /// the name is lost; otherwise the microphone is opened for this request only.
     fn listen(&self, flags: &Flags, tap: &TapGuard) -> Result<Option<Vec<f32>>> {
         enum Source<'a> {
-            Mic(Recorder),
+            Mic(Box<Recorder>),
             Wake(&'a wake::Shared),
         }
         let (mut source, rate, floor) = match &tap.0 {
@@ -1509,7 +1509,7 @@ impl Assistant {
             None => {
                 let recorder = Recorder::start(&self.config.microphone)?;
                 let rate = recorder.rate();
-                (Source::Mic(recorder), rate, None)
+                (Source::Mic(Box::new(recorder)), rate, None)
             }
         };
         let woken = tap.0.is_some();

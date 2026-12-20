@@ -22,6 +22,8 @@ pub struct Recorder {
     _stream: Option<cpal::Stream>,
     buffer: Arc<Mutex<Vec<f32>>>,
     rate: u32,
+    /// The microphone's name as Windows gives it (empty for a file played as the microphone).
+    name: String,
     /// A file played as the microphone: its samples and how far it has been played.
     fake: Option<(Vec<f32>, Instant)>,
     fake_pos: usize,
@@ -43,6 +45,7 @@ impl Recorder {
                 _stream: None,
                 buffer: Arc::new(Mutex::new(Vec::new())),
                 rate,
+                name: String::new(),
                 fake: Some((samples, Instant::now())),
                 fake_pos: 0,
             });
@@ -67,6 +70,7 @@ impl Recorder {
                     .context("there is no microphone")?
             }
         };
+        let name = device_name(&device).unwrap_or_default();
         let supported = device.default_input_config()?;
         let channels = supported.channels() as usize;
         let rate = supported.sample_rate();
@@ -109,6 +113,7 @@ impl Recorder {
             _stream: Some(stream),
             buffer,
             rate,
+            name,
             fake: None,
             fake_pos: 0,
         })
@@ -116,6 +121,36 @@ impl Recorder {
 
     pub fn rate(&self) -> u32 {
         self.rate
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Whether another microphone should be recording instead of this one. With none named in
+    /// the settings (`device` empty): Windows' default microphone is now another one, as when a
+    /// headset comes back after Windows fell back to the webcam's. With one named: it was missing
+    /// when this one was opened, and it is there now.
+    pub fn better_one_exists(&self, device: &str) -> bool {
+        // A file, or a device whose name Windows did not give: nothing to compare with.
+        if self.fake.is_some() || self.name.is_empty() {
+            return false;
+        }
+        let host = cpal::default_host();
+        let wanted = device.trim().to_lowercase();
+        if wanted.is_empty() {
+            return host
+                .default_input_device()
+                .as_ref()
+                .and_then(device_name)
+                .is_some_and(|n| n != self.name);
+        }
+        if self.name.to_lowercase().contains(&wanted) {
+            return false;
+        }
+        host.input_devices().is_ok_and(|mut devices| {
+            devices.any(|d| device_name(&d).is_some_and(|n| n.to_lowercase().contains(&wanted)))
+        })
     }
 
     /// The mono samples recorded since the last call, at `rate()`.
@@ -135,7 +170,11 @@ impl Recorder {
     }
 }
 
-/// The names of the microphones, the default one first.
+/// A device's name as Windows gives it.
+fn device_name(device: &cpal::Device) -> Option<String> {
+    device.description().ok().map(|d| d.name().to_string())
+}
+
 /// How often the microphone's stream errors are written to the log.
 const MIC_ERROR_EVERY: Duration = Duration::from_secs(60);
 
@@ -160,11 +199,14 @@ fn on_error(e: cpal::Error) {
     }
 }
 
+/// The names of the microphones, the default one first.
 pub fn microphones() -> Result<Vec<String>> {
     let host = cpal::default_host();
-    let name = |d: &cpal::Device| d.description().ok().map(|d| d.name().to_string());
-    let default = host.default_input_device().as_ref().and_then(name);
-    let mut names: Vec<String> = host.input_devices()?.filter_map(|d| name(&d)).collect();
+    let default = host.default_input_device().as_ref().and_then(device_name);
+    let mut names: Vec<String> = host
+        .input_devices()?
+        .filter_map(|d| device_name(&d))
+        .collect();
     if let Some(default) = default {
         names.retain(|n| *n != default);
         names.insert(0, default);

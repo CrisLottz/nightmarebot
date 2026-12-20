@@ -529,6 +529,8 @@ fn steps_until_the_end(
             _ => {}
         }
         let scrolled = matches!(planned, Planned::Scroll { .. });
+        // A window switched to was open already: its controls are there.
+        let switched = matches!(planned, Planned::Switch { .. });
         steps.push(planned.into_done(by_user));
         std::thread::sleep(task.pace.settle());
         // "Scroll down", "baja la lista": one page is the task. (A small model keeps scrolling.)
@@ -543,7 +545,9 @@ fn steps_until_the_end(
             if queue.is_empty() && is_just_going_to(task.request) {
                 return Ok(Ending::Done(step.reply.clone()));
             }
-            wait_for_controls(&window, flags);
+            if !switched {
+                wait_for_controls(&window, flags);
+            }
             continue;
         }
 

@@ -1,0 +1,78 @@
+# Changelog
+
+What changed in Wayfinder, one entry per version, newest first. The commits and pull requests hold the detail; this is the summary.
+
+- Versions are `MAJOR.MINOR.PATCH`. Before 1.0, a minor version is a group of features tested together on a real desktop, and a patch is a fix.
+- Every pull request that changes what Wayfinder does adds a line under **Unreleased**, with its number. When a group is merged and tested, Unreleased becomes the next version: `Cargo.toml` gets its number, and `main` gets the tag `vX.Y.Z`.
+- Problems found while testing are GitHub issues, and the pull request that fixes one closes it.
+- Versions up to 0.7.0 were tagged afterwards, on the merge of their last pull request; `Cargo.toml` said 0.1.0 until 0.7.1.
+
+## Unreleased
+
+Nothing yet.
+
+## 0.7.1 — 2026-12-20
+
+- **A slip no longer stops a task** (#40, closes #41 and #42). When the model names a control that is not in the list, it is told so and chooses again. When a control is gone by the time it is used (a window still loading its results), the window is read again. Two slips in a row still stop the task.
+
+## 0.7.0 — 2026-12-20 · Web-view apps, and using it by voice alone
+
+- **Web-view apps are read whole and fast** (#37). Chat and mail apps built on a browser engine repeat their own accessibility tree dozens of times (33,000 controls for about 375 real ones). Repeated parts are skipped, so such a window is read in about 0.3 s instead of timing out. The list sent to the model keeps both ends of a long window: the newest messages and the text box.
+- **Typing into web content works** (#37). The field gets the caret from a real click and the text from real keystrokes: setting its value through UI Automation never reached the page's editor.
+- **A paused task listens to its name or the hotkey** (#38). "Sigue" goes on, and anything else replaces the task. The step limit counts model calls, not the steps planned ahead.
+- **Sends are confirmed by voice, with a clear turn** (#39). The question is ready the moment it is asked, and a two-note tone marks when to answer. If nothing is heard, it asks once more, and "Wayfinder, sí" still sends after that.
+- **Caption and voice come together** (#39): a spoken reply is shown the moment its voice begins, like subtitles.
+- **The name works at any moment** (#39). During a task it does what Shift does, and the task keeps its thread. While it thinks or answers, it cuts that short and listens.
+- **Enter after typing a search runs the search** (#39) instead of being taken for a send.
+
+## 0.6.0 — 2026-12-20 · After the first guided test
+
+A session of live tests on a real desktop, each problem fixed in its own pull request.
+
+- **Apps come to the front** (#30). An app it opens is brought forward even when the name, not a key press, started the request, and an app already open is reused. Settings comes forward too when a page opens in it (#36).
+- **Stopping, Shift and confirmations do what they say** (#31). "Para, para" stops a task, a held Shift is push-to-talk, and Shift works while a risky step waits for your click.
+- **Fewer steps** (#32). The model plans up to 8 steps at once and types text as keys ("12*8=" in Calculator). It also reads what text boxes hold, and opens Settings on the page asked for. A task that is only "go there" ends there.
+- **One language for everything** (#33). The menu's language sets the captions, what Whisper listens for, and the replies and their voice. The voice menu offers female and male voices, local and online.
+- **Every monitor, stubborn windows, sends by voice** (#34):
+  - A question about the screen sees each monitor, with blocked and private windows painted black.
+  - A window whose tree cannot be read in one go is read control by control.
+  - A send is read back and confirmed by voice.
+- **Lessons step by step, across windows** (#35). Every click is yours. Once you click, it points at the next control, opening apps and switching windows itself.
+
+## 0.5.0 — 2026-12-20 · Does it by default
+
+- **Requests are done unless you ask to be taught** (#24): "where is the history?" opens it, and "explain to me how…" points.
+- **Shift during a task** (#25): it listens, then stops the task or adds what you said.
+- **A steadier microphone** (#26, #28). Stream errors are logged at most once a minute, and the microphone is opened again when a headset drops and comes back.
+- **The README says what it does and does not do** (#27).
+- **Glass caption** (#29): frosted glass that keeps its contrast over any background, and the caption's style and size in the menu.
+
+## 0.4.0 — 2026-12-19 · More than pointing
+
+- **Does what is asked without "do it"** (#13). Commands are done, including opening apps from the Start menu and pressing shortcuts; questions are shown.
+- **Answers in words** about what a window shows (#14), and **follow-ups** for five minutes (#15).
+- **Switches to open windows and scrolls** during a task (#16), and **drags** one control onto another (#20).
+- **Preferences** it keeps in mind on every request (#17).
+- **Numbered rings and window tours** (#18), and **the speed of the steps**, with its own cursor (#19).
+- **Answers about another window or the whole screen** (#21).
+- **Model tiers** (#22): Claude Sonnet 5.5 as the careful one, and a think toggle.
+- A fix for element names the model writes with their kind (#23).
+
+## 0.3.0 — 2026-12-19 · Do it, the name, VMs and a voice
+
+- **Do it** (#6): tasks carried out step by step behind a safety gate. Your input pauses it, Esc stops it, and risky steps wait for your own click.
+- **The wake word** (#7): say its name, heard by a tiny model that only knows the name.
+- **Hyper-V VMs** (#8): the windows inside a VM, read and used through a guest agent over a Hyper-V socket.
+- **Spoken answers** (#9) in the language picked in the menu (#10), with Windows' voices or Kokoro, said a sentence at a time (#12).
+- **Claude models** in the Model menu, through the Anthropic API, as an option (#11).
+
+## 0.2.0 — 2026-12-19 · A resident app
+
+- **Renamed to Wayfinder** (#3), with the assistant's name as a setting.
+- **Tray app** (#4): an icon, a hotkey, spoken requests written down by Whisper, and a model picker.
+- **Lessons and a session log** (#5): it learns where things are from your clicks and corrections, on this computer only.
+
+## 0.1.0 — 2026-12-19 · Teach me
+
+- **Teach me from the command line** (#1). It reads the window's accessibility tree and asks a local model (Holo3.1-4B in llama.cpp) which control answers the request; when the list is not enough, it asks with a screenshot.
+- **The overlay** (#2): a ring and a label on what to use, and a status pill.

@@ -30,8 +30,8 @@ now and, if more steps follow, what comes after. `label` is at most four words, 
 you point at.";
 
 const DO_SYSTEM: &str = "You are {name}, a desktop assistant that does tasks in a window for the \
-user, one small step at a time, using the window's controls. After each step you see the window \
-again. A request worded as a question about where or how to do something (\"where is the \
+user, using the window's controls, in as few steps as possible: the user wants it done fast. After \
+each answer you see the window again. A request worded as a question about where or how to do something (\"where is the \
 history?\", \"¿cómo cambio el fondo?\") asks you to do it: open what it names, or make the change, \
 then finish. `reply` is a few words in the user's language.";
 
@@ -55,6 +55,8 @@ pub const TOUR_MARKS: usize = 5;
 const WORDS_TEXT_CHARS: usize = 8000;
 /// The longest a single control's text may be in that question.
 const WORDS_ONE_TEXT_CHARS: usize = 1500;
+/// How much text of text boxes and documents goes into a step's prompt.
+const VALUES_CHARS: usize = 4000;
 
 /// Said at the end of each request, where a small model weighs it most. Without it, a 4B model
 /// answers "nothing fits" when the option lives behind a menu (measured on Windows Calculator:
@@ -148,6 +150,28 @@ pub struct Answer {
     pub took: Duration,
 }
 
+/// A step the model planned to follow the one it chose, in the same window, without seeing it
+/// again first.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct NextStep {
+    pub action: String,
+    pub name: Option<String>,
+    #[serde(default)]
+    pub text: String,
+}
+
+/// The model's answer for a step: the step, and the ones it planned to follow it.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+struct StepAnswer {
+    #[serde(flatten)]
+    step: Step,
+    #[serde(default)]
+    then: Vec<NextStep>,
+}
+
+/// The most steps one answer may plan after its own.
+pub const MAX_THEN: usize = 8;
+
 /// One step of "do it", as the model chose it.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Step {
@@ -195,6 +219,8 @@ struct TourMark {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Room {
     Short,
+    /// A step and the steps planned after it.
+    Steps,
     Words,
     Think,
 }
@@ -203,6 +229,7 @@ impl Room {
     fn max_tokens(self) -> u32 {
         match self {
             Room::Short => 160,
+            Room::Steps => 480,
             Room::Words => 600,
             Room::Think => 2048,
         }
@@ -385,7 +412,7 @@ impl Brain {
         others: &[String],
         notes: &[String],
         think: bool,
-    ) -> Result<Step> {
+    ) -> Result<(Step, Vec<Step>)> {
         let prompt = step_prompt(task, lang, snapshot, done, others, notes);
         log::debug!("step prompt:\n{prompt}");
         // Written by hand to keep this order (serde_json sorts keys): first what the step is, in
@@ -402,15 +429,30 @@ impl Brain {
         }
         let names = serde_json::to_string(&names)?;
         let schema = format!(
-            r#"{{"type":"object","properties":{{"reply":{{"type":"string"}},"action":{{"enum":["click","type","press","scroll","drag","open","switch","done","stop"]}},"name":{{"anyOf":[{{"enum":{names}}},{{"type":"null"}}]}},"text":{{"type":"string"}}}},"required":["reply","action","name","text"]}}"#
+            r#"{{"type":"object","properties":{{"reply":{{"type":"string"}},"action":{{"enum":["click","type","keys","press","scroll","drag","open","switch","done","stop"]}},"name":{{"anyOf":[{{"enum":{names}}},{{"type":"null"}}]}},"text":{{"type":"string"}},"then":{{"type":"array","maxItems":{MAX_THEN},"items":{{"type":"object","properties":{{"action":{{"enum":["click","type","keys","press","scroll"]}},"name":{{"anyOf":[{{"enum":{names}}},{{"type":"null"}}]}},"text":{{"type":"string"}}}},"required":["action","name","text"]}}}}}},"required":["reply","action","name","text","then"]}}"#
         );
         let content = self.chat_raw(
             &self.do_system,
             vec![json!({ "type": "text", "text": prompt })],
             &schema,
-            if think { Room::Think } else { Room::Short },
+            if think { Room::Think } else { Room::Steps },
         )?;
-        serde_json::from_str(&content).with_context(|| format!("the model answered {content:?}"))
+        log::debug!("model answered: {content}");
+        let answer: StepAnswer = serde_json::from_str(&content)
+            .with_context(|| format!("the model answered {content:?}"))?;
+        // The steps after it say what they do through the first one's words.
+        let then = answer
+            .then
+            .into_iter()
+            .take(MAX_THEN)
+            .map(|t| Step {
+                action: t.action,
+                name: t.name,
+                text: t.text,
+                reply: answer.step.reply.clone(),
+            })
+            .collect();
+        Ok((answer.step, then))
     }
 
     /// A reply in words about the window: what it shows, a meaning, a summary, a sum. `png` is a
@@ -604,6 +646,7 @@ pub fn step_prompt(
     for e in &snapshot.elements {
         out.push_str(&format!("{} \"{}\"\n", e.kind, step_name(e)));
     }
+    out.push_str(&values_block(snapshot));
     if !others.is_empty() {
         out.push_str("Other open windows (app \"title\"):\n");
         for o in others {
@@ -622,8 +665,12 @@ pub fn step_prompt(
         }
     }
     out.push_str(&format!(
-        "Choose the next single step. `action`: \"click\" an element; \"type\" puts `text` into an \
-         edit element, replacing what is there; \"press\" presses the key or shortcut named in \
+        "Choose the next step. `action`: \"click\" an element; \"type\" puts `text` into an \
+         edit element or a document, replacing all that is there (to change part of a text, type \
+         the whole new text at once: what is there now is listed above); \"keys\" types `text` \
+         on the keyboard into the window, as a person would (a calculation such as 12*8= in a \
+         calculator, digits, a name to search; no Enter in it: press Enter as its own step); \
+         \"press\" presses the key or shortcut named in \
          `text` (Enter, Tab, Escape, Up, Down, Left, Right, PageUp, PageDown, Home, End, Space, \
          Backspace, Delete, F1 to F12, or a shortcut such as ctrl+t, ctrl+shift+n, alt+left); \
          \"scroll\" moves the content a page \"down\" or \"up\" (in `text`), inside the element \
@@ -638,11 +685,39 @@ pub fn step_prompt(
          steps happen in its window; \"done\" when the list shows the task is finished; \"stop\" \
          when it cannot be done. `name` is the element's name alone (without its kind or quotes) for \"click\", \"type\" and \"drag\" \
          (and may be one for \"scroll\"), the window for \"switch\", otherwise null. \
+         Do it in as few steps as possible. In `then`, list the steps that follow this one in \
+         this same window when you do not need to see the window again first (several clicks \
+         of a form, fields to fill, keys and then a button), at most {MAX_THEN}, each with \
+         `action` (click, type, keys, press or scroll), `name` and `text` as above; [] when the \
+         next step depends on what this one shows. After them you see the window again and say \
+         \"done\" only when it shows the result the user asked for. \
          {BEHIND_A_MENU_LIST} Write `reply` first, in {}: for a step, a few words on what you do \
          now; for \"done\" or \"stop\", the result or the reason.",
         lang.name()
     ));
     out
+}
+
+/// The text in a window's text boxes and documents, for the model to read before changing it.
+fn values_block(snapshot: &UiSnapshot) -> String {
+    let mut out = String::new();
+    let mut room = VALUES_CHARS;
+    for (id, value) in &snapshot.values {
+        let Some(e) = snapshot.elements.iter().find(|e| e.id == *id) else {
+            continue;
+        };
+        let text: String = value.chars().take(room.min(WORDS_ONE_TEXT_CHARS)).collect();
+        room = room.saturating_sub(text.chars().count());
+        let shown = serde_json::to_string(&text).unwrap_or_default();
+        out.push_str(&format!("{} \"{}\" holds: {shown}\n", e.kind, step_name(e)));
+        if room == 0 {
+            break;
+        }
+    }
+    if out.is_empty() {
+        return out;
+    }
+    format!("Text in its text boxes and documents:\n{out}")
 }
 
 /// The prompt for a question answered in words: the window, the text of its controls (cut to
@@ -802,6 +877,7 @@ mod tests {
     #[test]
     fn a_question_about_the_screen_reads_each_window_in_turn() {
         let snap = |title: &str, text: &str| UiSnapshot {
+            values: Vec::new(),
             window: crate::uia::ForegroundWindow {
                 hwnd: 1,
                 title: title.into(),
@@ -850,6 +926,7 @@ mod tests {
     #[test]
     fn the_element_prompt_is_compact_and_ends_with_the_request() {
         let snapshot = UiSnapshot {
+            values: Vec::new(),
             window: ForegroundWindow {
                 hwnd: 0,
                 title: "Notes".into(),

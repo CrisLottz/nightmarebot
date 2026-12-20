@@ -48,6 +48,201 @@ const EVERYDAY: &[(&[&str], &str)] = &[
     (&["control panel", "panel de control"], "control.exe"),
 ];
 
+/// Settings pages that open directly, by the words that name them (plain, more specific first).
+const SETTINGS_PAGES: &[(&[&str], &str)] = &[
+    (
+        &[
+            "fondo de pantalla",
+            "fondo de escritorio",
+            "fondo",
+            "wallpaper",
+            "background",
+        ],
+        "ms-settings:personalization-background",
+    ),
+    (
+        &["pantalla de bloqueo", "lock screen"],
+        "ms-settings:lockscreen",
+    ),
+    (
+        &[
+            "modo oscuro",
+            "modo claro",
+            "dark mode",
+            "light mode",
+            "colores",
+            "colors",
+            "accent color",
+        ],
+        "ms-settings:colors",
+    ),
+    (&["temas", "tema", "themes", "theme"], "ms-settings:themes"),
+    (&["barra de tareas", "taskbar"], "ms-settings:taskbar"),
+    (&["luz nocturna", "night light"], "ms-settings:nightlight"),
+    (&["bluetooth"], "ms-settings:bluetooth"),
+    (&["vpn"], "ms-settings:network-vpn"),
+    (&["proxy"], "ms-settings:network-proxy"),
+    (
+        &[
+            "wifi", "wi fi", "redes", "red", "network", "internet", "wireless",
+        ],
+        "ms-settings:network-wifi",
+    ),
+    (
+        &[
+            "sonido",
+            "sonidos",
+            "audio",
+            "volumen",
+            "sound",
+            "volume",
+            "microfono",
+            "microphone",
+            "altavoces",
+            "speakers",
+        ],
+        "ms-settings:sound",
+    ),
+    (
+        &[
+            "pantalla",
+            "pantallas",
+            "display",
+            "resolucion",
+            "resolution",
+            "brillo",
+            "brightness",
+            "monitor",
+            "monitores",
+        ],
+        "ms-settings:display",
+    ),
+    (
+        &["notificaciones", "notifications"],
+        "ms-settings:notifications",
+    ),
+    (
+        &[
+            "energia",
+            "bateria",
+            "power",
+            "battery",
+            "suspension",
+            "sleep",
+        ],
+        "ms-settings:powersleep",
+    ),
+    (
+        &["almacenamiento", "storage", "disk space"],
+        "ms-settings:storagesense",
+    ),
+    (
+        &[
+            "windows update",
+            "actualizaciones",
+            "actualizacion",
+            "updates",
+            "update",
+        ],
+        "ms-settings:windowsupdate",
+    ),
+    (
+        &[
+            "aplicaciones predeterminadas",
+            "apps predeterminadas",
+            "default apps",
+        ],
+        "ms-settings:defaultapps",
+    ),
+    (
+        &[
+            "aplicaciones de inicio",
+            "apps de inicio",
+            "startup apps",
+            "startup",
+        ],
+        "ms-settings:startupapps",
+    ),
+    (
+        &[
+            "aplicaciones instaladas",
+            "aplicaciones",
+            "installed apps",
+            "apps",
+            "programas",
+        ],
+        "ms-settings:appsfeatures",
+    ),
+    (&["mouse", "raton", "touchpad"], "ms-settings:mousetouchpad"),
+    (&["teclado", "keyboard", "typing"], "ms-settings:typing"),
+    (
+        &["idioma", "language", "region"],
+        "ms-settings:regionlanguage",
+    ),
+    (
+        &["fecha", "hora", "zona horaria", "date", "time zone"],
+        "ms-settings:dateandtime",
+    ),
+    (
+        &[
+            "impresoras",
+            "impresora",
+            "printers",
+            "printer",
+            "escaner",
+            "scanner",
+        ],
+        "ms-settings:printers",
+    ),
+    (&["camara", "camera", "webcam"], "ms-settings:camera"),
+    (&["privacidad", "privacy"], "ms-settings:privacy"),
+    (
+        &["cuentas", "cuenta", "accounts", "account"],
+        "ms-settings:yourinfo",
+    ),
+    (&["multitarea", "multitasking"], "ms-settings:multitasking"),
+    (
+        &["acerca de", "about", "especificaciones"],
+        "ms-settings:about",
+    ),
+    (
+        &["juegos", "gaming", "game bar", "modo juego"],
+        "ms-settings:gaming-gamebar",
+    ),
+    (
+        &[
+            "accesibilidad",
+            "accessibility",
+            "narrador",
+            "narrator",
+            "lupa",
+            "magnifier",
+        ],
+        "ms-settings:easeofaccess",
+    ),
+    (
+        &["personalizacion", "personalization"],
+        "ms-settings:personalization",
+    ),
+];
+
+/// Whether `name` is Windows' Settings app ("Settings", "configuración de Bluetooth").
+pub fn is_settings(name: &str) -> bool {
+    let name = plain(name);
+    ["settings", "configuracion", "ajustes"]
+        .iter()
+        .any(|w| name.split_whitespace().any(|n| n == *w))
+}
+
+/// The Settings page that `text` names ("configuración de Bluetooth" → the Bluetooth page).
+pub fn settings_page(text: &str) -> Option<&'static str> {
+    let text = format!(" {} ", plain(text));
+    SETTINGS_PAGES
+        .iter()
+        .find(|(words, _)| words.iter().any(|w| text.contains(&format!(" {w} "))))
+        .map(|(_, uri)| *uri)
+}
+
 /// The Start menu's list, kept a few minutes: asking PowerShell for it takes about a second.
 static START_APPS: Mutex<Option<(Instant, Vec<StartApp>)>> = Mutex::new(None);
 const START_APPS_KEPT: Duration = Duration::from_secs(600);
@@ -97,6 +292,15 @@ pub fn find(name: &str) -> Result<Option<App>> {
 }
 
 impl App {
+    /// Windows' Settings, open on `page` (an `ms-settings:` address) or on its home.
+    pub fn settings(page: Option<&str>) -> Self {
+        App {
+            name: "Settings".into(),
+            program: page.unwrap_or("ms-settings:").into(),
+            arguments: None,
+        }
+    }
+
     /// Starts it, as a click in the Start menu would.
     pub fn start(&self) -> Result<()> {
         launch(&self.program, self.arguments.as_deref())
@@ -224,6 +428,30 @@ mod tests {
             name: name.into(),
             id: format!("id of {name}"),
         }
+    }
+
+    #[test]
+    fn settings_pages_are_found_by_their_words() {
+        assert_eq!(
+            settings_page("abre la configuración de Bluetooth"),
+            Some("ms-settings:bluetooth")
+        );
+        assert_eq!(
+            settings_page("explícame cómo cambio el fondo de pantalla"),
+            Some("ms-settings:personalization-background")
+        );
+        assert_eq!(
+            settings_page("open display settings"),
+            Some("ms-settings:display")
+        );
+        assert_eq!(
+            settings_page("pon el modo oscuro"),
+            Some("ms-settings:colors")
+        );
+        assert_eq!(settings_page("abre la configuración"), None);
+        assert!(is_settings("Configuración de Windows"));
+        assert!(is_settings("Bluetooth settings"));
+        assert!(!is_settings("Spotify"));
     }
 
     #[test]

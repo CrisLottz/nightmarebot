@@ -793,6 +793,7 @@ pub fn snapshot(window: &ForegroundWindow, vm: &Vm, max: usize) -> Result<UiSnap
     seen_window.title = w.title;
     seen_window.rect = vm.map.to_host(w.rect);
     Ok(UiSnapshot {
+        values: Vec::new(),
         window: seen_window,
         elements: elements
             .into_iter()

@@ -172,6 +172,8 @@ fn steps_until_the_end(
     };
     let mut window = task.window.clone();
     let mut opened: Option<ForegroundWindow> = None;
+    // Steps the model planned to follow the last one, in the same window.
+    let mut queue: std::collections::VecDeque<Step> = std::collections::VecDeque::new();
     let mut notes = task.notes.clone();
     for n in 1..=task.max_steps.max(1) {
         if !wait_while_paused(flags, &show, say, window.rect) {
@@ -231,16 +233,29 @@ fn steps_until_the_end(
             .iter()
             .map(|w| format!("{} \"{}\"", app_label(&w.app), short(&w.title, TITLE_CHARS)))
             .collect();
-        let step = brain.next_step(
-            task.request,
-            task.lang,
-            &snapshot,
-            &done,
-            &listed,
-            &notes,
-            task.think,
-        )?;
-        info!("step {n}: {step:?}");
+        let queued = queue.pop_front();
+        let from_queue = queued.is_some();
+        let step = match queued {
+            Some(step) => step,
+            None => {
+                let (step, then) = brain.next_step(
+                    task.request,
+                    task.lang,
+                    &snapshot,
+                    &done,
+                    &listed,
+                    &notes,
+                    task.think,
+                )?;
+                queue.extend(then);
+                step
+            }
+        };
+        if from_queue {
+            info!("step {n} (planned with the one before): {step:?}");
+        } else {
+            info!("step {n}: {step:?}");
+        }
         if flags.cancel.load(Ordering::Relaxed) {
             return Ok(Ending::Cancelled);
         }
@@ -252,10 +267,17 @@ fn steps_until_the_end(
         if flags.paused.load(Ordering::Relaxed) || flags.interject.load(Ordering::Relaxed) {
             // The user took over, or has something to say, while the model thought: hear them
             // and read the window again before acting.
+            queue.clear();
             continue;
         }
         let planned = match planned {
             Ok(p) => p,
+            // A step planned ahead no longer fits the window: ask the model again.
+            Err(why) if from_queue => {
+                info!("a step planned ahead no longer fits: {why}");
+                queue.clear();
+                continue;
+            }
             Err(_) if bare => return Ok(Ending::Stopped(say.no_controls.into())),
             Err(why) => return Ok(Ending::Stopped(why)),
         };
@@ -350,6 +372,10 @@ fn steps_until_the_end(
         if let Some(front) = opened.take() {
             info!("going on in \"{}\" ({})", front.title, front.app);
             window = screen::current(&front).unwrap_or(front);
+            // "Abre Spotify", "ve a la calculadora": being there is the task, no need to ask.
+            if queue.is_empty() && is_just_going_to(task.request) {
+                return Ok(Ending::Done(step.reply.clone()));
+            }
             wait_for_controls(&window, flags);
             continue;
         }
@@ -409,6 +435,10 @@ enum Planned {
         key: String,
         shortcut: Shortcut,
     },
+    /// Text typed on the keyboard into the window.
+    Keys {
+        text: String,
+    },
     Scroll {
         down: bool,
         element: Option<UiElement>,
@@ -464,6 +494,7 @@ impl Planned {
             }
             Planned::Use { element, .. } => format!("click {} \"{}\"", element.kind, element.name),
             Planned::Press { key, .. } => format!("press {key}"),
+            Planned::Keys { text } => format!("type the keys \"{text}\""),
             Planned::Scroll { down, element } => {
                 let way = if *down { "down" } else { "up" };
                 match element {
@@ -506,6 +537,13 @@ impl Planned {
                 action: "press".into(),
                 kind: "key",
                 name: key,
+                by_user,
+            },
+            Planned::Keys { text } => DoneStep {
+                line,
+                action: "keys".into(),
+                kind: "keys",
+                name: text,
                 by_user,
             },
             Planned::Scroll { down, .. } => DoneStep {
@@ -642,6 +680,18 @@ fn plan(
                 to: to.clone(),
             })
         }
+        "keys" => {
+            if step.text.is_empty() {
+                return Err("the model wanted to type no keys".into());
+            }
+            // Enter can send: it is its own step, where it is checked.
+            if step.text.contains(['\n', '\r']) {
+                return Err("keys with Enter in them: Enter is pressed as its own step".into());
+            }
+            Ok(Planned::Keys {
+                text: step.text.clone(),
+            })
+        }
         "open" => {
             if step.text.trim().is_empty() {
                 return Err("the model wanted to open an app without naming it".into());
@@ -738,11 +788,22 @@ fn open_app(
     if from.vm.is_some() {
         return Err(say.open_in_vm.into());
     }
-    let found = apps::find(app)
-        .map_err(|e| format!("{e:#}"))?
-        .ok_or_else(|| say.app_not_found.replace("{app}", app))?;
+    // Settings opens on the page asked for ("configuración de Bluetooth"): no clicking there.
+    let page = apps::is_settings(app)
+        .then(|| apps::settings_page(app).or_else(|| apps::settings_page(request)))
+        .flatten();
+    let found = if apps::is_settings(app) {
+        apps::App::settings(page)
+    } else {
+        apps::find(app)
+            .map_err(|e| format!("{e:#}"))?
+            .ok_or_else(|| say.app_not_found.replace("{app}", app))?
+    };
+    if let Some(page) = page {
+        info!("Settings, on {page}");
+    }
     let open_now = crate::uia::open_windows(64);
-    if !asks_for_a_new_one(request) {
+    if page.is_none() && !asks_for_a_new_one(request) {
         if is_window_of(&found.name, from) {
             info!("\"{}\" is already in front", found.name);
             return Ok(from.clone());
@@ -784,6 +845,38 @@ fn open_app(
         std::thread::sleep(Duration::from_millis(100));
     }
     Err(say.app_not_front.replace("{app}", &found.name))
+}
+
+/// Whether a request only asks to get to an app or a window ("abre Spotify", "ve a la
+/// calculadora", "abre la configuración de Bluetooth"): being there is the whole task.
+fn is_just_going_to(request: &str) -> bool {
+    let plain = apps::plain(request);
+    let words: Vec<&str> = plain.split_whitespace().collect();
+    let rest = match words.as_slice() {
+        [go, to, rest @ ..]
+            if matches!(
+                *go,
+                "go" | "switch" | "ve" | "vete" | "cambia" | "cambiate" | "pasa"
+            ) && matches!(*to, "to" | "a" | "al") =>
+        {
+            rest
+        }
+        [open, rest @ ..]
+            if matches!(
+                *open,
+                "open" | "abre" | "abreme" | "abrir" | "launch" | "start" | "inicia" | "ejecuta"
+            ) =>
+        {
+            rest
+        }
+        _ => return false,
+    };
+    const MORE: &[&str] = &[
+        "y", "e", "and", "luego", "then", "despues", "entonces", "tras", "after", "ademas", "also",
+        "para", "to", "en", "in", "on", "at", "with", "con", "que", "that", "where", "donde",
+        "busca", "search", "escribe", "write", "pon", "play",
+    ];
+    !rest.is_empty() && rest.len() <= 4 && !rest.iter().any(|w| MORE.contains(w))
 }
 
 /// Whether a request asks for another window of an app rather than the one already open.
@@ -1124,6 +1217,10 @@ fn carry_out(planned: &Planned, window: &ForegroundWindow) -> Result<()> {
             info!("{used} on {} \"{}\"", element.kind, element.name);
         }
         Planned::Press { key, shortcut } => screen::press(window, key, shortcut)?,
+        Planned::Keys { text } => {
+            screen::keys(window, text)?;
+            info!("typed {} characters on the keyboard", text.chars().count());
+        }
         Planned::Scroll { down, element } => {
             let how = screen::scroll(window, element.as_ref(), *down)?;
             info!("scrolled with {how}");
@@ -1253,6 +1350,34 @@ mod tests {
             "Notepad",
             &window("notepad tips - Word", "WINWORD.EXE")
         ));
+    }
+
+    #[test]
+    fn a_request_that_only_goes_somewhere_ends_there() {
+        assert!(is_just_going_to("Ve a Spotify."));
+        assert!(is_just_going_to("Abre el bloc de notas"));
+        assert!(is_just_going_to("Abre la configuración de Bluetooth."));
+        assert!(is_just_going_to("open Notepad"));
+        assert!(is_just_going_to("go to the calculator"));
+        assert!(!is_just_going_to("Abre la calculadora y calcula 12 por 8"));
+        assert!(!is_just_going_to("abre Chrome en YouTube"));
+        assert!(!is_just_going_to("open Notepad to write a list"));
+        assert!(!is_just_going_to("¿Dónde está el historial?"));
+    }
+
+    #[test]
+    fn keys_never_hold_enter() {
+        let keys = |text: &str| Step {
+            action: "keys".into(),
+            name: None,
+            text: text.into(),
+            reply: "r".into(),
+        };
+        assert!(matches!(
+            plan(&keys("12*8="), &[], &[]),
+            Ok(Planned::Keys { .. })
+        ));
+        assert!(plan(&keys("hola\n"), &[], &[]).is_err());
     }
 
     #[test]

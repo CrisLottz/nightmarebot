@@ -442,6 +442,25 @@ unsafe fn walk(
     }
 }
 
+/// Whether the keyboard focus is in a text box or a document (where Delete deletes text).
+pub fn focus_is_text() -> bool {
+    // UIA_EditControlTypeId and UIA_DocumentControlTypeId.
+    const EDIT: i32 = 50004;
+    const DOCUMENT: i32 = 50030;
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Ok(automation): windows::core::Result<IUIAutomation> =
+            CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+        else {
+            return false;
+        };
+        automation
+            .GetFocusedElement()
+            .and_then(|e| e.CurrentControlType())
+            .is_ok_and(|t| t.0 == EDIT || t.0 == DOCUMENT)
+    }
+}
+
 /// The element under a screen point, and the top-level window it belongs to (as a raw handle).
 pub fn element_at(x: i32, y: i32) -> Result<(RawElement, isize)> {
     unsafe {

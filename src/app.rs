@@ -46,7 +46,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
-use crate::agent::Gate;
+use crate::agent::{Confirmation, Gate};
 use crate::config::{self, CaptionSize, CaptionStyle, Config, Pace, State, data_dir};
 use crate::overlay::{self, Overlay, Remote};
 use crate::strings::{self, Strings};
@@ -74,6 +74,13 @@ const WM_WAKE: u32 = WM_APP + 9;
 const WM_WAKE_FAILED: u32 = WM_APP + 10;
 /// Shift tapped alone during a task: listen for more.
 const WM_INTERJECT: u32 = WM_APP + 11;
+/// From the keyboard hook: Shift went down alone during a task (a hold, if it stays down).
+const WM_SHIFT_DOWN: u32 = WM_APP + 12;
+/// From the keyboard hook: a held Shift was let go.
+const WM_SHIFT_UP: u32 = WM_APP + 13;
+const SHIFT_TIMER: usize = 2;
+/// Shift down this long, alone: held, not tapped.
+const SHIFT_HOLD_MS: u32 = 450;
 const DO_HOTKEY_ID: i32 = 2;
 
 /// What the "do it" gate watches for: nothing, input that pauses the run, or the user's own
@@ -82,7 +89,7 @@ const GATE_OFF: u8 = 0;
 const GATE_RUN: u8 = 1;
 const GATE_CONFIRM: u8 = 2;
 /// A physical mouse movement farther than this from where the run started pauses it.
-const TAKE_OVER_PIXELS: i64 = 30;
+const TAKE_OVER_PIXELS: i64 = 100;
 const HOTKEY_ID: i32 = 1;
 
 const ID_UNLOAD: usize = 1;
@@ -121,6 +128,8 @@ static PAUSE_SENT: AtomicBool = AtomicBool::new(false);
 static SHIFT_DOWN: AtomicBool = AtomicBool::new(false);
 static SHIFT_ALONE: AtomicBool = AtomicBool::new(false);
 static SHIFT_SINCE: AtomicU32 = AtomicU32::new(0);
+/// Shift is being held to talk (push to talk).
+static SHIFT_HELD: AtomicBool = AtomicBool::new(false);
 /// A tap, not a hold: Shift up within this many milliseconds.
 const SHIFT_TAP_MS: u32 = 700;
 static ORIGIN_X: AtomicI32 = AtomicI32::new(0);
@@ -366,9 +375,41 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_INTERJECT => {
             if phase() == Phase::Doing {
-                info!("Shift: listening before the next step");
-                with_app(|app| app.flags.interject.store(true, Ordering::Relaxed));
+                info!("Shift: listening");
+                with_app(|app| {
+                    app.wake.want_tap();
+                    app.flags.interject.store(true, Ordering::Relaxed);
+                });
+            } else {
+                info!("Shift: no task is running to talk to");
             }
+        }
+        WM_SHIFT_DOWN => unsafe {
+            let _ = SetTimer(Some(hwnd), SHIFT_TIMER, SHIFT_HOLD_MS, None);
+        },
+        WM_TIMER if wparam.0 == SHIFT_TIMER => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), SHIFT_TIMER);
+            }
+            if SHIFT_DOWN.load(Ordering::Relaxed)
+                && SHIFT_ALONE.load(Ordering::Relaxed)
+                && phase() == Phase::Doing
+            {
+                SHIFT_HELD.store(true, Ordering::Relaxed);
+                info!("Shift held: listening until it is let go");
+                with_app(|app| {
+                    app.wake.want_tap();
+                    app.flags.holding.store(true, Ordering::Relaxed);
+                    app.flags.interject.store(true, Ordering::Relaxed);
+                });
+            }
+        }
+        WM_SHIFT_UP => {
+            info!("Shift let go");
+            with_app(|app| {
+                app.flags.holding.store(false, Ordering::Relaxed);
+                app.flags.stop_listening.store(true, Ordering::Relaxed);
+            });
         }
         WM_WAKE => on_wake(),
         WM_WAKE_FAILED => {
@@ -505,7 +546,7 @@ impl Gate for AppGate {
         }
     }
 
-    fn confirm(&self, flags: &Flags, rect: Option<Rect>, key: Option<u16>) -> bool {
+    fn confirm(&self, flags: &Flags, rect: Option<Rect>, key: Option<u16>) -> Confirmation {
         flags.confirm.store(0, Ordering::Relaxed);
         CONFIRM_HAS_RECT.store(rect.is_some(), Ordering::Relaxed);
         if let Some(r) = rect {
@@ -516,20 +557,26 @@ impl Gate for AppGate {
         CONFIRM_KEY.store(u32::from(key.unwrap_or(0)), Ordering::Relaxed);
         GATE.store(GATE_CONFIRM, Ordering::Relaxed);
         let since = Instant::now();
-        let yes = loop {
+        let answer = loop {
             match flags.confirm.load(Ordering::Relaxed) {
-                1 => break true,
-                2 => break false,
+                1 => break Confirmation::Done,
+                2 => break Confirmation::No,
                 _ => {}
             }
-            if flags.cancel.load(Ordering::Relaxed) || since.elapsed() > CONFIRM_LIMIT {
-                break false;
+            if flags.cancel.load(Ordering::Relaxed) {
+                break Confirmation::No;
+            }
+            if flags.interject.load(Ordering::Relaxed) {
+                break Confirmation::Talk;
+            }
+            if since.elapsed() > CONFIRM_LIMIT {
+                break Confirmation::TimedOut;
             }
             std::thread::sleep(Duration::from_millis(30));
         };
         remember_origin();
         GATE.store(GATE_RUN, Ordering::Relaxed);
-        yes
+        answer
     }
 }
 
@@ -639,20 +686,29 @@ fn shift_tap(vk: u32, message: u32, time: u32) {
         }
         return;
     }
+    // While a task runs, and while it waits for the user to confirm a risky step.
+    let gate = GATE.load(Ordering::Relaxed);
+    let in_task = gate == GATE_RUN || gate == GATE_CONFIRM;
     if down {
         // Held keys repeat: only the first press counts.
         if !SHIFT_DOWN.swap(true, Ordering::Relaxed) {
             SHIFT_ALONE.store(true, Ordering::Relaxed);
             SHIFT_SINCE.store(time, Ordering::Relaxed);
+            if in_task {
+                post(WM_SHIFT_DOWN, 0);
+            }
         }
         return;
     }
     SHIFT_DOWN.store(false, Ordering::Relaxed);
+    // Let go after holding it to talk: what was said is complete.
+    if SHIFT_HELD.swap(false, Ordering::Relaxed) {
+        SHIFT_ALONE.store(false, Ordering::Relaxed);
+        post(WM_SHIFT_UP, 0);
+        return;
+    }
     let quick = time.wrapping_sub(SHIFT_SINCE.load(Ordering::Relaxed)) <= SHIFT_TAP_MS;
-    if SHIFT_ALONE.swap(false, Ordering::Relaxed)
-        && quick
-        && GATE.load(Ordering::Relaxed) == GATE_RUN
-    {
+    if SHIFT_ALONE.swap(false, Ordering::Relaxed) && quick && in_task {
         post(WM_INTERJECT, 0);
     }
 }

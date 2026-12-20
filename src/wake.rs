@@ -446,6 +446,9 @@ impl Detector {
 #[derive(Default)]
 pub struct Shared {
     busy: AtomicBool,
+    /// Shift during a task: the listener opens a tap at once, so nothing said is lost while the
+    /// task finishes its step.
+    wanted: AtomicBool,
     tap: Mutex<Tap>,
 }
 
@@ -455,6 +458,8 @@ struct Tap {
     open: bool,
     taken: bool,
     since: Option<Instant>,
+    /// How long it waits for its request to take it.
+    unclaimed: Duration,
     rate: u32,
     floor_db: Option<f32>,
     samples: Vec<f32>,
@@ -462,6 +467,8 @@ struct Tap {
 
 /// How long a heard name waits for its request to take the sound.
 const TAP_UNCLAIMED: Duration = Duration::from_secs(3);
+/// How long the sound after Shift waits for the task to take it (it finishes its step first).
+const SHIFT_UNCLAIMED: Duration = Duration::from_secs(15);
 /// The longest a request may read from the tap.
 const TAP_LIMIT: Duration = Duration::from_secs(60);
 
@@ -481,10 +488,15 @@ impl Shared {
         self.busy.load(Ordering::Relaxed)
     }
 
+    /// Shift during a task: keep the sound from now on for it (see `take_tap`).
+    pub fn want_tap(&self) {
+        self.wanted.store(true, Ordering::Relaxed);
+    }
+
     /// For the request a heard name started: the sound from the name on is now its to read.
     pub fn take_tap(&self) -> Option<TapInfo> {
         let mut tap = self.tap.lock().unwrap();
-        if !tap.open || tap.taken || tap.since.is_none_or(|s| s.elapsed() > TAP_UNCLAIMED) {
+        if !tap.open || tap.taken || tap.since.is_none_or(|s| s.elapsed() > tap.unclaimed) {
             return None;
         }
         tap.taken = true;
@@ -505,11 +517,12 @@ impl Shared {
         *tap = Tap::default();
     }
 
-    fn open_tap(&self, rate: u32, floor_db: Option<f32>) {
+    fn open_tap(&self, rate: u32, floor_db: Option<f32>, unclaimed: Duration) {
         *self.tap.lock().unwrap() = Tap {
             open: true,
             taken: false,
             since: Some(Instant::now()),
+            unclaimed,
             rate,
             floor_db,
             samples: Vec::with_capacity(rate as usize * 8),
@@ -523,7 +536,7 @@ impl Shared {
             return false;
         }
         let age = tap.since.map(|s| s.elapsed()).unwrap_or_default();
-        if (!tap.taken && age > TAP_UNCLAIMED) || age > TAP_LIMIT {
+        if (!tap.taken && age > tap.unclaimed) || age > TAP_LIMIT {
             *tap = Tap::default();
             return false;
         }
@@ -665,6 +678,9 @@ fn listen(
             continue;
         }
         room.feed(&raw);
+        if shared.wanted.swap(false, Ordering::Relaxed) {
+            shared.open_tap(rate, room.floor_db(), SHIFT_UNCLAIMED);
+        }
         if shared.feed_tap(&raw) {
             continue;
         }
@@ -680,7 +696,7 @@ fn listen(
                 detector.words[heard.word].phrase,
                 heard.score
             );
-            shared.open_tap(rate, room.floor_db());
+            shared.open_tap(rate, room.floor_db(), TAP_UNCLAIMED);
             detector.reset();
             resampler.reset();
             room = Vad::new(rate, Duration::from_secs(1)).with_floor(room.floor_db());
@@ -776,7 +792,7 @@ mod tests {
     fn a_tap_waits_only_for_its_request() {
         let shared = Shared::default();
         assert!(shared.take_tap().is_none());
-        shared.open_tap(48_000, Some(-60.0));
+        shared.open_tap(48_000, Some(-60.0), TAP_UNCLAIMED);
         assert!(shared.feed_tap(&[0.1, 0.2]));
         let info = shared.take_tap().unwrap();
         assert_eq!(info.rate, 48_000);

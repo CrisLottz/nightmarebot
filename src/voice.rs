@@ -81,6 +81,8 @@ pub struct Flags {
     pub confirm: AtomicU8,
     /// "Do it": Shift was tapped alone: listen before the next step, to stop or add to the task.
     pub interject: AtomicBool,
+    /// "Do it": Shift is held down: listen until it is let go, through any pause in the speech.
+    pub holding: AtomicBool,
 }
 
 impl Flags {
@@ -90,6 +92,7 @@ impl Flags {
         self.paused.store(false, Ordering::Relaxed);
         self.confirm.store(0, Ordering::Relaxed);
         self.interject.store(false, Ordering::Relaxed);
+        self.holding.store(false, Ordering::Relaxed);
     }
 
     fn cancelled(&self) -> bool {
@@ -1534,8 +1537,13 @@ impl Assistant {
                 break;
             }
             match voice {
-                Voice::Done => break,
-                Voice::Waiting if started.elapsed() > NO_SPEECH => return Ok(None),
+                // Shift held down: the user decides when it ends, by letting it go.
+                Voice::Done if !flags.holding.load(Ordering::Relaxed) => break,
+                Voice::Waiting
+                    if started.elapsed() > NO_SPEECH && !flags.holding.load(Ordering::Relaxed) =>
+                {
+                    return Ok(None);
+                }
                 _ if started.elapsed() > max => break,
                 _ => {}
             }
@@ -1562,7 +1570,14 @@ impl Assistant {
     /// said, or `None` when nothing was said or it could not be heard. The microphone is open
     /// only for this.
     fn interjection(&self, flags: &Flags, whisper: &str) -> Option<String> {
-        let audio = match self.listen(flags, &TapGuard(None)) {
+        // The name listener kept the sound from the moment Shift went down; without it (names
+        // off) the microphone opens now.
+        let tap = TapGuard::take(self.wake.as_ref());
+        let listened = self.listen(flags, &tap);
+        drop(tap);
+        flags.stop_listening.store(false, Ordering::Relaxed);
+        flags.holding.store(false, Ordering::Relaxed);
+        let audio = match listened {
             Ok(Some(audio)) => audio,
             Ok(None) => return None,
             Err(e) => {

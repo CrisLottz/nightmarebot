@@ -36,10 +36,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GA_ROOT, GetAncestor, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
-    GetWindowThreadProcessId, IsIconic, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SW_RESTORE, SetForegroundWindow, ShowWindow, SwitchToThisWindow,
-    WindowFromPoint,
+    BringWindowToTop, GA_ROOT, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow,
+    GetSystemMetrics, GetWindowThreadProcessId, IsIconic, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    SwitchToThisWindow, WindowFromPoint,
 };
 use windows::core::BSTR;
 
@@ -319,18 +319,34 @@ pub fn set_text(window: isize, control: &IUIAutomationElement, text: &str) -> Re
             return Ok(Used::SetValue);
         }
         // No Value pattern, or a web page: focus the control and type, after selecting what is
-        // there.
-        control
-            .SetFocus()
-            .context("the field does not take the focus")?;
-        // Keys go to the window with the keyboard focus, so that is what is checked (not what is
-        // under the field: in a web view that is the browser's own child window, or Wayfinder's
-        // ring around the field).
+        // there. A web page's field gets the caret from a click, the way a person gives it (the
+        // click also makes its window the one in front); other fields from UI Automation.
+        let rect = control
+            .CurrentBoundingRectangle()
+            .map(Rect::from)
+            .unwrap_or_default();
+        let clicked = web && !rect.is_empty() && {
+            let (x, y) = rect.center();
+            click_at(window, x, y).is_ok()
+        };
+        if !clicked {
+            control
+                .SetFocus()
+                .context("the field does not take the focus")?;
+        }
+        std::thread::sleep(FOCUS_SETTLE);
+        // Keys go to the window with the keyboard focus, so that is what is checked.
         if !has_focus(window) {
+            log::info!(
+                "before typing, another window is in front ({}); bringing this one forward",
+                front_label(window)
+            );
             bring_to_front(window);
             let _ = control.SetFocus();
+            std::thread::sleep(FOCUS_SETTLE);
         }
         if !has_focus(window) {
+            log::info!("still in front: {}", front_label(window));
             bail!("the window has to be in front to type into it");
         }
     }
@@ -343,6 +359,33 @@ pub fn set_text(window: isize, control: &IUIAutomationElement, text: &str) -> Re
 /// Whether `window` has the keyboard: it is the window in front.
 fn has_focus(window: isize) -> bool {
     unsafe { GetAncestor(GetForegroundWindow(), GA_ROOT).0 as isize == window }
+}
+
+/// How long a field takes to show the caret after a click or a focus.
+const FOCUS_SETTLE: Duration = Duration::from_millis(150);
+
+/// The window in front, for the log: its class, and whether it is the same app as `window` (no
+/// title: it may be private).
+fn front_label(window: isize) -> String {
+    unsafe {
+        let front = GetForegroundWindow();
+        if front.is_invalid() {
+            return "none".into();
+        }
+        let mut class = [0u16; 128];
+        let n = GetClassNameW(front, &mut class).max(0) as usize;
+        let pid = |h: HWND| {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            pid
+        };
+        let same = pid(front) == pid(HWND(window as *mut _));
+        format!(
+            "class \"{}\", {} app",
+            String::from_utf16_lossy(&class[..n]),
+            if same { "the same" } else { "another" }
+        )
+    }
 }
 
 /// Whether the point shows `window` (nothing else on top of it there).

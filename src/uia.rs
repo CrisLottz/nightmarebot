@@ -13,7 +13,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, UNICODE_STRING};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
@@ -478,6 +479,40 @@ pub(crate) fn process_path(pid: u32) -> Result<String> {
         result?;
         Ok(String::from_utf16_lossy(&buf[..size as usize]))
     }
+}
+
+/// The command line of a process, when Windows lets it be read.
+pub(crate) fn command_line(pid: u32) -> Option<String> {
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        // A UNICODE_STRING, then the text it points at.
+        let mut buf = vec![0usize; 8192];
+        let mut size = 0u32;
+        let status = NtQueryInformationProcess(
+            handle,
+            ProcessCommandLineInformation,
+            buf.as_mut_ptr() as *mut _,
+            size_of_val(buf.as_slice()) as u32,
+            &mut size,
+        );
+        let _ = windows::Win32::Foundation::CloseHandle(handle);
+        if status.is_err() {
+            return None;
+        }
+        let line = &*(buf.as_ptr() as *const UNICODE_STRING);
+        if line.Buffer.is_null() {
+            return None;
+        }
+        let text = std::slice::from_raw_parts(line.Buffer.0, line.Length as usize / 2);
+        Some(String::from_utf16_lossy(text))
+    }
+}
+
+/// The process a window belongs to.
+pub(crate) fn process_id(hwnd: isize) -> u32 {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(HWND(hwnd as *mut _), Some(&mut pid)) };
+    pid
 }
 
 /// Reads the accessibility tree of a window. Call it from a thread that is not running a window
@@ -1139,6 +1174,14 @@ mod tests {
             },
             offscreen: false,
         }
+    }
+
+    #[test]
+    fn a_processs_command_line_can_be_read() {
+        // This test's own process.
+        let line = command_line(std::process::id()).unwrap();
+        assert!(line.to_lowercase().contains("wayfinder"), "{line}");
+        assert_eq!(command_line(0), None);
     }
 
     #[test]

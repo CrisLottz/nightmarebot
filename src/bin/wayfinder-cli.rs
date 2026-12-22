@@ -877,8 +877,9 @@ fn cmd_vm_status() -> Result<()> {
         match link.ask(&guest::Request::Front) {
             Ok(guest::Reply::Front { window, screen }) => {
                 println!(
-                    "{}: screen {}×{}, front window \"{}\" ({}), in {} ms",
+                    "{} (VM {}): screen {}×{}, front window \"{}\" ({}), in {} ms",
                     link.computer,
+                    guest::guid_text(&link.vm),
                     screen.width(),
                     screen.height(),
                     window.title,

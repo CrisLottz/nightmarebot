@@ -26,6 +26,7 @@
 //! partition and `wayfinder-guest.exe --loopback` connect to it: every window is then seen
 //! through the guest agent, with the same coordinates.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -475,16 +476,32 @@ impl Hub {
         links.clone()
     }
 
-    /// The guest that shows in a VM window titled `title`: the one whose computer name is in the
-    /// title, or the only one.
-    pub fn for_title(&self, title: &str) -> Option<Arc<Link>> {
+    /// The agent inside the VM that `window` shows (see `which_agent`).
+    pub fn agent_in(&self, window: &ForegroundWindow) -> AgentIn {
         let links = self.links();
-        let title = title.to_lowercase();
-        links
-            .iter()
-            .find(|l| !l.computer.is_empty() && title.contains(&l.computer.to_lowercase()))
-            .cloned()
-            .or_else(|| (links.len() == 1).then(|| links[0].clone()))
+        if loopback() {
+            // Every window is "the VM's", and there is one agent.
+            return links
+                .first()
+                .map_or(AgentIn::Missing, |l| AgentIn::Connected(l.clone()));
+        }
+        let id = uia::command_line(uia::process_id(window.hwnd)).and_then(|line| vm_id(&line));
+        let agents: Vec<(GUID, &str)> = links.iter().map(|l| (l.vm, l.computer.as_str())).collect();
+        let found = which_agent(id, &window.title, &agents, other_vms(window.hwnd));
+        info!(
+            "the VM's window {}, {} agent(s) connected: {found:?}",
+            if id.is_some() {
+                "gives the VM's id"
+            } else {
+                "does not give the VM's id"
+            },
+            links.len()
+        );
+        match found {
+            Which::This(i) => AgentIn::Connected(links[i].clone()),
+            Which::Missing => AgentIn::Missing,
+            Which::Unclear => AgentIn::Unclear,
+        }
     }
 
     /// Waits up to `timeout` for a first guest (a guest tries again every second).
@@ -509,6 +526,97 @@ impl Drop for Hub {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// The agent inside the VM that a window shows.
+pub enum AgentIn {
+    Connected(Arc<Link>),
+    /// That VM has none.
+    Missing,
+    /// There are agents, and nothing says whether one of them is in that VM.
+    Unclear,
+}
+
+/// Which of the connected agents, by its place in the list.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Which {
+    This(usize),
+    Missing,
+    Unclear,
+}
+
+/// Which of the connected `agents` (the VM's id and the computer's name) is inside the VM of a
+/// window. The VM's id is on the command line of the window Hyper-V Manager opens, and settles
+/// it. Without it, the agent whose computer the title names, as a whole word ("WORK" is not in
+/// "WORK2"); a VM may be called otherwise than its computer, so with one agent and no other VM's
+/// window (`other_vms`) that agent is it. Acting in another VM than the one in front is worse
+/// than not acting: anything else is unclear.
+fn which_agent(id: Option<GUID>, title: &str, agents: &[(GUID, &str)], other_vms: usize) -> Which {
+    if agents.is_empty() {
+        return Which::Missing;
+    }
+    if let Some(id) = id {
+        return agents
+            .iter()
+            .position(|(vm, _)| *vm == id)
+            .map_or(Which::Missing, Which::This);
+    }
+    let named: Vec<usize> = (0..agents.len())
+        .filter(|&i| names_computer(title, agents[i].1))
+        .collect();
+    match named[..] {
+        [one] => Which::This(one),
+        [] if agents.len() == 1 && other_vms == 0 => Which::This(0),
+        _ => Which::Unclear,
+    }
+}
+
+/// Whether a title has a computer's name as a whole word, ignoring case. A name may have hyphens
+/// and underscores, so they are part of the word: "WORK" is not in "WORK-2" either.
+fn names_computer(title: &str, computer: &str) -> bool {
+    let computer = computer.to_lowercase();
+    !computer.is_empty()
+        && title
+            .to_lowercase()
+            .split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
+            .any(|word| word == computer)
+}
+
+/// The VM's id in Virtual Machine Connection's command line, as Hyper-V Manager starts it:
+/// `vmconnect.exe <host> <vm> -G <id> -C 0`.
+fn vm_id(command_line: &str) -> Option<GUID> {
+    let mut words = Vec::new();
+    let (mut word, mut quoted) = (String::new(), false);
+    for c in command_line.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            c if c.is_whitespace() && !quoted => words.push(std::mem::take(&mut word)),
+            c => word.push(c),
+        }
+    }
+    words.push(word);
+    words.retain(|w| !w.is_empty());
+    let at = words
+        .iter()
+        .position(|w| w.eq_ignore_ascii_case("-g") || w.eq_ignore_ascii_case("/g"))?;
+    let id = words.get(at + 1)?.trim_matches(['{', '}']);
+    let digits: String = id.split('-').collect();
+    if id.len() != 36 || digits.len() != 32 {
+        return None;
+    }
+    u128::from_str_radix(&digits, 16).ok().map(GUID::from_u128)
+}
+
+/// How many other VMs have a window open: Virtual Machine Connection is one process for each.
+fn other_vms(window: isize) -> usize {
+    let mine = uia::process_id(window);
+    let others: HashSet<u32> = uia::open_windows(usize::MAX)
+        .iter()
+        .filter(|w| is_vm_window(w))
+        .map(|w| uia::process_id(w.hwnd))
+        .filter(|pid| *pid != mine)
+        .collect();
+    others.len()
 }
 
 fn accept_guests(listener: &Socket, links: &Mutex<Vec<Arc<Link>>>, stopping: &AtomicBool) {
@@ -1506,6 +1614,57 @@ mod tests {
             })
             .contains("front")
         );
+    }
+
+    #[test]
+    fn a_request_goes_to_the_agent_of_the_vm_in_front() {
+        let id = |n: u128| GUID::from_u128(n);
+        let title = "WORK2 on HOST - Virtual Machine Connection";
+        let one = [(id(1), "WORK")];
+        let two = [(id(1), "WORK"), (id(2), "WORK2")];
+        // The VM's id settles it, whatever the titles say.
+        assert_eq!(which_agent(Some(id(1)), title, &two, 1), Which::This(0));
+        assert_eq!(which_agent(Some(id(1)), "Office", &one, 1), Which::This(0));
+        // The VM in front has no agent: the other VM's does not answer for it.
+        assert_eq!(which_agent(Some(id(2)), title, &one, 0), Which::Missing);
+        assert_eq!(which_agent(None, title, &[], 0), Which::Missing);
+        // Without the id, the computer's whole name in the title.
+        assert_eq!(which_agent(None, title, &two, 1), Which::This(1));
+        // One VM and one agent need no name in the title.
+        assert_eq!(which_agent(None, "Office", &one, 0), Which::This(0));
+        // Nothing tells which.
+        assert_eq!(which_agent(None, title, &one, 1), Which::Unclear);
+        assert_eq!(which_agent(None, "Office", &two, 0), Which::Unclear);
+        let twins = [(id(1), "WORK2"), (id(2), "WORK2")];
+        assert_eq!(which_agent(None, title, &twins, 1), Which::Unclear);
+    }
+
+    #[test]
+    fn a_computers_name_counts_only_as_a_whole_word() {
+        assert!(names_computer("work on HOST - Virtual Machine", "WORK"));
+        assert!(!names_computer("WORK2 on HOST", "WORK"));
+        assert!(!names_computer("WORK-2 on HOST", "WORK"));
+        assert!(names_computer("The WORK-2 (test) on HOST", "WORK-2"));
+        assert!(!names_computer("anything", ""));
+    }
+
+    #[test]
+    fn the_vms_id_is_read_from_its_windows_command_line() {
+        let id = GUID::from_u128(0x01234567_89ab_cdef_0123_456789abcdef);
+        for line in [
+            r#""C:\Windows\System32\vmconnect.exe" "HOST" "My -G VM" -G "01234567-89ab-cdef-0123-456789abcdef" -C "0""#,
+            "vmconnect.exe HOST vm -g {01234567-89AB-CDEF-0123-456789ABCDEF}",
+        ] {
+            assert_eq!(vm_id(line), Some(id), "{line}");
+        }
+        for line in [
+            "vmconnect.exe HOST WORK",
+            "vmconnect.exe",
+            "vmconnect.exe HOST WORK -G",
+            "vmconnect.exe HOST WORK -G WORK",
+        ] {
+            assert_eq!(vm_id(line), None, "{line}");
+        }
     }
 
     #[test]

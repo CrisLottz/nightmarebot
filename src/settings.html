@@ -156,7 +156,7 @@ const T = {
     keyHow: "Se guarda o se cambia con", modelsAdd: "Añadir modelo", unnamed: "Sin nombre", online: "en línea",
     notSaved: "No se guardó", colorDefault: "Predeterminado", loadError: "No se pudieron leer los ajustes", fix: "Arréglalo en config.toml y vuelve a abrir esta ventana.",
     discarded: "Cambios descartados.",
-    m: { name: "Nombre", model: "Modelo (GGUF)", mmproj: "Proyector de visión (mmproj)", claude: "Modelo de Claude (en vez de los archivos)", extra_args: "Argumentos extra de llama-server", input_price: "Precio de entrada (US$ por millón)", output_price: "Precio de salida (US$ por millón)" },
+    m: { name: "Nombre", model: "Modelo (GGUF)", mmproj: "Proyector de visión (mmproj)", claude: "Modelo de Claude (en vez de los archivos)", base_url: "Endpoint compatible con OpenAI (en vez de los archivos), hasta /v1", api_model: "Nombre del modelo en el endpoint", vision: "Lee imágenes", extra_args: "Argumentos extra de llama-server", input_price: "Precio de entrada (US$ por millón)", output_price: "Precio de salida (US$ por millón)" },
   },
   en: {
     sub: "Settings", save: "Save", discard: "Discard changes", openConfig: "Open config.toml",
@@ -178,7 +178,7 @@ const T = {
     keyHow: "Store or change it with", modelsAdd: "Add a model", unnamed: "Unnamed", online: "online",
     notSaved: "Not saved", colorDefault: "Default", loadError: "The settings could not be read", fix: "Fix it in config.toml and open this window again.",
     discarded: "Changes discarded.",
-    m: { name: "Name", model: "Model (GGUF)", mmproj: "Vision projector (mmproj)", claude: "Claude model (instead of the files)", extra_args: "Extra llama-server arguments", input_price: "Input price (US$ per million)", output_price: "Output price (US$ per million)" },
+    m: { name: "Name", model: "Model (GGUF)", mmproj: "Vision projector (mmproj)", claude: "Claude model (instead of the files)", base_url: "OpenAI-compatible endpoint (instead of the files), up to /v1", api_model: "The model's name at the endpoint", vision: "Reads pictures", extra_args: "Extra llama-server arguments", input_price: "Input price (US$ per million)", output_price: "Output price (US$ per million)" },
   },
 };
 
@@ -622,18 +622,26 @@ function models() {
         input.value = m[key] ?? "";
         return el("div", {}, el("label", {}, t.m[key]), input);
       };
+      // Its files, a Claude model or an endpoint: the fields of the other two are hidden.
       const claude = Boolean(m.claude);
+      const endpoint = !claude && Boolean(m.base_url);
+      const files = !claude && !endpoint;
+      const vision = el("div", {}, el("label", {}, t.m.vision),
+        toggle(m.vision !== false, (on) => { m.vision = on; changed(); }));
       box.append(el("div", { class: "card" },
         el("div", { class: "head" }, el("b", {}, m.name || t.unnamed),
           el("button", { class: "small danger", onclick: () => { all.splice(i, 1); changed(); render(); } }, t.remove)),
         text("name", true),
-        claude ? null : text("model", true),
-        claude ? null : text("mmproj", true),
-        text("claude", true),
-        claude ? price("input_price") : null,
-        claude ? price("output_price") : null,
-        claude ? null : el("div", { class: "full" }, el("label", {}, t.m.extra_args),
-          list(m.extra_args || (m.extra_args = []), (v) => { m.extra_args = v; changed(); }, true))));
+        files ? text("model", true) : null,
+        files ? text("mmproj", true) : null,
+        endpoint ? null : text("claude", true),
+        claude ? null : text("base_url", true),
+        endpoint ? text("api_model") : null,
+        endpoint ? vision : null,
+        files ? null : price("input_price"),
+        files ? null : price("output_price"),
+        files ? el("div", { class: "full" }, el("label", {}, t.m.extra_args),
+          list(m.extra_args || (m.extra_args = []), (v) => { m.extra_args = v; changed(); }, true)) : null));
     });
     box.append(el("div", {}, el("button", { onclick: () => {
       all.push({ name: "", model: "", mmproj: "", extra_args: [], claude: "", input_price: null, output_price: null });

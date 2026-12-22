@@ -555,6 +555,10 @@ pub fn yes_or_no(text: &str) -> Option<bool> {
         "please", "thanks", "ok", "okay", "so", "and", "hey", "well",
     ];
     let plain = apps::plain(text);
+    // "Cancela la tarea" is a no to the send too.
+    if only_stops(&plain) {
+        return Some(false);
+    }
     let words: Vec<&str> = plain.split_whitespace().collect();
     let only = |a: &[&str], b: &[&str]| words.iter().all(|w| a.contains(w) || b.contains(w));
     if words.iter().any(|w| NO.contains(w)) {
@@ -609,37 +613,100 @@ const STOP_WORDS: &[&str] = &[
     "olvidalo",
     "no lo hagas",
     "alto",
+    "no sigas",
+    "ya no sigas",
+    "no mas",
+    "ya no mas",
+    "leave it",
+    "drop it",
+    "that s enough",
+    "para lo que estas haciendo",
+    "deja lo que estas haciendo",
+    "stop what you re doing",
+    "stop what you are doing",
 ];
 
-/// Whether what the user said while a task runs asks to stop it ("stop", "para", "cancélalo").
+/// Whether what the user said while a task runs asks to stop it ("stop", "para", "cancélalo",
+/// "cancela la tarea").
 pub fn is_stop(text: &str) -> bool {
     let plain = without_fillers(text);
-    if STOP_WORDS.contains(&plain.as_str()) {
-        return true;
-    }
-    // "Para, para", "para ya", "ya, detente por favor", "stop stop": only stop words and
-    // courtesy, with at least one word that means stop.
+    STOP_WORDS.contains(&plain.as_str()) || only_stops(&plain)
+}
+
+/// "Para, para", "para ya", "ya, detente por favor", "stop that": only words that mean stop,
+/// what is stopped (the task, "that") and courtesy, with at least one that means stop. Anything
+/// else is part of a request: "para la música", "cancela la cita", "stop at the second folder".
+fn only_stops(plain: &str) -> bool {
     const STOPS: &[&str] = &[
         "stop",
         "cancel",
         "abort",
+        "halt",
+        "quit",
+        "end",
+        "enough",
         "para",
+        "parate",
         "paralo",
+        "parala",
         "parale",
         "detente",
+        "deten",
         "detenlo",
+        "detenla",
         "cancela",
+        "cancelar",
         "cancelalo",
+        "cancelala",
+        "aborta",
+        "frena",
+        "deja",
+        "dejalo",
+        "dejala",
         "basta",
+        "suficiente",
         "alto",
     ];
     const ALSO: &[&str] = &[
-        "ya", "ahora", "now", "it", "please", "por", "favor", "todo", "eso", "esto", "no", "right",
-        "wait", "espera",
+        "ya",
+        "ahora",
+        "now",
+        "it",
+        "please",
+        "por",
+        "favor",
+        "todo",
+        "eso",
+        "esto",
+        "no",
+        "right",
+        "wait",
+        "espera",
+        "that",
+        "this",
+        "everything",
+        "all",
+        "there",
+        "here",
+        "task",
+        "job",
+        "doing",
+        "working",
+        "tarea",
+        "proceso",
+        "esa",
+        "esta",
+        "ese",
+        "de",
+        "hacer",
+        "hacerlo",
+        "asi",
+        "ahi",
+        "aqui",
+        "mismo",
     ];
     let words: Vec<&str> = plain.split_whitespace().collect();
-    !words.is_empty()
-        && words.len() <= 6
+    words.len() <= 6
         && words.iter().any(|w| STOPS.contains(w))
         && words.iter().all(|w| STOPS.contains(w) || ALSO.contains(w))
 }
@@ -934,6 +1001,41 @@ mod tests {
         assert!(is_stop("Ya, detente por favor"));
         assert!(is_stop("Stop, stop, stop"));
         assert!(!is_stop("No, usa la carpeta Descargas"));
+        for stop in [
+            "Cancela la tarea",
+            "Detén la tarea",
+            "Stop that",
+            "Cancel the task",
+            "Párate",
+            "Stop doing that",
+            "Deja de hacer eso, por favor",
+            "Para ahí",
+            "Déjalo así",
+            "Cancela esa tarea ya",
+            "Stop what you're doing",
+            "Okay, that's enough",
+            "No sigas",
+        ] {
+            assert!(is_stop(stop), "{stop}");
+            // As the answer to "shall I send it?", never a yes.
+            assert_ne!(yes_or_no(stop), Some(true), "{stop}");
+        }
+        assert_eq!(yes_or_no("Cancela la tarea"), Some(false));
+        assert_eq!(yes_or_no("Stop that"), Some(false));
+        assert_eq!(yes_or_no("Ya"), None);
+        for more in [
+            "Cancela la cita del lunes",
+            "Cancel that order",
+            "Detén la música",
+            "Deja abierto el correo",
+            "Don't stop",
+            "¿Para qué?",
+            "Termina la tarea",
+            "Finish the task",
+            "Go to the end",
+        ] {
+            assert!(!is_stop(more), "{more}");
+        }
         assert!(is_go_on("Sigue."));
         assert!(is_go_on("Sí, continúa"));
         assert!(is_go_on("Okay, go on"));

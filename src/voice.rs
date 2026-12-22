@@ -239,6 +239,8 @@ pub struct Assistant {
     heard: Option<String>,
     /// The last few exchanges, so a follow-up is understood (in memory only).
     conversation: Conversation,
+    /// What the next task is told besides the request (a player's search already open).
+    task_notes: Vec<String>,
     /// Says the answers out loud, on a thread of its own.
     speaker: tts::Speaker,
     /// The Claude client, made on the first request to a Claude model.
@@ -280,6 +282,7 @@ impl Assistant {
             last: None,
             heard: None,
             conversation: Conversation::default(),
+            task_notes: Vec::new(),
             speaker: tts::Speaker::new(),
         }
     }
@@ -696,6 +699,16 @@ impl Assistant {
         // off in the menu, by asking for something to be done ("abre el explorador…"); a question
         // is answered by pointing. Just "hazlo" does what was shown last in this window.
         let obey = !State::load().obey_off;
+        // "Play Patience by Tame Impala": the player's search opens at once, and the model only
+        // has to play the top result instead of finding the search, typing and running it.
+        if (obey || mode == Mode::Do)
+            && agent::do_prefix(&text).is_none()
+            && let Some(search) =
+                media::search(&text, &self.config.media.default_app, &window.process)
+            && let Some(found) = self.open_search(&search, lang)
+        {
+            return self.do_task(&text, lang, found, flags, phase, DoAs::Auto);
+        }
         let (task, auto) = match (agent::do_prefix(&text), mode) {
             (Some(task), _) => (Some(task), false),
             (None, Mode::Do) => (Some(text.clone()), false),
@@ -836,6 +849,42 @@ impl Assistant {
             from_memory: false,
             correction: false,
         })
+    }
+
+    /// Opens a player's search for a "play…" request, and turns shuffle on when it was asked
+    /// for. The player's window, in front; `None` when it did not open, and the model does it all.
+    fn open_search(&mut self, search: &media::Search, lang: Language) -> Option<ForegroundWindow> {
+        let found = match media::open_search(search) {
+            Ok(Some(window)) => window,
+            Ok(None) => {
+                info!(
+                    "media: {}'s search did not come to the front",
+                    search.player.name
+                );
+                return None;
+            }
+            Err(e) => {
+                warn!("media: opening {}'s search: {e:#}", search.player.name);
+                return None;
+            }
+        };
+        if search.shuffle {
+            let shuffle = media::Request {
+                action: media::Action::Shuffle(Some(true)),
+                player: Some(search.player),
+                bare: false,
+            };
+            let say = strings::for_language(lang);
+            if let Err(e) = media::run(&shuffle, &self.config.media.default_app, say) {
+                warn!("media: shuffle before playing: {e:#}");
+            }
+        }
+        self.task_notes.push(format!(
+            "{} is already open on its search for \"{}\": play the result that best matches \
+             the request (the top result, usually). Do not search again.",
+            search.player.name, search.query
+        ));
+        Some(found)
     }
 
     /// Takes the drawings and the answer off the screen ("borra los dibujos").
@@ -1171,6 +1220,7 @@ impl Assistant {
             }
         }
         notes.extend(preferences::notes(&preferences::load()));
+        notes.append(&mut self.task_notes);
         if conversation::follows_up(task) {
             notes.extend(self.conversation.notes(!local));
         }

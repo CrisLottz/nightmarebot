@@ -56,7 +56,7 @@ Call it by name ("Wayfinder…", or any name you give it) or with a hotkey. By d
 
 - [At a glance](#at-a-glance): what it does, what it does not do yet, and how you talk to it
 - [Getting started](#getting-started) and [Use any model](#use-any-model)
-- **Using it:** [Using it](#using-it) · [Answers in words](#answers-in-words) · [Follow-ups](#follow-ups) · [Preferences](#preferences) · [Music](#music) · [Settings](#settings) · [Do it](#do-it) · [The wake word](#the-wake-word) · [Windows inside a VM](#windows-inside-a-vm) · [Spoken answers](#spoken-answers) · [What it draws](#what-it-draws)
+- **Using it:** [Using it](#using-it) · [Answers in words](#answers-in-words) · [Follow-ups](#follow-ups) · [Preferences](#preferences) · [Music](#music) · [Settings](#settings) · [Do it](#do-it) · [Windows without controls](#windows-without-controls) · [The wake word](#the-wake-word) · [Windows inside a VM](#windows-inside-a-vm) · [Spoken answers](#spoken-answers) · [What it draws](#what-it-draws)
 - **How it works:** [How it finds things](#how-it-finds-things) · [Claude, optional and paid](#claude-optional-and-paid) · [How it learns](#how-it-learns) · [Session log](#session-log) · [What runs](#what-runs) · [How well it points](#how-well-it-points) · [How fast a step is](#how-fast-a-step-is)
 - [Command line](#command-line) · [Roadmap](#roadmap) · [Versions](#versions) · [Development](#development) · [License](#license)
 
@@ -64,7 +64,7 @@ Call it by name ("Wayfinder…", or any name you give it) or with a hotkey. By d
 
 ### What it does
 
-- **Does tasks in a window**, one step at a time: clicks, typing, shortcuts, scrolling, dragging, opening an app from the Start menu and switching to a window you have open. "Abre el bloc de notas y escribe hola", "where is the history?" and "switch to scientific mode" are all done for you. See [Do it](#do-it).
+- **Does tasks in a window**, one step at a time: clicks, typing, shortcuts, scrolling, dragging, opening an app from the Start menu and switching to a window you have open; in a game or a canvas, from a screenshot. "Abre el bloc de notas y escribe hola", "where is the history?" and "switch to scientific mode" are all done for you. See [Do it](#do-it).
 - **Answers about what a window shows**: what an error means, a sum, a summary, a translation. It can also answer about another window you name, or about everything you have open. See [Answers in words](#answers-in-words).
 - **Teaches when you ask** ("explain to me how…", "enséñame…"): a lesson, step by step and across windows. It opens the app the lesson needs, then points at each control, says what to do, and waits for your click before reading the window again and pointing at the next; "show me around" gives a numbered tour of the window. See [What it draws](#what-it-draws).
 - **Plays your music like a phone assistant**: "skip that song", "eskipea esa canción", "pausa la música", "set volume to 30%", "what's playing?" are done at once, in about 20 ms and without the model, in Spotify, YouTube Music or whatever app is playing. See [Music](#music).
@@ -76,7 +76,7 @@ Call it by name ("Wayfinder…", or any name you give it) or with a hotkey. By d
 
 - **Hear you while it works or talks, when you call it.** Say its name, or tap Shift, at any moment: during a task what you say is added to it and it keeps its thread; while it answers, the answer is cut short and it listens. Talking over it without the name does nothing.
 - **Risky steps by itself.** Deleting, paying, closing without saving, confirming: it points and waits for your click, every time. Sending is read back to you and waits for your "sí". From the terminal those tasks stop there.
-- **Tasks in windows without accessible controls**: canvases, games, remote desktops, some old apps. There it can point and answer from a screenshot, but not act yet ([#68](https://github.com/CrisLottz/wayfinder/issues/68)).
+- **Precise clicks in windows without accessible controls**: in canvases, games, remote desktops and some old apps it acts from a screenshot, and a 4B model's spot can miss a small target (see [Windows without controls](#windows-without-controls)).
 - **Anything outside the windows**: no files, commands, web searches or messages of its own; it acts only through what a window offers, like you would. It never presses the Windows key and never types into a password field.
 - **Long tasks**: at most 12 calls to the model (`max_steps`); the steps it plans together in one call (typing 12 × 8 in Calculator) count once. When a click or a key changes the window a lot (a chat, a page or a dialog opens), or brings up a new field before a step that types, the steps planned with it are dropped and the model looks again. With the local 4B model a task of more than a few steps often goes wrong; Claude is much steadier.
 - **Inside a VM**: no opening apps and no dragging; scrolling only with Page Down / Page Up ([#69](https://github.com/CrisLottz/wayfinder/issues/69)).
@@ -313,6 +313,14 @@ Wayfinder can carry a task out in the window, one step at a time: it reads the w
 - **Finish without checking the result**, in the icon's menu (off by default). After the last step of a task, Wayfinder reads the window again and asks the model whether it shows what you asked for: one more call, about 1 to 1.5 s with Claude Haiku 5.5. With this on, the model may end its plan with "done" when the result needs no checking (pressing play on the song you named), and the task ends right after that step. The risk: a task that went wrong in its last step is called done. Steps it plans one at a time are still checked. A transcript where Whisper repeated itself at the end is cut where the loop starts.
 
 Controls are used through UI Automation (Invoke, Select, Toggle, Expand, SetValue), so it needs no mouse and works on a window that is not in front. A real click is sent only for a control that offers none of those, and only if nothing covers it.
+
+### Windows without controls
+
+A canvas, a game, a remote desktop or an old app may show fewer than three controls to UI Automation. There each step is chosen from a screenshot of the window instead, one step at a time: the model gives a spot in the picture and says what is there, the ring shows the spot with those words, and a real click is sent there, with the window brought to the front and only if nothing covers the spot. Keys, shortcuts, opening an app and switching windows work as anywhere else.
+
+- **What it says it clicks decides whether it waits.** The words come from the model, not from the app, so more of them count as risky than for a listed control: anything that deletes, recycles, modifies or edits, runs, sends, confirms, finishes or saves ("Delete", "Papelera", "Editar", "Ejecutar", "Enviar", "OK", "Terminar partida", "Guardar"…), in English or Spanish. Those wait for your own click anywhere in the window, since the model's spot is rarely the control's center; a send is read back first. Anything else ("Play", "Siguiente", "Inventory", "Map") is clicked at once, once the step has said what it clicks. A step that does not say what is at its spot is not clicked.
+- **How well it hits.** On a test window of painted boxes, Holo3.1-4B hit 3 of 3 boxes once it was asked for the center of what it clicks. Small targets in a crowded picture are where a 4B model misses; Claude is far more precise.
+- **Not inside a VM yet**, as for dragging ([#69](https://github.com/CrisLottz/wayfinder/issues/69)). A window that comes out black in a capture (some players and protected video) has nothing to choose from: there only keys, opening and switching work.
 
 ```text
 > wayfinder-cli do "calculate 12 times 7" --window Calculator
@@ -603,13 +611,13 @@ A task step sends the model the window's controls (2,500 to 4,000 tokens for a b
 - [x] **Spoken answers**: Windows' voices or Kokoro on your PC, or Microsoft's online voices when you pick one.
 - [x] **Claude, optional**: a quick and a careful tier, a monthly limit, and private windows kept local.
 - [x] **Models from any provider**: OpenAI-compatible endpoints in the cloud or on your PC (Ollama, LM Studio), in the Model menu like Claude.
+- [x] **Do it from a screenshot** in windows without accessible controls: canvases, games, remote desktops, with risky clicks left to you.
 - [x] **A settings window, an installer with its own icon, and release builds** with each version from 0.8.0.
 - [x] **Music by voice**: skip, pause, volume, shuffle and "what's playing?" at once through Windows' media controls, and "play X" straight into the player's search.
 
 ### Next
 
 - [ ] **A first-run setup** that downloads llama.cpp, whisper.cpp and a model, checks them and sets their paths, so nobody has to place files by hand ([#67](https://github.com/CrisLottz/wayfinder/issues/67)).
-- [ ] **Do it from a screenshot** in windows without accessible controls: canvases, games, remote desktops ([#68](https://github.com/CrisLottz/wayfinder/issues/68)).
 - [ ] **Opening apps and dragging inside a VM** ([#69](https://github.com/CrisLottz/wayfinder/issues/69)).
 - [ ] **Online voices streamed**, so they start sooner than the 4 s they take today ([#46](https://github.com/CrisLottz/wayfinder/issues/46)).
 - [ ] **Lesson steps that cost fewer tokens** ([#48](https://github.com/CrisLottz/wayfinder/issues/48)).

@@ -184,6 +184,10 @@ pub struct Step {
     #[serde(default)]
     pub text: String,
     pub reply: String,
+    /// A click chosen from a screenshot (`Brain::step_from_screenshot`): the spot, in thousandths
+    /// of the picture; `name` then says what is there.
+    #[serde(default)]
+    pub point: Option<[u32; 2]>,
 }
 
 pub struct Brain {
@@ -484,6 +488,44 @@ impl Brain {
         Ok((answer.step, then))
     }
 
+    /// The next step of a task in a window whose controls cannot be read (a game, a canvas, a
+    /// remote desktop), chosen from a screenshot, one at a time: a click is a spot of the picture,
+    /// with `name` saying what is there.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_from_screenshot(
+        &self,
+        task: &str,
+        lang: Language,
+        window_title: &str,
+        png: &[u8],
+        done: &[String],
+        others: &[String],
+        notes: &[String],
+        think: bool,
+    ) -> Result<Step> {
+        let image = base64::engine::general_purpose::STANDARD.encode(png);
+        let prompt = screenshot_step_prompt(task, lang, window_title, done, others, notes);
+        log::debug!("screenshot step prompt:\n{prompt}");
+        // `reply` first, as in `next_step`: what the step is, in words, then the step.
+        let schema = r#"{"type":"object","properties":{"reply":{"type":"string"},"action":{"enum":["click","keys","press","switch","open","done","stop"]},"name":{"type":["string","null"]},"point":{"anyOf":[{"type":"array","items":{"type":"integer","minimum":0,"maximum":1000},"minItems":2,"maxItems":2},{"type":"null"}]},"text":{"type":"string"}},"required":["reply","action","name","point","text"]}"#;
+        let content = self.chat_raw(
+            &self.do_system,
+            vec![
+                json!({ "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{image}") } }),
+                json!({ "type": "text", "text": prompt }),
+            ],
+            schema,
+            if think { Room::Think } else { Room::Steps },
+        )?;
+        log::debug!("model answered: {content}");
+        let mut step: Step = serde_json::from_str(&content)
+            .with_context(|| format!("the model answered {content:?}"))?;
+        if step.action != "click" {
+            step.point = None;
+        }
+        Ok(step)
+    }
+
     /// A reply in words about the window: what it shows, a meaning, a summary, a sum. `png` is a
     /// picture of the window, when one could be taken; `snapshot` gives the exact text of its
     /// controls.
@@ -680,6 +722,7 @@ fn planned_after(then: Vec<NextStep>, reply: &str, may_finish: bool) -> Vec<Step
         if t.action == "done" {
             if may_finish && out.len() <= MAX_THEN {
                 out.push(Step {
+                    point: None,
                     action: t.action,
                     name: None,
                     reply: t.text.clone(),
@@ -696,6 +739,7 @@ fn planned_after(then: Vec<NextStep>, reply: &str, may_finish: bool) -> Vec<Step
             name: t.name,
             text: t.text,
             reply: reply.to_string(),
+            point: None,
         });
     }
     out
@@ -766,6 +810,58 @@ pub fn step_prompt(
          {BEHIND_A_MENU_LIST} Write `reply` first, in {}: for a step, a few words on what you do \
          now (for a step that sends a message or a mail, say to whom: it is read back to the user \
          before it goes); for \"done\" or \"stop\", the result or the reason.",
+        lang.name()
+    ));
+    out
+}
+
+/// The prompt for a step chosen from a screenshot (`Brain::step_from_screenshot`).
+pub fn screenshot_step_prompt(
+    task: &str,
+    lang: Language,
+    window_title: &str,
+    done: &[String],
+    others: &[String],
+    notes: &[String],
+) -> String {
+    let mut out = format!(
+        "This is a screenshot of the window \"{window_title}\". Its controls cannot be read, so \
+         you act on what you see in it.\n"
+    );
+    if !others.is_empty() {
+        out.push_str("Other open windows (app \"title\"):\n");
+        for o in others {
+            out.push_str(o);
+            out.push('\n');
+        }
+    }
+    out.push_str(&notes_block(notes));
+    out.push_str(&format!("\nTask: {task}\n"));
+    if done.is_empty() {
+        out.push_str("Done so far: nothing yet.\n");
+    } else {
+        out.push_str("Done so far:\n");
+        for (i, step) in done.iter().enumerate() {
+            out.push_str(&format!("{}. {step}\n", i + 1));
+        }
+    }
+    out.push_str(&format!(
+        "Choose the next step; you see the window again after it. `action`: \"click\" clicks \
+         the spot `point`, [x, y] in thousandths of the image (0-1000 on each axis) at the \
+         center of what you click, with \
+         `name` saying what is there: its text word for word or, for an icon or a picture, what \
+         clicking it does (\"delete\", \"send\", \"save\", \"play\"); a click that deletes, \
+         sends, saves, runs or changes something waits for the user, so never hide what it does; \
+         \"keys\" types `text` on the keyboard into what has the focus (click the field first; \
+         no Enter in it: press Enter as its own step); \"press\" presses the key or shortcut \
+         named in `text` (Enter, Tab, Escape, Up, Down, Left, Right, PageUp, PageDown, Home, \
+         End, Space, Backspace, Delete, F1 to F12, or a shortcut such as ctrl+s); \"switch\" \
+         goes to the other open window named in `name` exactly as listed; \"open\" starts the \
+         app named in `text` as the Start menu calls it; \"done\" when the screenshot shows the \
+         task is finished; \"stop\" when it cannot be done. `point` is null except for \
+         \"click\"; `name` is null except for \"click\" and \"switch\". {BEHIND_A_MENU_IMAGE} \
+         Write `reply` first, in {}: for a step, a few words on what you click or do now (it is \
+         shown before it is done); for \"done\" or \"stop\", the result or the reason.",
         lang.name()
     ));
     out

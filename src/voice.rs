@@ -1310,6 +1310,7 @@ impl Assistant {
             wake_name,
             not_before,
             finish_unchecked: State::load().finish_unchecked,
+            screenshot_max_side: self.config.screenshot_max_side,
         };
         let config = &self.config;
         let journal = &self.journal;

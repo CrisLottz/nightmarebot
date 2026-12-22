@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- Moving the mouse or pressing a key pauses a task every time, not only the first, and a step you interrupt is planned again instead of skipped (#153, closes #91).
 - Enter in a message box is always read back before it sends, also in chats whose name has "search" or "find" in it ("Message #job-search") (#152, closes #90).
 - A message is sent only when the answer is a plain yes ("sí", "ok", "envíalo", "yes, send it"): "Don't send it", "Not sure" or "Yes, but change the date" no longer send it (#151, closes #89).
 - **A first-run setup.** When the speech server, its model or the local screen model is missing, the settings window opens on **Setup**: it reads the graphics card and its memory (DXGI) and ticks what to download for it: llama.cpp's Vulkan build, Holo3.1-4B at Q6_K or Q4_K_M with its projector, and whisper.cpp with large-v3-turbo (CUDA on NVIDIA, the processor elsewhere, quantized when memory is short). Each file is one exact version pinned with its SHA-256, a download cut short goes on where it stopped, and at the end the paths are written into `config.toml` and the running app reads them. `wayfinder-cli setup [--yes]` does the same in a terminal (#85, closes #67).

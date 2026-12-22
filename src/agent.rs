@@ -397,8 +397,9 @@ fn steps_until_the_end(
                                 .iter()
                                 .rev()
                                 .find(|s| s.action == "type" || s.action == "keys");
+                            let enter = planned[at].action == "press";
                             // Enter after typing a search is not a send (see `risky`).
-                            let search = planned[at].action == "press"
+                            let search = enter
                                 && typed.is_some_and(|t| {
                                     t.action == "type"
                                         && snapshot.elements.iter().any(|e| {
@@ -406,8 +407,11 @@ fn steps_until_the_end(
                                                 && is_search_field(e.kind, &e.name)
                                         })
                                 });
+                            // Typed with keys, or not typed in this plan, the field Enter goes
+                            // to is only known once it has the focus: nothing is made ahead.
+                            let unknown = enter && typed.is_none_or(|t| t.action == "keys");
                             let message = typed.map(|s| s.text.clone()).or(last_typed.clone());
-                            if !search {
+                            if !search && !unknown {
                                 ready(&send_question(say, &planned[at].reply, message.as_deref()));
                             }
                         }
@@ -519,13 +523,25 @@ fn steps_until_the_end(
                 say.drag_risky.replace("{name}", &what.name),
             ));
         }
+        // The field Enter goes to: the one the last step typed into by name or, after
+        // keystrokes or with nothing typed just before, the one that has the keyboard focus now
+        // (a search opened with a shortcut, an address bar).
+        let field = match (&planned, &typed_into) {
+            (_, Some(f)) => Some(f.clone()),
+            (Planned::Press { shortcut, .. }, None)
+                if shortcut.key == VK_RETURN && window.vm.is_none() =>
+            {
+                crate::uia::focused_element()
+            }
+            _ => None,
+        };
         // A message or a form to send: it is read back and the user answers by voice. Other
         // risky steps, and a send nobody answered, are left to the user's own click or key.
         let mut said_yes = false;
         // A send asked about by voice that nobody answered: a word after Shift still answers it.
         let mut unanswered_send = false;
         if !task.teach
-            && risky(&planned, typed_into.as_ref()).is_some()
+            && risky(&planned, field.as_ref()).is_some()
             && is_send(&planned)
             && let Some(ask) = task.ask
         {
@@ -570,8 +586,7 @@ fn steps_until_the_end(
         } else {
             None
         };
-        let left_to_user =
-            lesson.or_else(|| risky(&planned, typed_into.as_ref()).filter(|_| !said_yes));
+        let left_to_user = lesson.or_else(|| risky(&planned, field.as_ref()).filter(|_| !said_yes));
         let by_user = if let Some((rect, key)) = left_to_user {
             if lesson.is_some() {
                 let turn = match key {
@@ -1112,7 +1127,8 @@ fn risky(planned: &Planned, typed_into: Option<&UiElement>) -> Option<(Option<Re
         Planned::Use {
             action, element, ..
         } if action == "click" && is_risky_name(&element.name) => Some((Some(element.rect), None)),
-        // Enter right after typing into a search box runs the search: nothing is sent.
+        // Enter in a search box runs the search: nothing is sent. The field is the one typed
+        // into by name or, after keystrokes, the one with the focus.
         Planned::Press { shortcut, .. }
             if shortcut.key == VK_RETURN
                 && shortcut.modifiers.is_empty()
@@ -1180,9 +1196,23 @@ fn stale_plan(before: &[(&'static str, String)], now: &[UiElement], next: &Step)
     None
 }
 
-/// A search box: a combo box (a search with suggestions), or a field whose name says it searches.
+/// A search box: a combo box (a search with suggestions), or a field whose name says it searches,
+/// which browsers' address bars do ("Address and search bar", "Search or enter address"). A
+/// music app's search often asks what to play instead. "Address" alone is not enough: a form's
+/// "Billing address" is submitted by Enter.
 fn is_search_field(kind: &str, name: &str) -> bool {
-    const SEARCH: &[&str] = &["search", "busca", "busqueda", "find", "filter", "filtra"];
+    const SEARCH: &[&str] = &[
+        "search",
+        "busca",
+        "busqueda",
+        "find",
+        "filter",
+        "filtra",
+        "want to play",
+        "want to listen",
+        "quieres reproducir",
+        "quieres escuchar",
+    ];
     let name = apps::plain(name);
     kind == "combobox" || SEARCH.iter().any(|w| name.contains(w))
 }
@@ -2291,6 +2321,40 @@ mod tests {
         assert!(risky(&ctrl_enter, Some(&list[1])).is_some());
         assert!(is_search_field("document", "Buscar en el correo"));
         assert!(!is_search_field("edit", "Asunto"));
+    }
+
+    #[test]
+    fn the_focused_field_decides_an_enter_after_keystrokes() {
+        // What `uia::focused_element` gives after a shortcut opened a search and keys typed.
+        let enter = plan(&step("press", None, "Enter"), &[], &[]).unwrap();
+        for (kind, name) in [
+            ("edit", "What do you want to play?"),
+            ("edit", "¿Qué quieres reproducir?"),
+            ("edit", "Address and search bar"),
+            ("edit", "Barra de direcciones y de búsqueda"),
+            ("combobox", "Search with Google or enter address"),
+            ("edit", "Buscar un chat o iniciar uno nuevo"),
+            ("edit", "cuadro de búsqueda"),
+        ] {
+            let focused = element(0, kind, name);
+            assert!(
+                risky(&enter, Some(&focused)).is_none(),
+                "{name}: Enter runs a search"
+            );
+        }
+        for (kind, name) in [
+            ("edit", "Type a message to Ana"),
+            ("edit", "Escribe un mensaje"),
+            ("document", "Message body"),
+            ("edit", "Asunto"),
+            ("edit", "Billing address"),
+        ] {
+            let focused = element(0, kind, name);
+            assert!(
+                risky(&enter, Some(&focused)).is_some(),
+                "{name}: Enter may send"
+            );
+        }
     }
 
     #[test]

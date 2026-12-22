@@ -684,6 +684,43 @@ pub fn focus_is_text() -> bool {
     }
 }
 
+/// The control that has the keyboard focus, as a list element (numbered 0): its kind and its
+/// name, or what Windows calls its kind when it has no name ("search box" in some apps).
+pub fn focused_element() -> Option<UiElement> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let automation: IUIAutomation =
+            CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok()?;
+        let element = automation.GetFocusedElement().ok()?;
+        let kind = kind_name(element.CurrentControlType().ok()?.0);
+        let mut name = element
+            .CurrentName()
+            .map(|b| String::from_utf16_lossy(&b))
+            .unwrap_or_default();
+        if name.trim().is_empty() {
+            name = element
+                .CurrentLocalizedControlType()
+                .map(|b| String::from_utf16_lossy(&b))
+                .unwrap_or_default();
+        }
+        let rect = element
+            .CurrentBoundingRectangle()
+            .map(|r| Rect {
+                left: r.left,
+                top: r.top,
+                right: r.right,
+                bottom: r.bottom,
+            })
+            .unwrap_or_default();
+        Some(UiElement {
+            id: 0,
+            name,
+            kind,
+            rect,
+        })
+    }
+}
+
 /// The element under a screen point, and the top-level window it belongs to (as a raw handle).
 pub fn element_at(x: i32, y: i32) -> Result<(RawElement, isize)> {
     unsafe {

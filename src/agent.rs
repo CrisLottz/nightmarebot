@@ -18,7 +18,7 @@
 //!   another app, which it then follows; it never types into a password field, stops after
 //!   `max_steps`, and stops when it repeats itself.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -216,7 +216,7 @@ fn steps_until_the_end(
     let mut window = task.window.clone();
     let mut opened: Option<ForegroundWindow> = None;
     // Steps the model planned to follow the last one, in the same window.
-    let mut queue: std::collections::VecDeque<Step> = std::collections::VecDeque::new();
+    let mut queue: VecDeque<Step> = VecDeque::new();
     // The window the steps in `queue` were planned for, and its controls then (for steps planned
     // for an app being opened, as it first showed).
     let mut planned_on: Option<(isize, Vec<(&'static str, String)>)> = None;
@@ -248,6 +248,7 @@ fn steps_until_the_end(
         if task.teach {
             flags.paused.store(false, Ordering::Relaxed);
         }
+        let paused = flags.paused.load(Ordering::Relaxed);
         if !wait_while_paused(flags, &show, say, window.rect) {
             return Ok(if flags.cancel.load(Ordering::Relaxed) {
                 Ending::Cancelled
@@ -269,9 +270,12 @@ fn steps_until_the_end(
             };
             show(Status::Listening, listening, Some(window.rect));
             let said = hear();
-            if fresh {
-                // The pointer is wherever the user left it: taking over is measured from there.
-                gate.watch(true);
+            if paused || fresh {
+                watch_again(flags, gate);
+                // The user had the mouse and the keyboard: the steps planned before, and the
+                // field typed into, may not be what is there now.
+                queue.clear();
+                typed_into = None;
             }
             match said {
                 Some(said) if intent::is_stop(&said) => {
@@ -495,15 +499,10 @@ fn steps_until_the_end(
             }
             // A hand on the mouse while the request was shown is not taking over: that is
             // measured from here, as it was when the run began after it.
-            gate.watch(true);
-            flags.paused.store(false, Ordering::Relaxed);
+            watch_again(flags, gate);
         }
-        if (!task.teach && flags.paused.load(Ordering::Relaxed))
-            || flags.interject.load(Ordering::Relaxed)
-        {
-            // The user took over, or has something to say, while the model thought: hear them
-            // and read the window again before acting.
-            queue.clear();
+        // While the model thought: they are heard, and the window read again, before acting.
+        if interrupted(flags, task.teach, &mut queue) {
             continue;
         }
         let planned = match planned {
@@ -693,11 +692,18 @@ fn steps_until_the_end(
                             queue.clear();
                             continue;
                         }
-                        None => continue,
+                        // Not sent: the steps planned after it do not go on without it.
+                        None => {
+                            queue.clear();
+                            continue;
+                        }
                     }
                 }
                 // They want to talk first: hear them, then plan again.
-                Confirmation::Talk => continue,
+                Confirmation::Talk => {
+                    queue.clear();
+                    continue;
+                }
                 _ if flags.cancel.load(Ordering::Relaxed) => return Ok(Ending::Cancelled),
                 // In a lesson the user may click elsewhere: the window is read again.
                 Confirmation::No if lesson.is_some() => {
@@ -719,9 +725,7 @@ fn steps_until_the_end(
             if flags.cancel.load(Ordering::Relaxed) {
                 return Ok(Ending::Cancelled);
             }
-            if (!task.teach && flags.paused.load(Ordering::Relaxed))
-                || flags.interject.load(Ordering::Relaxed)
-            {
+            if interrupted(flags, task.teach, &mut queue) {
                 continue;
             }
             if let Planned::Open { app } = &planned {
@@ -844,6 +848,25 @@ fn wait_while_paused(
         std::thread::sleep(Duration::from_millis(50));
     }
     !flags.cancel.load(Ordering::Relaxed)
+}
+
+/// Whether the user took over, or has something to say, before a step was done. The steps
+/// planned are then dropped: the one interrupted is already off the queue, so going on with the
+/// rest would skip it ("12 × 8" done as "1 × 8"). The model plans again from what was done.
+fn interrupted(flags: &Flags, teach: bool, queue: &mut VecDeque<Step>) -> bool {
+    let stop =
+        (!teach && flags.paused.load(Ordering::Relaxed)) || flags.interject.load(Ordering::Relaxed);
+    if stop {
+        queue.clear();
+    }
+    stop
+}
+
+/// The run goes on after a pause: the user's input pauses it again from here on, measured from
+/// where they left the pointer. A move they made while they talked is not taking over.
+fn watch_again(flags: &Flags, gate: &dyn Gate) {
+    gate.watch(true);
+    flags.paused.store(false, Ordering::Relaxed);
 }
 
 /// A step checked against the list, ready to be done.
@@ -2251,6 +2274,66 @@ mod tests {
             Ok(Planned::Keys { .. })
         ));
         assert!(plan(&keys("hola\n"), &[], &[]).is_err());
+    }
+
+    #[test]
+    fn a_step_interrupted_is_planned_again_not_skipped() {
+        let planned = || VecDeque::from([step("click", Some(1), ""), step("press", None, "Enter")]);
+        let flags = Flags::default();
+        let mut queue = planned();
+        assert!(!interrupted(&flags, false, &mut queue));
+        assert_eq!(queue.len(), 2, "nothing happened: the plan goes on");
+        // The mouse moved while a step was shown: what was planned after it does not go on.
+        flags.paused.store(true, Ordering::Relaxed);
+        assert!(interrupted(&flags, false, &mut queue));
+        assert!(queue.is_empty());
+        // In a lesson the user's hands are on the mouse, but Shift still interrupts.
+        let mut queue = planned();
+        assert!(!interrupted(&flags, true, &mut queue));
+        flags.interject.store(true, Ordering::Relaxed);
+        assert!(interrupted(&flags, true, &mut queue));
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn a_task_that_goes_on_can_be_paused_again() {
+        /// Watches as the app does: input pauses once, until it is told to watch again.
+        #[derive(Default)]
+        struct Hook(std::sync::atomic::AtomicBool);
+        impl Hook {
+            fn input(&self, flags: &Flags) {
+                if !self.0.swap(true, Ordering::Relaxed) {
+                    flags.paused.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        impl Gate for Hook {
+            fn watch(&self, on: bool) {
+                if on {
+                    self.0.store(false, Ordering::Relaxed);
+                }
+            }
+            fn confirm(&self, _: &Flags, _: Option<Rect>, _: Option<u16>) -> Confirmation {
+                Confirmation::No
+            }
+        }
+        let (flags, hook) = (Flags::default(), Hook::default());
+        hook.input(&flags);
+        assert!(flags.paused.load(Ordering::Relaxed));
+        // Shift: the wait ends to hear the user, and the run goes on.
+        flags.interject.store(true, Ordering::Relaxed);
+        let say = crate::strings::for_language(Language::English);
+        assert!(wait_while_paused(
+            &flags,
+            &|_, _, _| {},
+            say,
+            Rect::default()
+        ));
+        hook.input(&flags);
+        watch_again(&flags, &hook);
+        assert!(!flags.paused.load(Ordering::Relaxed));
+        hook.input(&flags);
+        assert!(flags.paused.load(Ordering::Relaxed), "taking over pauses");
     }
 
     #[test]

@@ -610,27 +610,27 @@ unsafe fn read_tree(hwnd: HWND) -> Result<Vec<RawElement>> {
         }
         request.SetTreeScope(TreeScope_Subtree)?;
         request.SetTreeFilter(&automation.ControlViewCondition()?)?;
-        // A window that failed before fails again, after seconds of trying: it is read control by
-        // control from the start.
-        if LIVE_ONLY.lock().unwrap().contains(&(hwnd.0 as isize)) {
+        // A window that failed a moment ago most likely fails again, after seconds of trying: it is
+        // read control by control from the start.
+        let window = hwnd.0 as isize;
+        if live_only().contains(window, Instant::now()) {
             return read_tree_live(&automation, hwnd);
         }
         let root = match automation.ElementFromHandleBuildCache(hwnd, &request) {
-            Ok(root) => root,
+            Ok(root) => {
+                live_only().forget(window);
+                root
+            }
             // Some apps (web views among them) send a tree UI Automation cannot read in one go
             // ("Malformed Cacheresponse"): it is read control by control instead.
             Err(e) => {
-                check_responding(hwnd.0 as isize)?;
+                check_responding(window)?;
+                let wait = live_only().add(window, Instant::now());
                 log::info!(
                     "the tree could not be read in one go ({e}); reading it control by control \
-                     from now on"
+                     for {} s",
+                    wait.as_secs()
                 );
-                let mut live_only = LIVE_ONLY.lock().unwrap();
-                if live_only.len() >= LIVE_ONLY_MAX {
-                    live_only.remove(0);
-                }
-                live_only.push(hwnd.0 as isize);
-                drop(live_only);
                 return read_tree_live(&automation, hwnd);
             }
         };
@@ -641,9 +641,60 @@ unsafe fn read_tree(hwnd: HWND) -> Result<Vec<RawElement>> {
     }
 }
 
-/// The windows whose tree cannot be read in one go, newest last.
-static LIVE_ONLY: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+/// The windows whose tree could not be read in one go.
+static LIVE_ONLY: Mutex<LiveOnly> = Mutex::new(LiveOnly(Vec::new()));
+
+fn live_only() -> std::sync::MutexGuard<'static, LiveOnly> {
+    LIVE_ONLY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Windows read control by control for a while, newest last. One error may be a passing one (the
+/// app was starting, or busy), so the fast way is tried again: after `RETRY_FIRST`, and after
+/// twice as long each time it fails, up to `RETRY_LONGEST`, since each try costs seconds.
+struct LiveOnly(Vec<Failed>);
+
+struct Failed {
+    window: isize,
+    at: Instant,
+    /// How long until the fast way is tried again.
+    wait: Duration,
+}
+
 const LIVE_ONLY_MAX: usize = 32;
+const RETRY_FIRST: Duration = Duration::from_secs(30);
+const RETRY_LONGEST: Duration = Duration::from_secs(600);
+
+impl LiveOnly {
+    /// Whether a window is to be read control by control now.
+    fn contains(&self, window: isize, now: Instant) -> bool {
+        self.0
+            .iter()
+            .any(|f| f.window == window && now.duration_since(f.at) < f.wait)
+    }
+
+    /// The fast way failed: returns how long it is not tried again.
+    fn add(&mut self, window: isize, now: Instant) -> Duration {
+        let before = self.0.iter().position(|f| f.window == window);
+        let wait = match before.map(|i| self.0.remove(i)) {
+            Some(failed) => (failed.wait * 2).min(RETRY_LONGEST),
+            None => RETRY_FIRST,
+        };
+        if self.0.len() >= LIVE_ONLY_MAX {
+            self.0.remove(0);
+        }
+        self.0.push(Failed {
+            window,
+            at: now,
+            wait,
+        });
+        wait
+    }
+
+    /// The fast way worked.
+    fn forget(&mut self, window: isize) {
+        self.0.retain(|f| f.window != window);
+    }
+}
 
 /// What was read of a text field: its text, and whether it holds more than that (`RawElement`).
 type FieldText = (String, bool);
@@ -1192,6 +1243,41 @@ mod tests {
             },
             offscreen: false,
         }
+    }
+
+    #[test]
+    fn a_window_that_failed_once_is_read_the_fast_way_again_later() {
+        let mut slow = LiveOnly(Vec::new());
+        let start = Instant::now();
+        let after = |s: u64| start + Duration::from_secs(s);
+        assert!(!slow.contains(7, start));
+        assert_eq!(slow.add(7, start), RETRY_FIRST);
+        assert!(slow.contains(7, after(29)));
+        assert!(!slow.contains(8, after(29)), "another window");
+        assert!(!slow.contains(7, after(30)), "tried again");
+        // It fails again: longer, and never longer than the limit.
+        assert_eq!(slow.add(7, after(30)), RETRY_FIRST * 2);
+        assert!(slow.contains(7, after(80)));
+        assert!(!slow.contains(7, after(90)));
+        for _ in 0..10 {
+            assert!(slow.add(7, after(90)) <= RETRY_LONGEST);
+        }
+        assert_eq!(slow.add(7, after(90)), RETRY_LONGEST);
+        // It works: nothing is left of it.
+        slow.forget(7);
+        assert!(!slow.contains(7, after(90)));
+        assert_eq!(slow.add(7, after(90)), RETRY_FIRST);
+    }
+
+    #[test]
+    fn only_the_last_windows_that_failed_are_kept() {
+        let mut slow = LiveOnly(Vec::new());
+        let now = Instant::now();
+        for window in 0..100 {
+            slow.add(window, now);
+        }
+        assert_eq!(slow.0.len(), LIVE_ONLY_MAX);
+        assert!(slow.contains(99, now) && !slow.contains(0, now));
     }
 
     #[test]

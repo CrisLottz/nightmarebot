@@ -82,12 +82,12 @@ pub fn find(window: isize, element: &UiElement) -> Result<IUIAutomationElement> 
             UIA_ControlTypePropertyId,
             &VARIANT::from(control_type_id(element.kind)),
         )?;
-        let condition = if element.name.is_empty() {
+        let condition = if element.whole_name().is_empty() {
             kind
         } else {
             let name = automation.CreatePropertyCondition(
                 UIA_NamePropertyId,
-                &VARIANT::from(BSTR::from(element.name.as_str())),
+                &VARIANT::from(BSTR::from(element.whole_name())),
             )?;
             automation.CreateAndCondition(&kind, &name)?
         };

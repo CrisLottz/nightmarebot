@@ -101,6 +101,9 @@ pub struct GuestWindow {
 pub struct GuestElement {
     pub id: usize,
     pub name: String,
+    /// The whole name, when `name` is not it (see `UiElement`). Not sent by older agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_name: Option<String>,
     pub kind: String,
     pub rect: Rect,
 }
@@ -830,6 +833,7 @@ pub fn snapshot(window: &ForegroundWindow, vm: &Vm, max: usize) -> Result<UiSnap
         .map(|e| UiElement {
             id: e.id,
             name: e.name,
+            full_name: e.full_name,
             kind: uia::kind_name(uia::control_type_id(&e.kind)),
             rect: vm.map.to_host(e.rect),
         })
@@ -877,7 +881,7 @@ pub fn use_element(
     let Reply::Done { used } = vm.link.ask(&Request::Use {
         window: window.hwnd as i64,
         kind: element.kind.to_string(),
-        name: element.name.clone(),
+        name: element.whole_name().to_string(),
         rect: vm.map.to_guest(element.rect),
         text: text.map(str::to_string),
     })?
@@ -957,7 +961,10 @@ pub fn scroll(
 ) -> Result<String> {
     let Reply::Done { used } = vm.link.ask(&Request::Scroll {
         window: window.hwnd as i64,
-        control: element.map(|e| (e.kind.to_string(), e.name.clone(), vm.map.to_guest(e.rect))),
+        control: element.map(|e| {
+            let name = e.whole_name().to_string();
+            (e.kind.to_string(), name, vm.map.to_guest(e.rect))
+        }),
         down,
     })?
     else {
@@ -1135,6 +1142,7 @@ pub fn handle(request: Request) -> Result<Reply> {
                     .map(|e| GuestElement {
                         id: e.id,
                         name: e.name,
+                        full_name: e.full_name,
                         kind: e.kind.to_string(),
                         rect: e.rect,
                     })
@@ -1159,6 +1167,7 @@ pub fn handle(request: Request) -> Result<Reply> {
             let element = UiElement {
                 id: 0,
                 name,
+                full_name: None,
                 kind: uia::kind_name(uia::control_type_id(&kind)),
                 rect,
             };
@@ -1241,6 +1250,7 @@ pub fn handle(request: Request) -> Result<Reply> {
                     &UiElement {
                         id: 0,
                         name,
+                        full_name: None,
                         kind: uia::kind_name(uia::control_type_id(&kind)),
                         rect,
                     },
@@ -1327,6 +1337,15 @@ mod tests {
         assert!(matches!(back, Request::Use { window: 42, .. }));
         let reply: Reply = serde_json::from_str(r#"{"reply":"failed","why":"no"}"#).unwrap();
         assert!(matches!(reply, Reply::Failed { .. }));
+    }
+
+    #[test]
+    fn an_element_of_an_older_agent_is_read() {
+        let old = r#"{"id":1,"name":"Seven","kind":"button","rect":{"left":0,"top":0,"right":1,"bottom":1}}"#;
+        let element: GuestElement = serde_json::from_str(old).unwrap();
+        assert_eq!(element.full_name, None);
+        // And what an older Wayfinder reads has nothing new in it, unless a name was cut.
+        assert_eq!(serde_json::to_string(&element).unwrap(), old);
     }
 
     #[test]

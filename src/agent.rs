@@ -575,9 +575,13 @@ fn steps_until_the_end(
         }
         // A drag cannot be left to a click: one that could delete or send is not done at all.
         if let Planned::Drag { from, to } = &planned
-            && (is_risky_drag(&from.name) || is_risky_drag(&to.name))
+            && (is_risky_drag(what_it_does(from)) || is_risky_drag(what_it_does(to)))
         {
-            let what = if is_risky_drag(&to.name) { to } else { from };
+            let what = if is_risky_drag(what_it_does(to)) {
+                to
+            } else {
+                from
+            };
             info!("risky drag refused: {line}");
             return Ok(Ending::Stopped(
                 say.drag_risky.replace("{name}", &what.name),
@@ -1351,13 +1355,25 @@ fn as_listed(text: &str) -> Option<(Option<&str>, &str)> {
     Some(((!kind.is_empty()).then_some(kind), name))
 }
 
+/// The part of a control's name to look for risky words in: all of it, also what the list cuts.
+/// In a row of a list the rest of a long name is not what a click does but what the row holds (a
+/// mail and its first lines), where "ok" and "si" are everywhere: what is listed is enough there.
+fn what_it_does(element: &UiElement) -> &str {
+    match element.kind {
+        "listitem" | "treeitem" | "row" | "text" => &element.name,
+        _ => element.whole_name(),
+    }
+}
+
 /// Whether a step is left to the user, and what confirms it: a click on the control, or the key.
 #[allow(clippy::type_complexity)]
 fn risky(planned: &Planned, typed_into: Option<&UiElement>) -> Option<(Option<Rect>, Option<u16>)> {
     match planned {
         Planned::Use {
             action, element, ..
-        } if action == "click" && is_risky_name(&element.name) => Some((Some(element.rect), None)),
+        } if action == "click" && is_risky_name(what_it_does(element)) => {
+            Some((Some(element.rect), None))
+        }
         Planned::ClickAt { label, within, .. } if is_risky_label(label) => {
             Some((Some(*within), None))
         }
@@ -1534,7 +1550,7 @@ fn is_send(planned: &Planned) -> bool {
     match planned {
         Planned::Use {
             action, element, ..
-        } if action == "click" => sends(&element.name),
+        } if action == "click" => sends(what_it_does(element)),
         Planned::ClickAt { label, .. } => sends(label),
         Planned::Press { shortcut, .. } => shortcut.key == VK_RETURN,
         _ => false,
@@ -2337,6 +2353,7 @@ mod tests {
         let element = |name: &str, top: i32, h: i32| UiElement {
             id: 1,
             name: name.into(),
+            full_name: None,
             kind: "menu item",
             rect: Rect {
                 left: 10,
@@ -2475,6 +2492,7 @@ mod tests {
         UiElement {
             id,
             name: name.into(),
+            full_name: None,
             kind,
             rect: Rect {
                 left: 0,
@@ -2564,6 +2582,29 @@ mod tests {
         ] {
             assert!(!is_risky_name(name), "{name}");
         }
+    }
+
+    #[test]
+    fn a_risky_word_past_the_cut_still_waits() {
+        let long = |kind, end: &str| {
+            let whole = format!("Something with a long name {}{end}", "and more ".repeat(10));
+            let mut e = element(1, kind, "Something with a long name and more and…");
+            e.full_name = Some(whole);
+            e
+        };
+        let click = |list: &[UiElement]| {
+            let mut step = step("click", None, "");
+            step.name = Some(crate::brain::step_name(&list[0]));
+            plan(&step, list, &[]).unwrap()
+        };
+        let remove = click(&[long("button", "and delete it")]);
+        assert!(risky(&remove, None).is_some() && !is_send(&remove));
+        // What the user reads stays short.
+        assert!(remove.line().ends_with("and more and…\""));
+        assert!(is_send(&click(&[long("button", "send")])));
+        assert!(risky(&click(&[long("button", "")]), None).is_none());
+        // A mail is opened, whatever its text says.
+        assert!(risky(&click(&[long("listitem", "ok, si, delete it")]), None).is_none());
     }
 
     #[test]

@@ -385,6 +385,7 @@ mod tests {
         UiElement {
             id: 1,
             name: name.into(),
+            full_name: None,
             kind,
             rect: Rect::default(),
         }

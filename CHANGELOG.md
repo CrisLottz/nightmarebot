@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- Buttons, links and list rows with long names can be used: they are looked up by their whole name, and the whole name is checked for words such as "delete" (#157, closes #100).
 - A browser tab that goes to a blocked or private page is no longer read: the title is checked again before and after every look at a window, inside a VM too (#156, closes #94).
 - Keys are never typed into a password field either, and a message of several lines is typed whole instead of being sent at its first line (#155, closes #93).
 - Adding a line to a long note no longer erases the rest: new text goes at the end, and a field is only replaced when the model was shown everything it holds, inside a VM too (#154, closes #92).

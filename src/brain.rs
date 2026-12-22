@@ -1150,6 +1150,7 @@ mod tests {
             elements: vec![crate::uia::UiElement {
                 id: 1,
                 name: text.into(),
+                full_name: None,
                 kind: "text",
                 rect: crate::uia::Rect {
                     left: 0,
@@ -1199,12 +1200,14 @@ mod tests {
                 UiElement {
                     id: 1,
                     name: "Settings".into(),
+                    full_name: None,
                     kind: "button",
                     rect: Rect::default(),
                 },
                 UiElement {
                     id: 2,
                     name: String::new(),
+                    full_name: None,
                     kind: "edit",
                     rect: Rect::default(),
                 },
@@ -1250,6 +1253,7 @@ mod tests {
                 .map(|id| UiElement {
                     id,
                     name: format!("Note {id}"),
+                    full_name: None,
                     kind: "document",
                     rect: Rect::default(),
                 })

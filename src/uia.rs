@@ -114,9 +114,19 @@ impl ForegroundWindow {
 pub struct UiElement {
     /// Number shown to the model; the model answers with it.
     pub id: usize,
+    /// Its name on one line, cut when it is long: what the model and the user are shown.
     pub name: String,
+    /// The name exactly as the app gives it, when `name` is not (cut, or put on one line).
+    pub full_name: Option<String>,
     pub kind: &'static str,
     pub rect: Rect,
+}
+
+impl UiElement {
+    /// The whole name, as the app gives it: the one to find the control by.
+    pub fn whole_name(&self) -> &str {
+        self.full_name.as_deref().unwrap_or(&self.name)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -397,7 +407,7 @@ pub fn snapshot(mut window: ForegroundWindow, max_elements: usize) -> Result<UiS
         let Some(e) = elements.iter().find(|e| {
             e.rect == text.rect
                 && e.kind == kind_name(text.control_type)
-                && e.name == shorten(text.name.trim(), 80)
+                && e.whole_name() == text.name
         }) else {
             continue;
         };
@@ -785,6 +795,7 @@ pub fn focused_element() -> Option<UiElement> {
         Some(UiElement {
             id: 0,
             name,
+            full_name: None,
             kind,
             rect,
         })
@@ -960,15 +971,23 @@ pub fn select_elements(
         .zip(keep)
         .filter(|(_, k)| *k)
         .enumerate()
-        .map(|(i, (e, _))| UiElement {
-            id: i + 1,
-            name: shorten(e.name.trim(), 80),
-            kind: kind_name(e.control_type),
-            rect: e.rect,
+        .map(|(i, (e, _))| {
+            let name = shorten(&e.name, NAME_CHARS);
+            UiElement {
+                id: i + 1,
+                full_name: (name != e.name).then_some(e.name),
+                name,
+                kind: kind_name(e.control_type),
+                rect: e.rect,
+            }
         })
         .collect()
 }
 
+/// The most of a control's name that goes in a list.
+const NAME_CHARS: usize = 80;
+
+/// A text on one line, with "…" when it is cut.
 fn shorten(text: &str, max_chars: usize) -> String {
     let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.chars().count() <= max_chars {
@@ -1183,6 +1202,32 @@ mod tests {
     }
 
     #[test]
+    fn a_control_keeps_the_whole_name_it_is_found_by() {
+        let long = format!(
+            "Move the selected items {}and delete them",
+            "again ".repeat(15)
+        );
+        let elements = select_elements(
+            vec![
+                raw("Save", 50000, (0, 0, 80, 20)),
+                raw(&long, 50000, (0, 30, 80, 50)),
+                raw(" Two\nlines ", 50000, (0, 60, 80, 80)),
+            ],
+            &WINDOW,
+            "",
+            10,
+        );
+        // Shown short, and as it is for Windows, which looks controls up by their exact name.
+        assert_eq!(elements[0].full_name, None);
+        assert_eq!(elements[0].whole_name(), "Save");
+        assert_eq!(elements[1].name.chars().count(), NAME_CHARS);
+        assert!(elements[1].name.ends_with('…'));
+        assert_eq!(elements[1].whole_name(), long);
+        assert_eq!(elements[2].name, "Two lines");
+        assert_eq!(elements[2].whole_name(), " Two\nlines ");
+    }
+
+    #[test]
     fn the_prompt_uses_thousandths_of_the_window() {
         let snapshot = UiSnapshot {
             values: Vec::new(),
@@ -1203,6 +1248,7 @@ mod tests {
             elements: vec![UiElement {
                 id: 1,
                 name: "Settings".into(),
+                full_name: None,
                 kind: "button",
                 rect: Rect {
                     left: 1000,

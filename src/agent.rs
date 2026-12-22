@@ -35,6 +35,7 @@ use crate::apps;
 use crate::brain::{Brain, Language, Step};
 use crate::config::Pace;
 use crate::intent;
+use crate::lessons::TYPED_KEYS;
 use crate::overlay::{Mark, Overlay, Status};
 use crate::screen::{self, Blocked, OffLimits};
 use crate::strings::Strings;
@@ -175,6 +176,9 @@ pub struct DoneStep {
 pub struct Report {
     pub ending: Ending,
     pub steps: Vec<DoneStep>,
+    /// The windows it looked at, with each title they had: a task may go through a private one,
+    /// and then nothing of it is learned.
+    pub windows: Vec<ForegroundWindow>,
     pub took: Duration,
 }
 
@@ -190,12 +194,24 @@ pub fn run(
 ) -> Result<Report> {
     let started = Instant::now();
     let mut steps = Vec::new();
+    let mut windows = Vec::new();
     gate.watch(true);
-    let ending = steps_until_the_end(brain, task, flags, gate, overlay, say, blocked, &mut steps);
+    let ending = steps_until_the_end(
+        brain,
+        task,
+        flags,
+        gate,
+        overlay,
+        say,
+        blocked,
+        &mut steps,
+        &mut windows,
+    );
     gate.watch(false);
     Ok(Report {
         ending: ending?,
         steps,
+        windows,
         took: started.elapsed(),
     })
 }
@@ -210,6 +226,7 @@ fn steps_until_the_end(
     say: &Strings,
     blocked: Blocked,
     steps: &mut Vec<DoneStep>,
+    windows: &mut Vec<ForegroundWindow>,
 ) -> Result<Ending> {
     let show = |status: Status, text: &str, anchor: Option<Rect>| {
         if let Some(o) = overlay {
@@ -383,6 +400,12 @@ fn steps_until_the_end(
                     "only opening, switching and keys can work in it"
                 }
             );
+        }
+        if !windows
+            .iter()
+            .any(|w| w.hwnd == window.hwnd && w.title == window.title)
+        {
+            windows.push(window.clone());
         }
         let view = View::of(&snapshot, picture.as_deref());
         if let Some(before) = shown_before.take() {
@@ -2498,7 +2521,7 @@ pub fn useful_path(steps: &[DoneStep]) -> Vec<String> {
             path.push(step);
         }
     }
-    // Typed text is left out: next time the text is likely different.
+    // Typed text is left out: next time it is likely different, and it is the user's own.
     path.into_iter()
         .map(|s| match s.action.as_str() {
             "press" => format!("press {}", s.name),
@@ -2507,6 +2530,8 @@ pub fn useful_path(steps: &[DoneStep]) -> Vec<String> {
             "scroll" => format!("scroll {}", s.name),
             "type" => format!("type into {} \"{}\"", s.kind, s.name),
             "add" => format!("add at the end of {} \"{}\"", s.kind, s.name),
+            "keys" => TYPED_KEYS.into(),
+            "drag" => format!("drag {} \"{}\"", s.kind, s.name),
             _ => format!("click {} \"{}\"", s.kind, s.name),
         })
         .collect()
@@ -3578,6 +3603,37 @@ mod tests {
         assert_eq!(
             useful_path(&[done("click", "File"), escape, done("click", "Edit")]),
             vec!["click button \"Edit\""]
+        );
+    }
+
+    #[test]
+    fn a_path_keeps_no_typed_text_and_a_drag_is_a_drag() {
+        let list = [
+            element(1, "edit", "Search"),
+            element(2, "listitem", "report.txt"),
+            element(3, "treeitem", "Archive"),
+        ];
+        let keys = plan(&step("keys", None, "my secret"), &list, &[]).unwrap();
+        let mut drag = step("drag", None, "Archive");
+        drag.name = Some("report.txt".into());
+        let drag = plan(&drag, &list, &[]).unwrap();
+        let typed = Planned::Use {
+            action: "type".into(),
+            element: list[0].clone(),
+            text: "my secret".into(),
+        };
+        let steps = [
+            typed.into_done(false),
+            keys.into_done(true),
+            drag.into_done(false),
+        ];
+        assert_eq!(
+            useful_path(&steps),
+            [
+                "type into edit \"Search\"",
+                TYPED_KEYS,
+                "drag listitem \"report.txt\""
+            ]
         );
     }
 

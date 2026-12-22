@@ -233,9 +233,7 @@ fn run(raw: Vec<String>) -> Result<()> {
         }
         "forget" => {
             let path = Lessons::path()?;
-            if path.exists() {
-                std::fs::remove_file(&path)?;
-            }
+            Lessons::forget(&path)?;
             println!("Forgot everything it learned ({}).", path.display());
             Ok(())
         }

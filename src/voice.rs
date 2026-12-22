@@ -1387,7 +1387,10 @@ impl Assistant {
             Ending::Stopped(why) => self.show_and_say(Status::Error, why, why, anchor, lang),
             Ending::Cancelled | Ending::Replaced(_) => self.hide(),
         }
-        if matches!(ending, Ending::Done(_)) && self.config.learn {
+        // Nothing is learned from a private window, nor from a task that went through one: the
+        // lesson would come back in the prompt of another task.
+        let private = private || report.windows.iter().any(|w| self.is_private(w));
+        if matches!(ending, Ending::Done(_)) && self.config.learn && !private {
             let path = agent::useful_path(&report.steps);
             if !path.is_empty() {
                 let lesson = self
@@ -1397,7 +1400,7 @@ impl Assistant {
                 if let Err(e) = self.lessons.save() {
                     log::warn!("could not save the lessons: {e:#}");
                 }
-                if !private && lesson.hits == 1 {
+                if lesson.hits == 1 {
                     self.journal.learned(format!(
                         "{} · «{}» → {}",
                         app_name(&app),
@@ -1580,8 +1583,14 @@ impl Assistant {
         }
         let r = last.element.rect;
         let on_target = x >= r.left - 4 && x <= r.right + 4 && y >= r.top - 4 && y <= r.bottom + 4;
-        let (name, kind, reply, label, how) = if on_target {
+        if on_target {
             self.journal.clicked();
+        }
+        // Nothing is learned from a private window.
+        if last.private {
+            return;
+        }
+        let (name, kind, reply, label, how) = if on_target {
             let how = if last.corrected {
                 How::Corrected
             } else {
@@ -1633,7 +1642,7 @@ impl Assistant {
         }
         // The digest lists what became an answer from memory.
         let newly_certain = lesson.how == How::Corrected || lesson.hits == 2;
-        if newly_certain && !last.private {
+        if newly_certain {
             let ui = strings::interface(&self.config.ui_language);
             let why = match lesson.how {
                 How::Clicked | How::Done => ui.how_clicked,

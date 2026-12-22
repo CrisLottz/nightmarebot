@@ -975,6 +975,19 @@ fn pick(manager: &Manager, player: Option<&Player>) -> Result<Option<Session>> {
     Ok(sessions.into_iter().next())
 }
 
+/// Whether any app plays media now (what Windows' media flyout shows as playing).
+pub fn anything_playing() -> bool {
+    let Ok(manager) = Manager::RequestAsync().and_then(|r| r.join()) else {
+        return false;
+    };
+    let Ok(list) = manager.GetSessions() else {
+        return false;
+    };
+    (0..list.Size().unwrap_or(0))
+        .filter_map(|i| list.GetAt(i).ok())
+        .any(|s| is_playing(&s))
+}
+
 fn is_playing(session: &Session) -> bool {
     session
         .GetPlaybackInfo()

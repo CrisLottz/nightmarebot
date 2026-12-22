@@ -51,6 +51,7 @@ pub fn snapshot(config_path: &Path) -> Result<Value> {
         "templates": template_names(),
         "voices": voices,
         "microphones": crate::audio::microphones().unwrap_or_default(),
+        "handsFree": crate::audio::is_hands_free(&config.microphone),
         "autostart": crate::autostart::is_enabled(),
         "apiKey": crate::claude::stored_key().is_some(),
         "lang": lang,

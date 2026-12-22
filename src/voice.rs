@@ -1811,6 +1811,11 @@ impl Assistant {
                 (Source::Mic(Box::new(recorder)), rate, None)
             }
         };
+        if let Source::Mic(recorder) = &mut source
+            && audio::is_hands_free(&self.config.microphone)
+        {
+            ready_tone(recorder, flags);
+        }
         let woken = tap.0.is_some();
         let mut vad = Vad::new(rate, END_SILENCE).with_floor(floor);
         let mut recorded = Vec::with_capacity(rate as usize * 8);
@@ -1915,6 +1920,25 @@ impl Assistant {
 
 /// The sound after a heard name, when a name started this request. Given back to the listener
 /// when the request ends, however it ends.
+/// A Bluetooth headset's microphone just opened: the headset takes about a second to switch to
+/// its hands-free mode, and what is said meanwhile is lost. Waits for the microphone's first
+/// sound (and that second at least), drops what came before, then plays the turn tone: speak now.
+fn ready_tone(recorder: &mut Recorder, flags: &Flags) {
+    const SWITCH: Duration = Duration::from_millis(1000);
+    const LIMIT: Duration = Duration::from_secs(4);
+    let started = Instant::now();
+    let mut heard = false;
+    while started.elapsed() < LIMIT && !flags.cancelled() {
+        std::thread::sleep(Duration::from_millis(40));
+        heard |= !recorder.drain().is_empty();
+        if heard && started.elapsed() >= SWITCH {
+            break;
+        }
+    }
+    tts::play_and_wait(&tts::turn_tone());
+    recorder.drain();
+}
+
 struct TapGuard(Option<Tapped>);
 
 struct Tapped {

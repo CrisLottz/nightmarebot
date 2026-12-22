@@ -393,7 +393,7 @@ fn start_apps(fresh: bool) -> Result<Vec<StartApp>> {
     Ok(apps)
 }
 
-fn launch(program: &str, arguments: Option<&str>) -> Result<()> {
+pub(crate) fn launch(program: &str, arguments: Option<&str>) -> Result<()> {
     unsafe {
         // The new window may come to the front although Wayfinder is not in front itself.
         let _ = AllowSetForegroundWindow(ASFW_ANY);

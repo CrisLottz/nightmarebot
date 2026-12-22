@@ -30,6 +30,7 @@ use crate::conversation::{self, Conversation, Kind};
 use crate::intent;
 use crate::journal::{self, Ended, Entry, Journal};
 use crate::lessons::{self, How, Lessons};
+use crate::media;
 use crate::overlay::{Mark, Overlay, Status};
 use crate::preferences;
 use crate::servers::Servers;
@@ -80,6 +81,8 @@ pub const PREFERENCES: &str = "preferences";
 pub const TOUR: &str = "tour";
 /// The `place` of a request that cleared the drawings.
 pub const CLEARED: &str = "cleared";
+/// The `place` of a media request ("skip that song"), done without the model.
+pub const MEDIA: &str = "media";
 
 /// Set from other threads while a request runs.
 #[derive(Default)]
@@ -372,7 +375,9 @@ impl Assistant {
     /// Keeps an answered request in the conversation, for a follow-up.
     fn remember(&mut self, result: &Result<Outcome>, app: &str, private: bool) {
         let (request, reply, kind) = match result {
-            Ok(Outcome::Answered { place, .. }) if place == PREFERENCES || place == CLEARED => {
+            Ok(Outcome::Answered { place, .. })
+                if place == PREFERENCES || place == CLEARED || place == MEDIA =>
+            {
                 return;
             }
             Ok(Outcome::Answered {
@@ -420,6 +425,11 @@ impl Assistant {
     ) -> Result<Outcome> {
         tts::stop();
         let anchor = Some(window.rect);
+        // A media request needs neither the window nor the models.
+        let lang = State::load().language(&self.config.ui_language);
+        if let Some(done) = self.media(request, lang, anchor) {
+            return self.finish(Ok(done), flags, anchor);
+        }
         let result = match self.see(window) {
             Ok(window) if self.blocked(&window) => Ok(Outcome::Blocked),
             Ok(window) => {
@@ -502,7 +512,9 @@ impl Assistant {
         let (ended, request, target, took, correction) = match result {
             Ok(Outcome::Blocked) => return,
             // What the user asked to keep in mind is in its own file, not in the session log.
-            Ok(Outcome::Answered { place, .. }) if place == PREFERENCES || place == CLEARED => {
+            Ok(Outcome::Answered { place, .. })
+                if place == PREFERENCES || place == CLEARED || place == MEDIA =>
+            {
                 return;
             }
             Ok(Outcome::Answered {
@@ -670,6 +682,10 @@ impl Assistant {
         if intent::wants_clear(&text) {
             return Ok(self.clear(&text, lang));
         }
+        // "Skip that song", "pausa la música", "volume 30%": at once, without the model.
+        if let Some(done) = self.media(&text, lang, anchor) {
+            return Ok(done);
+        }
 
         // "¿Puedes ver mis dos pantallas?" reads like a request ("puedes…") but asks about the
         // screen: it is answered from pictures of every monitor, not done as a task.
@@ -780,6 +796,43 @@ impl Assistant {
             label: String::new(),
             place: PREFERENCES.into(),
             took: Duration::ZERO,
+            from_memory: false,
+            correction: false,
+        })
+    }
+
+    /// A media request ("skip that song", "pausa la música", "set volume to 30%"), done at once
+    /// through Windows' media sessions and the mixer, without the model. `None`: it is not one,
+    /// or there is nothing to do it on, and the request goes on as before.
+    fn media(&mut self, text: &str, lang: Language, anchor: Option<Rect>) -> Option<Outcome> {
+        let request = media::parse(text)?;
+        let started = Instant::now();
+        let say = strings::for_language(lang);
+        let reply = match media::run(&request, &self.config.media.default_app, say) {
+            Ok(Some(reply)) => reply,
+            Ok(None) => {
+                info!("media: nothing to do it on, so the model takes it");
+                return None;
+            }
+            Err(e) => {
+                warn!("media: {e:#}; the model takes it");
+                return None;
+            }
+        };
+        // Only an answer to a question is said: the rest is shown, not spoken over the music.
+        if reply.speak {
+            self.show_and_say(Status::Answer, &reply.text, &reply.text, anchor, lang);
+        } else {
+            self.show(Status::Answer, &reply.text, anchor);
+        }
+        Some(Outcome::Answered {
+            request: text.to_string(),
+            language: lang,
+            target: None,
+            reply: reply.text,
+            label: String::new(),
+            place: MEDIA.into(),
+            took: started.elapsed(),
             from_memory: false,
             correction: false,
         })

@@ -351,7 +351,7 @@ fn hosted_app(frame: HWND, frame_pid: u32) -> Option<String> {
         .flatten()
 }
 
-fn process_name(pid: u32) -> Result<String> {
+pub(crate) fn process_name(pid: u32) -> Result<String> {
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?;
         let mut buf = [0u16; 1024];

@@ -27,6 +27,7 @@ use crate::claude::Claude;
 use crate::clock::Stamp;
 use crate::config::{Config, ModelChoice, State};
 use crate::conversation::{self, Conversation, Kind};
+use crate::endpoint::Endpoint;
 use crate::intent;
 use crate::journal::{self, Ended, Entry, Journal};
 use crate::lessons::{self, How, Lessons};
@@ -240,6 +241,8 @@ pub struct Assistant {
     speaker: tts::Speaker,
     /// The Claude client, made on the first request to a Claude model.
     claude: Option<Arc<Claude>>,
+    /// The endpoint's client, made on its first request: it remembers what the endpoint refused.
+    endpoint: Option<Arc<Endpoint>>,
 }
 
 /// The model picked in the tray menu, or the first one.
@@ -274,6 +277,7 @@ impl Assistant {
             vms: None,
             overlay,
             claude: None,
+            endpoint: None,
             last: None,
             heard: None,
             conversation: Conversation::default(),
@@ -292,13 +296,14 @@ impl Assistant {
         let model = chosen_model(&config);
         if model != self.model {
             info!("model: {}", model.name);
-            if model.is_claude() {
+            if !model.runs_here() {
                 // Its VRAM stays free until a private window needs the local model.
                 self.servers.llama.stop();
             }
         }
         if model != self.model || config.claude != self.config.claude {
             self.claude = None;
+            self.endpoint = None;
         }
         self.servers
             .reconfigure(&config, &local_for(&config, &model));
@@ -804,15 +809,16 @@ impl Assistant {
 
     /// Waits for the local model when it is the one answering and still loading, showing so.
     /// `None` when cancelled meanwhile; otherwise how long it waited.
+    /// Waits for Wayfinder's own model server when `runs_here` (the brain asks it).
     fn wait_for_local(
         &mut self,
-        local: bool,
+        runs_here: bool,
         loading: &str,
         thinking: &str,
         anchor: Option<Rect>,
         flags: &Flags,
     ) -> Result<Option<Duration>> {
-        if !local || self.servers.llama.is_ready() {
+        if !runs_here || self.servers.llama.is_ready() {
             return Ok(Some(Duration::ZERO));
         }
         let since = Instant::now();
@@ -846,7 +852,9 @@ impl Assistant {
         let private = self.is_private(&window);
         let (brain, local) = self.brain_for(private)?;
         let loading = format!("{}: {request}", say.loading);
-        let Some(waited) = self.wait_for_local(local, &loading, &thinking, anchor, flags)? else {
+        let Some(waited) =
+            self.wait_for_local(brain.runs_here(), &loading, &thinking, anchor, flags)?
+        else {
             return Ok(Outcome::Cancelled);
         };
         let mut notes = preferences::notes(&preferences::load());
@@ -966,7 +974,9 @@ impl Assistant {
             open.iter().filter(|(_, hidden)| *hidden).count()
         );
         let loading = format!("{}: {request}", say.loading);
-        let Some(waited) = self.wait_for_local(local, &loading, &thinking, anchor, flags)? else {
+        let Some(waited) =
+            self.wait_for_local(brain.runs_here(), &loading, &thinking, anchor, flags)?
+        else {
             return Ok(Outcome::Cancelled);
         };
         let mut notes = preferences::notes(&preferences::load());
@@ -1022,8 +1032,10 @@ impl Assistant {
         let private = self.is_private(&window);
         let (brain, local) = self.brain_for(private)?;
         let snapshot = screen::snapshot(&window, WORDS_ELEMENTS)?;
-        // Some windows draw nothing a capture can see (they come out black): the text alone then.
+        // Some windows draw nothing a capture can see (they come out black), and a text-only
+        // model reads none: the text alone then.
         let png = match screen::picture(&window, self.config.screenshot_max_side) {
+            Ok(_) if !brain.reads_pictures() => None,
             Ok(png) => Some(png),
             Err(e) => {
                 info!("no picture of the window for the answer: {e:#}");
@@ -1031,7 +1043,9 @@ impl Assistant {
             }
         };
         let loading = format!("{}: {request}", say.loading);
-        let Some(waited) = self.wait_for_local(local, &loading, &thinking, anchor, flags)? else {
+        let Some(waited) =
+            self.wait_for_local(brain.runs_here(), &loading, &thinking, anchor, flags)?
+        else {
             return Ok(Outcome::Cancelled);
         };
         let mut notes = preferences::notes(&preferences::load());
@@ -1096,7 +1110,7 @@ impl Assistant {
         });
         let private = self.is_private(&window);
         let (brain, local) = self.brain_for(private)?;
-        if local && !self.servers.llama.is_ready() {
+        if brain.runs_here() && !self.servers.llama.is_ready() {
             self.show(Status::Loading, &format!("{}: {task}", say.loading), anchor);
             if !self.servers.llama.wait_ready(&flags.cancel)? {
                 return Ok(Outcome::Cancelled);
@@ -1340,8 +1354,9 @@ impl Assistant {
         // The model may still be loading: wait for it only if memory does not know the answer.
         let (llama, overlay) = (&mut self.servers.llama, self.overlay.as_ref());
         let mut waited = Duration::ZERO;
+        let runs_here = brain.runs_here();
         let mut wait_for_model = || -> Result<bool> {
-            if local && !llama.is_ready() {
+            if runs_here && !llama.is_ready() {
                 let since = Instant::now();
                 if let Some(o) = overlay {
                     o.status(Status::Loading, &loading, anchor);
@@ -1514,8 +1529,26 @@ impl Assistant {
     /// sees a private window, which the local model answers instead. The second value says
     /// whether that is the local model (whose server may still be loading).
     fn brain_for(&mut self, private: bool) -> Result<(Brain, bool)> {
-        if self.model.is_claude() {
-            if !private {
+        // An endpoint on this PC answers private windows too; one elsewhere does not.
+        if self.model.is_endpoint() && !(private && self.model.is_remote()) {
+            let endpoint = match &self.endpoint {
+                Some(endpoint) => endpoint.clone(),
+                None => {
+                    let endpoint = Arc::new(Endpoint::new(
+                        &self.model,
+                        self.config.claude.monthly_limit_usd,
+                    )?);
+                    self.endpoint = Some(endpoint.clone());
+                    endpoint
+                }
+            };
+            return Ok((
+                Brain::endpoint(endpoint, &self.config.name),
+                !self.model.is_remote(),
+            ));
+        }
+        if !self.model.runs_here() {
+            if self.model.is_claude() && !private {
                 let claude = match &self.claude {
                     Some(claude) => claude.clone(),
                     None => {
@@ -1560,6 +1593,7 @@ impl Assistant {
         self.servers
             .reconfigure(&self.config, &local_for(&self.config, &model));
         self.claude = None;
+        self.endpoint = None;
         self.model = model;
         Ok(())
     }
@@ -1597,8 +1631,8 @@ impl Assistant {
     /// Starts both servers without waiting for them; checks the paths first when they are not
     /// running yet.
     fn start_servers(&mut self) -> Result<()> {
-        // A Claude model needs no local model until a private window asks for one.
-        let local = !self.model.is_claude();
+        // A Claude model or an endpoint needs no local model until a private window asks for one.
+        let local = self.model.runs_here();
         if (local && !self.servers.llama.is_running()) || !self.servers.whisper.is_running() {
             self.config.check_paths(&self.model)?;
         }

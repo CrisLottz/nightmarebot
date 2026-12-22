@@ -18,6 +18,7 @@ pub mod claude;
 pub mod clock;
 pub mod config;
 pub mod conversation;
+pub mod endpoint;
 pub mod glass;
 pub mod guest;
 pub mod icon;

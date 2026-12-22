@@ -81,9 +81,21 @@ extra_args = []
 # [[models]]
 # name = "Claude Sonnet 5.5 (cloud)"
 # claude = "claude-sonnet-5-5"
+#
+# Any model behind an OpenAI-compatible endpoint, in the cloud (OpenAI, Gemini, OpenRouter,
+# Groq…) or on this PC (Ollama, LM Studio, vLLM): its address up to /v1 and its name there.
+# Save a cloud endpoint's key with `wayfinder-cli cloud key "<its name>"`. One on another
+# computer never sees private windows; its prices (US$ per million tokens, from the provider's
+# page) make its answers count toward the monthly limit below. `vision = false` for a model that
+# does not read pictures; `extra_body` for what else the provider takes, such as turning a
+# reasoning model's thinking off.
+# [[models]]
+# name = "Qwen3-VL 8B (Ollama)"
+# base_url = "http://localhost:11434/v1"
+# api_model = "qwen3-vl:8b"
 
-# What Claude may cost each month, counted by Wayfinder from the API's token counts; past it, it
-# stops asking Claude until the next month. A prepaid balance with auto-reload off is the hard limit.
+# What the paid models (Claude, and endpoints with prices) may cost each month, counted by
+# Wayfinder from the token counts they return; past it, it stops asking them until the next month. A prepaid balance with auto-reload off is the hard limit.
 # [claude]
 # monthly_limit_usd = 4.5
 

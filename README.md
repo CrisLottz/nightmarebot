@@ -151,7 +151,7 @@ Wayfinder is not tied to one model. List as many as you like under `[[models]]` 
 | --- | --- | --- |
 | **Local** | Any vision-language model that llama.cpp can run: a GGUF file and its `mmproj`. Holo3.1-4B, trained to use computers, is the default; a general model, Qwen3.5-4B, pointed as well from the accessibility list ([How well it points](#how-well-it-points)) | Free, on your GPU; nothing leaves your PC |
 | **Claude** | Any Claude model through the Anthropic API: Claude Haiku 5.5 for speed, Claude Sonnet 5.5 or Claude Opus 5.5 for long tasks and crowded windows | Paid per question, with a monthly limit; [private windows](#claude-optional-and-paid) never go to it |
-| **Other providers** | Not yet: OpenAI, Gemini, OpenRouter, Ollama and LM Studio endpoints are planned ([#66](https://github.com/CrisLottz/wayfinder/issues/66)) | |
+| **Any OpenAI-compatible endpoint** | In the cloud: OpenAI, Gemini's OpenAI endpoint, OpenRouter, Groq and the like. On your PC: Ollama, LM Studio, vLLM, a `llama-server` you start yourself ([Other providers](#other-providers)) | Cloud: paid per question, counted toward the same monthly limit when you give its price; private windows never go to it. On your PC (`localhost`): free and private |
 
 ```toml
 [[models]]                        # local: any vision model llama.cpp runs
@@ -162,10 +162,15 @@ mmproj = 'D:\Models\holo-3.1-4b\Holo-3.1-4B.mmproj-q8_0.gguf'
 [[models]]                        # Claude, through the Anthropic API
 name = "Claude Haiku 5.5 (cloud)"
 claude = "claude-haiku-5-5"
+
+[[models]]                        # any OpenAI-compatible endpoint: Ollama here
+name = "Qwen3-VL 8B (Ollama)"
+base_url = "http://localhost:11434/v1"
+api_model = "qwen3-vl:8b"
 ```
 
 - **Why a vision model.** Wayfinder reads a window's controls as text first, but answers in words and the screenshot path send a picture, so a local model is always started with its `mmproj`.
-- **Every answer parses.** Answers are forced into a JSON schema (llama.cpp's grammar, Claude's structured outputs), so even a small general model cannot return something Wayfinder cannot use. How *well* it does the job still depends on the model: `wayfinder-cli bench` measures yours on your own windows.
+- **Every answer parses.** Answers are forced into a JSON schema (llama.cpp's grammar, Claude's structured outputs, `response_format: json_schema` on an endpoint), so even a small general model cannot return something Wayfinder cannot use. An endpoint that does not take a schema is told it in words, and the JSON is read out of what it writes. How *well* it does the job still depends on the model: `wayfinder-cli bench` measures yours on your own windows.
 - **Bigger models.** One that does not fit in the GPU next to Whisper can keep part of its layers in RAM with `extra_args = ["-ngl", "24"]` in its entry: slower, but it runs. See [How fast a step is](#how-fast-a-step-is).
 - **A Claude model Wayfinder does not know** works too: give its price per million tokens with `input_price` and `output_price`, so the monthly limit can count it.
 
@@ -405,6 +410,27 @@ monthly_limit_usd = 4.5
 - **What it costs**: Wayfinder adds up each answer from the token counts the API returns, in `%LOCALAPPDATA%\wayfinder\claude_spend.json`, and stops asking Claude for the month at `monthly_limit_usd`. With Claude Haiku 5.5 (US$0.10 / US$0.50 per million tokens in and out) a question is about US$0.0005: a few dollars a month of daily use. A prepaid balance with auto-reload turned off is the limit that cannot be passed. `wayfinder-cli cloud status` shows the month so far; `wayfinder-cli cloud test` asks one short question.
 - **How**: the official [Anthropic Rust SDK](https://platform.claude.com/docs/en/cli-sdks-libraries/sdks/rust), the same prompts as the local model, and structured outputs for the JSON answer. The schema is the same on every step of a task, so the API compiles it once. Each model is asked not to think in the way it accepts: Claude Haiku 5.5 with thinking off, Claude Sonnet 5.5 with thinking only between tool calls (it refuses "off"), and Claude Opus 5.5, which cannot turn it off, at low effort.
 
+### Other providers
+
+Any model behind an OpenAI-compatible endpoint (`/v1/chat/completions`) is one more entry in the **Model** menu: give its address up to `/v1` and its name there.
+
+```toml
+[[models]]
+name = "My cloud model"
+base_url = "https://openrouter.ai/api/v1"   # or https://api.openai.com/v1, Gemini's, Groq's…
+api_model = "<the provider's name for it>"
+# input_price = …                           # US$ per million tokens, from the provider's page
+# output_price = …
+# vision = false                            # a model that does not read pictures
+# extra_body = { reasoning_effort = "minimal" }  # anything else the provider takes
+```
+
+- **The key** stays in the Windows Credential Manager, one per endpoint: `wayfinder-cli cloud key "My cloud model"`, then paste it (it is not shown). `WAYFINDER_API_KEY` works too. An endpoint on your PC needs none.
+- **Private windows**: an endpoint on another computer is treated like Claude, and never sees them; one on `localhost` answers them too, since nothing leaves your PC.
+- **What it costs**: with `input_price` and `output_price`, each answer is added up from the token counts the endpoint returns and counts toward `[claude] monthly_limit_usd`, the one limit for every paid model. Without them, Wayfinder cannot count what it spends: set your provider's own limit.
+- **What it must do**: read pictures, unless `vision = false`: then answers in words come from the window's text alone, and a window with no controls to read (the screenshot path) gets a clear "this model does not read pictures" instead. A reasoning model should be told not to think, or it can spend its whole answer thinking: with `extra_body`, such as `{ chat_template_kwargs = { enable_thinking = false } }` for llama.cpp and vLLM, or `{ reasoning_effort = "minimal" }` for OpenAI's reasoning models. Wayfinder says so when it happens.
+- **Providers differ**: one that refuses `temperature: 0`, `max_tokens` (OpenAI's reasoning models want `max_completion_tokens`) or `response_format` is asked again without it, and it is not sent again while Wayfinder runs. `wayfinder-cli cloud test --model "My cloud model"` asks one short question; `cloud status` lists each endpoint, its key and its price.
+
 ### Choosing a tier
 
 | Tier | Model menu | A question | Good for |
@@ -551,12 +577,12 @@ A task step sends the model the window's controls (2,500 to 4,000 tokens for a b
 - [x] **Hyper-V guests**: a small agent inside the VM, reached over a Hyper-V socket.
 - [x] **Spoken answers**: Windows' voices or Kokoro on your PC, or Microsoft's online voices when you pick one.
 - [x] **Claude, optional**: a quick and a careful tier, a monthly limit, and private windows kept local.
+- [x] **Models from any provider**: OpenAI-compatible endpoints in the cloud or on your PC (Ollama, LM Studio), in the Model menu like Claude.
 - [x] **A settings window, an installer with its own icon, and release builds** with each version from 0.8.0.
 
 ### Next
 
 - [ ] **A first-run setup** that downloads llama.cpp, whisper.cpp and a model, checks them and sets their paths, so nobody has to place files by hand ([#67](https://github.com/CrisLottz/wayfinder/issues/67)).
-- [ ] **Models from any provider**: OpenAI-compatible endpoints such as OpenAI, Gemini, OpenRouter, Ollama and LM Studio, picked in the Model menu like Claude ([#66](https://github.com/CrisLottz/wayfinder/issues/66)).
 - [ ] **Do it from a screenshot** in windows without accessible controls: canvases, games, remote desktops ([#68](https://github.com/CrisLottz/wayfinder/issues/68)).
 - [ ] **Opening apps and dragging inside a VM** ([#69](https://github.com/CrisLottz/wayfinder/issues/69)).
 - [ ] **Online voices streamed**, so they start sooner than the 4 s they take today ([#46](https://github.com/CrisLottz/wayfinder/issues/46)).

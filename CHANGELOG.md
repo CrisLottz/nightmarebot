@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- The daily digest no longer replaces the month's note when it cannot read it (a sync program holds it, or it has a byte that is not UTF-8): it adds to what is there, or waits and tries again (#171, closes #116).
 - The first-run setup recovers from whatever cut it short: a complete download that kept its temporary name, a connection that stalls, a zip unpacked halfway or a model whose file is gone no longer leave it stuck, and Cancel stops at once (#170, closes #150).
 - Claude Opus 5.6 and Claude Sonnet 5.6 work, with their prices, and a Claude model Wayfinder does not know is asked with a setting all the newer ones accept (#169, closes #115).
 - Esc or the name now stops a question to Claude at once, an answer that takes too long is given up in about a minute instead of half an hour, a key saved again is used from the next request, and the monthly limit also holds for questions that were cancelled or never answered (#168, closes #149).

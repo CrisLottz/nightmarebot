@@ -1,16 +1,64 @@
-<img src="docs/brand/wayfinder_logo_512.png" alt="The Wayfinder logo: a striped pointer with an eye, inside a viewfinder" width="128" align="right">
+<p align="center">
+  <img src="docs/brand/wayfinder_logo_512.png" alt="The Wayfinder logo: a striped pointer with an eye, inside a viewfinder" width="140">
+</p>
 
-# Wayfinder
+<h1 align="center">Wayfinder</h1>
 
-A local voice agent for the Windows desktop. Call it by name ("Wayfinder…", or any name you give it) or with a hotkey, ask in English or Spanish, and it does the task for you in the window — or, when you ask, tells you what the window says or shows you on screen where things are.
+<p align="center">
+  <b>A local voice agent for the Windows desktop.</b><br>
+  Call it by name, ask in English or Spanish, and it does the task in the window,<br>
+  tells you what the window says, or shows you on screen where things are.
+</p>
 
-By default everything runs on your own computer: the speech recognition, the model that reads your screen and the wake word. Nothing is sent to the cloud, and it costs nothing to run. A [Claude model](#claude-optional-and-paid) is an optional, paid choice.
+<p align="center">
+  <a href="https://github.com/CrisLottz/wayfinder/tags"><img alt="Version" src="https://img.shields.io/github/v/tag/CrisLottz/wayfinder?label=version&style=flat-square&color=8C1D33"></a>
+  <a href="https://github.com/CrisLottz/wayfinder/actions/workflows/ci.yml"><img alt="Checks" src="https://img.shields.io/github/actions/workflow/status/CrisLottz/wayfinder/ci.yml?branch=main&label=checks&style=flat-square"></a>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/github/license/CrisLottz/wayfinder?style=flat-square&color=8C1D33"></a>
+  <img alt="Windows 10 and 11" src="https://img.shields.io/badge/Windows-10%20%7C%2011-8C1D33?style=flat-square">
+  <img alt="Runs on your PC, free" src="https://img.shields.io/badge/runs-on%20your%20PC%2C%20free-8C1D33?style=flat-square">
+</p>
 
-![Wayfinder pointing at the square root button in Windows Calculator, then at the navigation menu](docs/media/teach-me.gif)
+<p align="center">
+  <a href="https://www.rust-lang.org"><img alt="Rust" src="https://img.shields.io/badge/Rust-2A2E35?style=for-the-badge&logo=rust&logoColor=ECE7DC"></a>
+  <a href="https://github.com/ggml-org/llama.cpp"><img alt="llama.cpp" src="https://img.shields.io/badge/llama.cpp-2A2E35?style=for-the-badge"></a>
+  <a href="https://github.com/ggml-org/whisper.cpp"><img alt="whisper.cpp" src="https://img.shields.io/badge/whisper.cpp-2A2E35?style=for-the-badge"></a>
+  <a href="https://www.vulkan.org"><img alt="Vulkan" src="https://img.shields.io/badge/Vulkan-2A2E35?style=for-the-badge"></a>
+  <a href="https://github.com/sonos/tract"><img alt="ONNX in tract" src="https://img.shields.io/badge/ONNX%20%C2%B7%20tract-2A2E35?style=for-the-badge&logo=onnx&logoColor=ECE7DC"></a>
+  <br>
+  <img alt="UI Automation" src="https://img.shields.io/badge/UI%20Automation-2A2E35?style=for-the-badge">
+  <img alt="WebView2" src="https://img.shields.io/badge/WebView2-2A2E35?style=for-the-badge">
+  <img alt="Hyper-V sockets" src="https://img.shields.io/badge/Hyper--V%20sockets-2A2E35?style=for-the-badge">
+  <a href="https://huggingface.co/hexgrad/Kokoro-82M"><img alt="Kokoro TTS" src="https://img.shields.io/badge/Kokoro%20TTS-2A2E35?style=for-the-badge&logo=huggingface&logoColor=ECE7DC"></a>
+  <a href="#claude-optional-and-paid"><img alt="Claude API, optional" src="https://img.shields.io/badge/Claude%20API-optional-2A2E35?style=for-the-badge&logo=claude&logoColor=ECE7DC&labelColor=2A2E35&color=8C1D33"></a>
+  <img alt="Python, for training and Kokoro" src="https://img.shields.io/badge/Python-2A2E35?style=for-the-badge&logo=python&logoColor=ECE7DC">
+</p>
 
-*Asked "¿dónde saco la raíz cuadrada?" and then "how do I switch to the scientific calculator?": a ring and a label on what to use, and the answer under the window, about 2 seconds each, all on the local GPU.*
+<p align="center">
+  <a href="#getting-started">Getting started</a> ·
+  <a href="#use-any-model">Use any model</a> ·
+  <a href="#at-a-glance">Features</a> ·
+  <a href="#roadmap">Roadmap</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
+</p>
 
-**Status: work in progress, version 0.7.1** ([changelog](CHANGELOG.md)). *Do it*, *Teach me*, the wake word, Hyper-V VMs and spoken answers work: call it by name or press the hotkey, ask out loud, and it does it for you, answers about what the window shows, or points at what to use when you ask to be taught, on this PC or inside a VM.
+<p align="center">
+  <img src="docs/media/teach-me.gif" alt="Wayfinder pointing at the square root button in Windows Calculator, then at the navigation menu">
+</p>
+
+<p align="center"><em>Asked "¿dónde saco la raíz cuadrada?" and then "how do I switch to the scientific calculator?":<br>a ring and a label on what to use, and the answer under the window, about 2 seconds each, all on the local GPU.</em></p>
+
+Call it by name ("Wayfinder…", or any name you give it) or with a hotkey. By default everything runs on your own computer: the speech recognition, the model that reads your screen and the wake word. Nothing is sent to the cloud, and it costs nothing to run. It works with [the model you choose](#use-any-model): any vision model llama.cpp can run, or a Claude model as an optional, paid choice.
+
+> [!NOTE]
+> **Work in progress, version 0.7.1** ([changelog](CHANGELOG.md)). *Do it*, *Teach me*, the wake word, Hyper-V VMs and spoken answers work: call it by name or press the hotkey, ask out loud, and it does it for you, answers about what the window shows, or points at what to use when you ask to be taught, on this PC or inside a VM.
+
+## Contents
+
+- [At a glance](#at-a-glance): what it does, what it does not do yet, and how you talk to it
+- [Getting started](#getting-started) and [Use any model](#use-any-model)
+- **Using it:** [Using it](#using-it) · [Answers in words](#answers-in-words) · [Follow-ups](#follow-ups) · [Preferences](#preferences) · [Settings](#settings) · [Do it](#do-it) · [The wake word](#the-wake-word) · [Windows inside a VM](#windows-inside-a-vm) · [Spoken answers](#spoken-answers) · [What it draws](#what-it-draws)
+- **How it works:** [How it finds things](#how-it-finds-things) · [Claude, optional and paid](#claude-optional-and-paid) · [How it learns](#how-it-learns) · [Session log](#session-log) · [What runs](#what-runs) · [How well it points](#how-well-it-points) · [How fast a step is](#how-fast-a-step-is)
+- [Command line](#command-line) · [Roadmap](#roadmap) · [Versions](#versions) · [Development](#development) · [License](#license)
 
 ## At a glance
 
@@ -27,10 +75,10 @@ By default everything runs on your own computer: the speech recognition, the mod
 
 - **Hear you while it works or talks, when you call it.** Say its name, or tap Shift, at any moment: during a task what you say is added to it and it keeps its thread; while it answers, the answer is cut short and it listens. Talking over it without the name does nothing.
 - **Risky steps by itself.** Deleting, paying, closing without saving, confirming: it points and waits for your click, every time. Sending is read back to you and waits for your "sí". From the terminal those tasks stop there.
-- **Tasks in windows without accessible controls**: canvases, games, remote desktops, some old apps. There it can point and answer from a screenshot, but not act yet.
+- **Tasks in windows without accessible controls**: canvases, games, remote desktops, some old apps. There it can point and answer from a screenshot, but not act yet ([#68](https://github.com/CrisLottz/wayfinder/issues/68)).
 - **Anything outside the windows**: no files, commands, web searches or messages of its own; it acts only through what a window offers, like you would. It never presses the Windows key and never types into a password field.
 - **Long tasks**: at most 12 calls to the model (`max_steps`); the steps it plans together in one call (typing 12 × 8 in Calculator) count once. When a click or a key changes the window a lot (a chat, a page or a dialog opens), or brings up a new field before a step that types, the steps planned with it are dropped and the model looks again. With the local 4B model a task of more than a few steps often goes wrong; Claude is much steadier.
-- **Inside a VM**: no opening apps and no dragging; scrolling only with Page Down / Page Up.
+- **Inside a VM**: no opening apps and no dragging; scrolling only with Page Down / Page Up ([#69](https://github.com/CrisLottz/wayfinder/issues/69)).
 - **Dragging between windows**: only within one window.
 - **Remembering past conversations**: only the last four exchanges, for five minutes. Preferences and lessons are what lasts.
 - **Other systems**: Windows 10 or 11 only, and the local models need a GPU with about 8 GB of VRAM.
@@ -56,6 +104,71 @@ By default everything runs on your own computer: the speech recognition, the mod
 | It reaches a risky step | Points at it and waits up to a minute for your own click; a send is read back and confirmed by voice |
 | You click the ring after an answer | Learns that it was right |
 
+## Getting started
+
+### What you need
+
+| Part | What you need |
+| --- | --- |
+| **System** | Windows 10 or 11 |
+| **GPU** | About 8 GB of VRAM for a local 4B model and Whisper together. Vulkan, so AMD and NVIDIA alike. With a Claude model picked, the local model stays unloaded and the GPU holds only Whisper, about 1.6 GB |
+| **Screen model** | `llama-server` from a [llama.cpp](https://github.com/ggml-org/llama.cpp) release (the `win-vulkan-x64` build) and a vision model in GGUF with its `mmproj` file: Holo3.1-4B by default, or [another one](#use-any-model). A Claude model needs an Anthropic API key instead |
+| **Speech** | `whisper-server` from [whisper.cpp](https://github.com/ggml-org/whisper.cpp) built with Vulkan, and a Whisper model (`ggml-large-v3-turbo.bin`) |
+| **Optional** | Python with `kokoro-onnx` for the Kokoro voice ([Spoken answers](#spoken-answers)); Hyper-V for [VMs](#windows-inside-a-vm) |
+
+### Install
+
+Get Wayfinder itself, either way:
+
+- **Download it.** From 0.8.0 on, each version is on the [Releases](https://github.com/CrisLottz/wayfinder/releases) page as a zip with the three programs and `Install.cmd`. Unblock the zip (right-click → Properties → **Unblock**), unzip it, and run `Install.cmd`, which does the `--install` below. The programs are not signed, so Windows may say "Windows protected your PC": choose **More info**, then **Run anyway**. The release page gives the zip's SHA-256.
+- **Build it**, with Rust and the Visual Studio Build Tools (the Windows SDK's `rc.exe` puts the icon into the programs):
+
+  ```powershell
+  cargo build --release
+  .\target\release\wayfinder.exe --install
+  ```
+
+`--install` copies the programs to `%LOCALAPPDATA%\wayfinder\app\`, puts Wayfinder on the desktop and in the Start menu with its logo, and starts it, so from then on it opens with a click.
+
+### First run
+
+1. The first run writes `%APPDATA%\wayfinder\config.toml` from the example. Open the settings from the icon's menu and give the paths to the servers and models.
+2. List in `blocked_windows` the windows Wayfinder must never read (password managers, banking, a work PC you are not allowed to automate): it refuses to look at them.
+3. Bring a window to the front, press **Ctrl+Alt+Space** and ask. The models load on the first request, in about 20 s.
+
+### Updating and removing
+
+- **Updating:** run `--install` again from a newer build. It closes the running Wayfinder, copies over it and starts it again. If "Start with Windows" was on, it now starts the installed copy.
+- **Taskbar:** to keep it there, right-click the shortcut and choose **Pin to taskbar** (on Windows 11, under **Show more options**). Windows lets no program pin itself.
+- **Clicking it while Wayfinder runs** opens the settings window.
+- **Removing it:** `wayfinder.exe --uninstall` takes the shortcuts and the start with Windows away. The programs stay in that folder, and your settings, lessons and journal stay in `%APPDATA%\wayfinder` and `%LOCALAPPDATA%\wayfinder`.
+
+## Use any model
+
+Wayfinder is not tied to one model. List as many as you like under `[[models]]` in the settings and switch between them from the icon's **Model** menu; the new one loads on the next request.
+
+| Kind | What works | Cost and privacy |
+| --- | --- | --- |
+| **Local** | Any vision-language model that llama.cpp can run: a GGUF file and its `mmproj`. Holo3.1-4B, trained to use computers, is the default; a general model, Qwen3.5-4B, pointed as well from the accessibility list ([How well it points](#how-well-it-points)) | Free, on your GPU; nothing leaves your PC |
+| **Claude** | Any Claude model through the Anthropic API: Claude Haiku 5.5 for speed, Claude Sonnet 5.5 or Claude Opus 5.5 for long tasks and crowded windows | Paid per question, with a monthly limit; [private windows](#claude-optional-and-paid) never go to it |
+| **Other providers** | Not yet: OpenAI, Gemini, OpenRouter, Ollama and LM Studio endpoints are planned ([#66](https://github.com/CrisLottz/wayfinder/issues/66)) | |
+
+```toml
+[[models]]                        # local: any vision model llama.cpp runs
+name = "Holo3.1-4B"
+model = 'D:\Models\holo-3.1-4b\Holo-3.1-4B.Q6_K.gguf'
+mmproj = 'D:\Models\holo-3.1-4b\Holo-3.1-4B.mmproj-q8_0.gguf'
+
+[[models]]                        # Claude, through the Anthropic API
+name = "Claude Haiku 5.5 (cloud)"
+claude = "claude-haiku-5-5"
+```
+
+- **Why a vision model.** Wayfinder reads a window's controls as text first, but answers in words and the screenshot path send a picture, so a local model is always started with its `mmproj`.
+- **Every answer parses.** Answers are forced into a JSON schema (llama.cpp's grammar, Claude's structured outputs), so even a small general model cannot return something Wayfinder cannot use. How *well* it does the job still depends on the model: `wayfinder-cli bench` measures yours on your own windows.
+- **Bigger models.** One that does not fit in the GPU next to Whisper can keep part of its layers in RAM with `extra_args = ["-ngl", "24"]` in its entry: slower, but it runs. See [How fast a step is](#how-fast-a-step-is).
+- **A Claude model Wayfinder does not know** works too: give its price per million tokens with `input_price` and `output_price`, so the monthly limit can count it.
+
 ## Using it
 
 `wayfinder.exe` lives in the taskbar's hidden icons. Bring the window you have a question about to the front, then:
@@ -70,7 +183,7 @@ The microphone is opened when you press the hotkey and closed as soon as you sto
 
 The icon's menu:
 
-- **Model**: switch between the models listed in the settings (for example a computer-use model, a general one, or [Claude](#claude-optional-and-paid)). The new one loads on the next request.
+- **Model**: switch between the models listed in the settings (for example a computer-use model, a general one, or [Claude](#claude-optional-and-paid): see [Use any model](#use-any-model)). The new one loads on the next request.
 - **Language**: Spanish or English, for everything at once: the menu and captions, what Whisper listens for, the replies and their voice. Nothing is detected: with Spanish picked, a request is written down as Spanish and answered in Spanish. (Whisper guessing the language got it wrong often enough to matter: a request that starts with an English name, such as the wake word, tipped it towards English, and then it translates the request instead of writing it down.) Before a pick, it is the language of Windows or `ui_language`.
 - **Voice** (with spoken answers on): female and male voices for the language picked, the local Kokoro voices first, then Microsoft's online neural voices, marked as such because the reply's text goes to Microsoft to be said (see [Spoken answers](#spoken-answers)).
 - **Free the memory now**: unloads both models at once, before a game for instance. They also unload by themselves after 30 idle minutes (`idle_unload_minutes`).
@@ -407,29 +520,7 @@ A task step sends the model the window's controls (2,500 to 4,000 tokens for a b
 
 **A heavier model** is one more `[[models]]` entry, picked in the icon's menu when a task needs it. One that does not fit in the GPU next to Whisper can keep part of its layers in RAM with `extra_args = ["-ngl", "24"]` (slower, but it runs); `bench` says whether it points better than the 4B on your windows.
 
-## Try it
-
-You need Windows 10 or 11, a GPU with 8 GB of VRAM, and:
-
-- `llama-server` from a llama.cpp release (the `win-vulkan-x64` build), and the Holo3.1-4B GGUF model with its `mmproj` file;
-- `whisper-server` from whisper.cpp built with Vulkan, and a Whisper model (`ggml-large-v3-turbo.bin`).
-
-Then get Wayfinder itself, either way:
-
-- **Download it.** From 0.8.0 on, each version is on the [Releases](https://github.com/CrisLottz/wayfinder/releases) page as a zip with the three programs and `Install.cmd`. Unblock the zip (right-click → Properties → **Unblock**), unzip it, and run `Install.cmd`, which does the `--install` below. The programs are not signed, so Windows may say "Windows protected your PC": choose **More info**, then **Run anyway**. The release page gives the zip's SHA-256.
-- **Build it**, with Rust and the Visual Studio Build Tools (the Windows SDK's `rc.exe` puts the icon into the programs):
-
-```powershell
-cargo build --release
-.\target\release\wayfinder.exe --install   # the first run writes %APPDATA%\wayfinder\config.toml from the example
-# put the paths to the servers and models in the settings (the icon's menu opens them), then press Ctrl+Alt+Space
-```
-
-`--install` copies the programs to `%LOCALAPPDATA%\wayfinder\app\`, puts Wayfinder on the desktop and in the Start menu with its logo, and starts it, so from then on it opens with a click.
-- **Updating:** run it again from a newer build. It closes the running Wayfinder, copies over it and starts it again. If "Start with Windows" was on, it now starts the installed copy.
-- **Taskbar:** to keep it there, right-click the shortcut and choose **Pin to taskbar** (on Windows 11, under **Show more options**). Windows lets no program pin itself.
-- **Clicking it while Wayfinder runs** opens the settings window.
-- **Removing it:** `wayfinder.exe --uninstall` takes the shortcuts and the start with Windows away. The programs stay in that folder, and your settings, lessons and journal stay in `%APPDATA%\wayfinder` and `%LOCALAPPDATA%\wayfinder`.
+## Command line
 
 `wayfinder-cli.exe` runs the same pipeline from a terminal, for trying things and measuring:
 
@@ -449,17 +540,29 @@ cargo build --release
 
 `listen` takes a WAV file instead of the microphone when `WAYFINDER_FAKE_MIC` names one (several separated by `;`, one per request, with `--times N`), which makes the voice pipeline testable without speaking. `WAYFINDER_DATA_DIR` moves the logs, lessons and journal elsewhere for a test. `WAYFINDER_VM_LOOPBACK=1`, with `wayfinder-guest.exe --loopback` running, sends every window through the guest agent on the same PC, to test the VM path without a VM. `wayfinder.exe --quit` closes the running app, and `wayfinder.exe --config <path>` starts it with another settings file.
 
-`blocked_windows` in the config lists windows Wayfinder must never read (password managers, banking, a work PC you are not allowed to automate): it refuses to look at them.
-
 ## Roadmap
 
-1. **Teach me** — overlay that points with a ring and a label, hotkey, voice questions; questions about what the window shows are answered in words, also about another open window or the whole screen; follow-ups go on from the last few exchanges; a tour of a window with numbered rings. *Done.*
-   - **Lessons and session log** — learns from your clicks and corrections; a digest of each session for your notes. *Done.*
-2. **Do it** — clicks, typing, shortcuts, scrolling, dragging, opening apps and switching to open windows through UI Automation, behind a safety gate: your input pauses it, Esc stops it, risky steps are left to your own click; a request is carried out unless you ask to be taught, and its name or a tap of Shift during a task stops it or adds to it. *Done.* Next: tasks in windows without accessible controls (from a screenshot).
-3. **Wake word** — a tiny on-device model that only knows "Wayfinder", so nothing else you say is ever processed; your own voice and names trained locally. *Done.*
-4. **Hyper-V guests** — a small agent inside a Hyper-V VM, reached over a Hyper-V socket, so Wayfinder can work inside the VM too. *Done.*
-5. **Spoken answers** — Windows' voices or Kokoro, local. *Done.* A heavier model is a settings entry (see [How well it points](#how-well-it-points)).
-6. **Claude, optional** — a Claude model in the Model menu through the Anthropic API, with a monthly limit and private windows kept local; a quick and a careful tier. *Done.*
+### Done
+
+- [x] **Teach me**: a ring and a label on what to use, lessons step by step and across windows, a tour of a window with numbered rings, answers in words about one window or the whole screen, and follow-ups.
+- [x] **Do it**: clicks, typing, shortcuts, scrolling, dragging, opening apps and switching windows through UI Automation, behind a safety gate that does not depend on the model. Its name or a tap of Shift during a task stops it or adds to it.
+- [x] **Lessons and session log**: learns from your clicks and corrections; a digest of each session for your notes.
+- [x] **Wake word**: a tiny on-device model that only knows its name, so nothing else you say is processed; your own voice and names trained locally.
+- [x] **Hyper-V guests**: a small agent inside the VM, reached over a Hyper-V socket.
+- [x] **Spoken answers**: Windows' voices or Kokoro on your PC, or Microsoft's online voices when you pick one.
+- [x] **Claude, optional**: a quick and a careful tier, a monthly limit, and private windows kept local.
+- [x] **A settings window, an installer with its own icon, and release builds** with each version from 0.8.0.
+
+### Next
+
+- [ ] **A first-run setup** that downloads llama.cpp, whisper.cpp and a model, checks them and sets their paths, so nobody has to place files by hand ([#67](https://github.com/CrisLottz/wayfinder/issues/67)).
+- [ ] **Models from any provider**: OpenAI-compatible endpoints such as OpenAI, Gemini, OpenRouter, Ollama and LM Studio, picked in the Model menu like Claude ([#66](https://github.com/CrisLottz/wayfinder/issues/66)).
+- [ ] **Do it from a screenshot** in windows without accessible controls: canvases, games, remote desktops ([#68](https://github.com/CrisLottz/wayfinder/issues/68)).
+- [ ] **Opening apps and dragging inside a VM** ([#69](https://github.com/CrisLottz/wayfinder/issues/69)).
+- [ ] **Online voices streamed**, so they start sooner than the 4 s they take today ([#46](https://github.com/CrisLottz/wayfinder/issues/46)).
+- [ ] **Longer tasks that hold up**: a search-and-shuffle task in a music app that runs out of steps ([#45](https://github.com/CrisLottz/wayfinder/issues/45)), and lesson steps that cost fewer tokens ([#48](https://github.com/CrisLottz/wayfinder/issues/48)).
+
+Problems and ideas are tracked as [issues](https://github.com/CrisLottz/wayfinder/issues).
 
 ## Versions
 

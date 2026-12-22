@@ -56,8 +56,8 @@ pub fn press(window: &ForegroundWindow, key: &str, shortcut: &act::Shortcut) -> 
 /// Types `text` on the keyboard into the window, which must be in front (keys of a calculation,
 /// a name to search).
 pub fn keys(window: &ForegroundWindow, text: &str) -> Result<()> {
-    if window.vm.is_some() {
-        anyhow::bail!("typing keys into a window inside a VM is not supported yet");
+    if let Some(vm) = &window.vm {
+        return guest::keys(window, vm, text);
     }
     if uia::foreground_window().map(|w| w.hwnd).ok() != Some(window.hwnd) {
         anyhow::bail!("bring the window to the front so I can type in it");
@@ -65,16 +65,15 @@ pub fn keys(window: &ForegroundWindow, text: &str) -> Result<()> {
     act::type_keys(text)
 }
 
-/// Scrolls a page down or up, in `element` or the window's main area (see `act::scroll`); inside
-/// a VM, with Page Down / Page Up. Says how, for the log.
+/// Scrolls a page down or up, in `element` or the window's main area (see `act::scroll`), inside
+/// a VM by its agent. Says how, for the log.
 pub fn scroll(
     window: &ForegroundWindow,
     element: Option<&UiElement>,
     down: bool,
 ) -> Result<String> {
     if let Some(vm) = &window.vm {
-        guest::press(window, vm, if down { "PageDown" } else { "PageUp" })?;
-        return Ok("Page Down / Page Up in the VM".into());
+        return guest::scroll(window, vm, element, down).map(|how| format!("{how} in the VM"));
     }
     let control = match element {
         Some(e) => Some(act::find(window.hwnd, e)?),
@@ -84,10 +83,10 @@ pub fn scroll(
 }
 
 /// Drags `from` onto `to`, both in `window`, with the real mouse: the window is brought to the
-/// front first, since the pointer acts on what is on top. Not inside a VM yet.
+/// front first, since the pointer acts on what is on top. Inside a VM, with the VM's own mouse.
 pub fn drag(window: &ForegroundWindow, from: &UiElement, to: &UiElement) -> Result<()> {
-    if window.vm.is_some() {
-        anyhow::bail!("dragging inside a VM is not done yet");
+    if let Some(vm) = &window.vm {
+        return guest::drag(window, vm, from, to);
     }
     if !act::bring_to_front(window.hwnd) {
         anyhow::bail!("the window did not come to the front to drag in it");
@@ -96,10 +95,11 @@ pub fn drag(window: &ForegroundWindow, from: &UiElement, to: &UiElement) -> Resu
 }
 
 /// Clicks a spot of the window with the real mouse (a step chosen from a screenshot): the window
-/// is brought to the front first, and nothing may cover the spot. Not inside a VM yet.
+/// is brought to the front first, and nothing may cover the spot. Inside a VM, with the VM's own
+/// mouse.
 pub fn click_at(window: &ForegroundWindow, x: i32, y: i32) -> Result<()> {
-    if window.vm.is_some() {
-        anyhow::bail!("clicking a spot of a screenshot inside a VM is not done yet");
+    if let Some(vm) = &window.vm {
+        return guest::click_at(window, vm, x, y);
     }
     if !act::bring_to_front(window.hwnd) {
         anyhow::bail!("the window did not come to the front to click in it");

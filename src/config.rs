@@ -463,6 +463,10 @@ pub struct State {
     /// "Do what I ask" was turned off in the menu: a command is then only carried out when it
     /// starts with "hazlo" / "do it" or comes by the "do it" hotkey.
     pub obey_off: bool,
+    /// "Listen for my name while music plays" was turned off in the menu: while media plays, the
+    /// microphone is let go (a Bluetooth headset then keeps its stereo sound) and the hotkey
+    /// calls Wayfinder. When nothing plays, the name is listened for as usual.
+    pub wake_media_off: bool,
     /// The language picked in the menu, `es` or `en`, for everything: the menu and captions, what
     /// Whisper listens for, the replies and their voice. Empty until one is picked: the interface
     /// language (`ui_language`, or Windows').

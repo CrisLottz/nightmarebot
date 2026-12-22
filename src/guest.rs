@@ -29,7 +29,7 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
@@ -232,10 +232,20 @@ fn startup() {
     });
 }
 
-/// A Hyper-V stream socket, closed when dropped.
-pub struct Socket(SOCKET);
+/// A Hyper-V stream socket, closed when dropped unless it was before. Windows gives a closed
+/// handle's number to the next thing opened, so closing it again would close that instead.
+pub struct Socket(AtomicUsize);
 
 impl Socket {
+    fn from_handle(s: SOCKET) -> Self {
+        Self(AtomicUsize::new(s.0))
+    }
+
+    /// Its handle; `INVALID_SOCKET` once closed, which Windows refuses.
+    fn handle(&self) -> SOCKET {
+        SOCKET(self.0.load(Ordering::SeqCst))
+    }
+
     fn new() -> Result<Self> {
         startup();
         let s = unsafe { socket(AF_HYPERV as i32, SOCK_STREAM, HV_PROTOCOL_RAW as i32) }
@@ -243,7 +253,7 @@ impl Socket {
         if s == INVALID_SOCKET {
             bail!("this PC has no Hyper-V sockets (is Hyper-V on?)");
         }
-        Ok(Self(s))
+        Ok(Self::from_handle(s))
     }
 
     fn address(vm: GUID) -> SOCKADDR_HV {
@@ -261,7 +271,7 @@ impl Socket {
         let address = Self::address(vm);
         unsafe {
             if bind(
-                s.0,
+                s.handle(),
                 &address as *const _ as *const SOCKADDR,
                 size_of::<SOCKADDR_HV>() as i32,
             ) != 0
@@ -271,7 +281,7 @@ impl Socket {
                     WSAGetLastError().0
                 );
             }
-            if listen(s.0, 4) != 0 {
+            if listen(s.handle(), 4) != 0 {
                 bail!("cannot listen for VMs (error {})", WSAGetLastError().0);
             }
         }
@@ -284,13 +294,13 @@ impl Socket {
         let mut len = size_of::<SOCKADDR_HV>() as i32;
         let s = unsafe {
             accept(
-                self.0,
+                self.handle(),
                 Some(&mut peer as *mut _ as *mut SOCKADDR),
                 Some(&mut len),
             )
         }
         .context("waiting for a VM")?;
-        Ok((Socket(s), peer.VmId))
+        Ok((Socket::from_handle(s), peer.VmId))
     }
 
     /// Connects to Wayfinder's service in partition `vm`.
@@ -299,7 +309,7 @@ impl Socket {
         let address = Self::address(vm);
         let r = unsafe {
             connect(
-                s.0,
+                s.handle(),
                 &address as *const _ as *const SOCKADDR,
                 size_of::<SOCKADDR_HV>() as i32,
             )
@@ -316,15 +326,18 @@ impl Socket {
     pub fn set_timeout(&self, timeout: Duration) {
         let ms = (timeout.as_millis() as u32).to_le_bytes();
         unsafe {
-            let _ = setsockopt(self.0, SOL_SOCKET, SO_RCVTIMEO, Some(&ms));
-            let _ = setsockopt(self.0, SOL_SOCKET, SO_SNDTIMEO, Some(&ms));
+            let _ = setsockopt(self.handle(), SOL_SOCKET, SO_RCVTIMEO, Some(&ms));
+            let _ = setsockopt(self.handle(), SOL_SOCKET, SO_SNDTIMEO, Some(&ms));
         }
     }
 
-    /// Closes the socket from another thread: a thread waiting in `accept` or a read wakes up.
+    /// Closes the socket, once, from any thread: one waiting in `accept` or a read wakes up.
     pub fn close(&self) {
-        unsafe {
-            let _ = closesocket(self.0);
+        let s = SOCKET(self.0.swap(INVALID_SOCKET.0, Ordering::SeqCst));
+        if s != INVALID_SOCKET {
+            unsafe {
+                let _ = closesocket(s);
+            }
         }
     }
 
@@ -351,7 +364,7 @@ impl Socket {
 
 impl Read for Socket {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = unsafe { recv(self.0, buf, SEND_RECV_FLAGS(0)) };
+        let n = unsafe { recv(self.handle(), buf, SEND_RECV_FLAGS(0)) };
         if n < 0 {
             return Err(std::io::Error::from_raw_os_error(unsafe {
                 WSAGetLastError().0
@@ -364,7 +377,7 @@ impl Read for Socket {
 impl Write for Socket {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let chunk = &buf[..buf.len().min(1 << 20)];
-        let n = unsafe { send(self.0, chunk, SEND_RECV_FLAGS(0)) };
+        let n = unsafe { send(self.handle(), chunk, SEND_RECV_FLAGS(0)) };
         if n < 0 {
             return Err(std::io::Error::from_raw_os_error(unsafe {
                 WSAGetLastError().0
@@ -1614,6 +1627,30 @@ mod tests {
             })
             .contains("front")
         );
+    }
+
+    #[test]
+    fn a_socket_is_closed_only_once() {
+        use windows::Win32::Networking::WinSock::{AF_INET, SO_TYPE, getsockopt};
+        startup();
+        let open = || {
+            let s = unsafe { socket(i32::from(AF_INET.0), SOCK_STREAM, 0) }.unwrap();
+            Socket::from_handle(s)
+        };
+        let works = |s: &Socket| {
+            let (mut kind, mut len) = ([0u8; 4], 4);
+            let kind = windows::core::PSTR(kind.as_mut_ptr());
+            unsafe { getsockopt(s.handle(), SOL_SOCKET, SO_TYPE, kind, &mut len) == 0 }
+        };
+        let old = open();
+        assert!(works(&old));
+        old.close();
+        assert!(!works(&old));
+        // Windows gives the old one's number to one of these.
+        let new: Vec<Socket> = (0..64).map(|_| open()).collect();
+        old.close();
+        drop(old);
+        assert!(new.iter().all(works));
     }
 
     #[test]

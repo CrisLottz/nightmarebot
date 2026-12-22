@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- A VM that disconnects no longer risks closing another connection of Wayfinder's (#215, closes #127).
 - While it thinks, the hotkey now starts a new request as the name does, Esc drops the request at once even if the model or a window does not answer, and a second Esc reaches the app in front (#214, closes #126).
 - When a step is left to you, and during a pause, the ring and the caption stay on screen for as long as Wayfinder waits, instead of going away after a few seconds (#213, closes #125).
 - With several VMs, a request goes to the agent of the VM in front; if that VM has no agent, or nothing tells which VM it is, Wayfinder says so instead of acting in another one (#212, closes #124).

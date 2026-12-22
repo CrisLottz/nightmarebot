@@ -30,16 +30,19 @@ struct VerboseJson {
 /// the language) come out right over a poor microphone. Whisper reads it as the text just before
 /// what it hears, so its end weighs most on how a request begins: it ends with a request that
 /// opens something, the most common start, and the stop word comes first. Ending with "Para."
-/// made a request that began with "Abre…" come out as "Para…".
+/// made a request that began with "Abre…" come out as "Para…". The players and their slang ("eskipea")
+/// are a list, not a request: a request found whole in the prompt is taken for an echo.
 fn prompt(lang: Language, vocabulary: &[String]) -> String {
     let mut prompt = match lang {
         Language::Spanish => {
-            "Para. Abre la calculadora y saca la raíz cuadrada de 144. Escribe una lista. Abre \
-             la configuración de Bluetooth, el bloc de notas y el explorador de archivos."
+            "Para. Abre la calculadora y saca la raíz cuadrada de 144. Escribe una lista. \
+             Spotify y YouTube Music: eskipea, pausa, volumen. Abre la configuración de \
+             Bluetooth, el bloc de notas y el explorador de archivos."
         }
         Language::English => {
-            "Stop. Open the calculator and work out the square root of 144. Write a list. Open \
-             Bluetooth settings, Notepad and File Explorer."
+            "Stop. Open the calculator and work out the square root of 144. Write a list. \
+             Spotify and YouTube Music: skip, pause, volume. Open Bluetooth settings, Notepad \
+             and File Explorer."
         }
     }
     .to_string();

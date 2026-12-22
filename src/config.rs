@@ -62,6 +62,24 @@ pub struct Config {
     pub voice: VoiceConfig,
     /// Claude models in the Model menu (`claude` in a `[[models]]` entry).
     pub claude: ClaudeConfig,
+    /// Music and other media by voice.
+    pub media: MediaConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MediaConfig {
+    /// The player "play music" opens when nothing is there to play: a name Wayfinder knows
+    /// (Spotify, YouTube Music, Apple Music…) or a Start menu app.
+    pub default_app: String,
+}
+
+impl Default for MediaConfig {
+    fn default() -> Self {
+        Self {
+            default_app: "Spotify".into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -292,6 +310,7 @@ impl Default for Config {
             vm: VmConfig::default(),
             voice: VoiceConfig::default(),
             claude: ClaudeConfig::default(),
+            media: MediaConfig::default(),
         }
     }
 }

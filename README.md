@@ -56,7 +56,7 @@ Call it by name ("Wayfinder…", or any name you give it) or with a hotkey. By d
 
 - [At a glance](#at-a-glance): what it does, what it does not do yet, and how you talk to it
 - [Getting started](#getting-started) and [Use any model](#use-any-model)
-- **Using it:** [Using it](#using-it) · [Answers in words](#answers-in-words) · [Follow-ups](#follow-ups) · [Preferences](#preferences) · [Settings](#settings) · [Do it](#do-it) · [The wake word](#the-wake-word) · [Windows inside a VM](#windows-inside-a-vm) · [Spoken answers](#spoken-answers) · [What it draws](#what-it-draws)
+- **Using it:** [Using it](#using-it) · [Answers in words](#answers-in-words) · [Follow-ups](#follow-ups) · [Preferences](#preferences) · [Music](#music) · [Settings](#settings) · [Do it](#do-it) · [The wake word](#the-wake-word) · [Windows inside a VM](#windows-inside-a-vm) · [Spoken answers](#spoken-answers) · [What it draws](#what-it-draws)
 - **How it works:** [How it finds things](#how-it-finds-things) · [Claude, optional and paid](#claude-optional-and-paid) · [How it learns](#how-it-learns) · [Session log](#session-log) · [What runs](#what-runs) · [How well it points](#how-well-it-points) · [How fast a step is](#how-fast-a-step-is)
 - [Command line](#command-line) · [Roadmap](#roadmap) · [Versions](#versions) · [Development](#development) · [License](#license)
 
@@ -67,6 +67,7 @@ Call it by name ("Wayfinder…", or any name you give it) or with a hotkey. By d
 - **Does tasks in a window**, one step at a time: clicks, typing, shortcuts, scrolling, dragging, opening an app from the Start menu and switching to a window you have open. "Abre el bloc de notas y escribe hola", "where is the history?" and "switch to scientific mode" are all done for you. See [Do it](#do-it).
 - **Answers about what a window shows**: what an error means, a sum, a summary, a translation. It can also answer about another window you name, or about everything you have open. See [Answers in words](#answers-in-words).
 - **Teaches when you ask** ("explain to me how…", "enséñame…"): a lesson, step by step and across windows. It opens the app the lesson needs, then points at each control, says what to do, and waits for your click before reading the window again and pointing at the next; "show me around" gives a numbered tour of the window. See [What it draws](#what-it-draws).
+- **Plays your music like a phone assistant**: "skip that song", "eskipea esa canción", "pausa la música", "set volume to 30%", "what's playing?" are done at once, in about 20 ms and without the model, in Spotify, YouTube Music or whatever app is playing. See [Music](#music).
 - **Keeps the thread**: follow-ups for five minutes, corrections ("no, I meant…"), preferences you tell it to remember, and lessons from your clicks. See [Follow-ups](#follow-ups), [Preferences](#preferences) and [How it learns](#how-it-learns).
 - **Works inside Hyper-V VMs** through a small agent in the VM. See [Windows inside a VM](#windows-inside-a-vm).
 - **Stays in your hands**: your mouse or keyboard pauses a task, Esc stops anything, risky steps (send, delete, pay…) wait for your own click, and windows you block are never read.
@@ -254,6 +255,25 @@ Tell Wayfinder what to keep in mind on every request, and it does until you say 
 - "Forget what I told you" / "olvida lo que te dije", or **Forget my preferences** in the menu, empties them (the old file stays as `preferences.md.bak`).
 
 They live in `%APPDATA%\wayfinder\preferences.md`, one per line, so you can also write or edit them by hand (**Open my preferences** opens them in the settings window). Each one is added to the question for pointing, answers in words and "do it" (the newest 20, each up to 200 characters). When a Claude model answers, they go to Claude too: never put a password there. What you asked to keep in mind is not written to the log or the session log.
+
+## Music
+
+Media requests skip the model: Wayfinder knows them by their words and uses Windows' own media controls, the ones in the volume flyout. They work with any app listed there: a music app on the desktop, or a browser tab playing YouTube Music, YouTube or a web player.
+
+| Say | It does |
+|---|---|
+| "Skip that song", "next song", "salta esa canción", "eskipea", "pon otra" | Next song |
+| "Go back one track", "pon la anterior" | The song before |
+| "Pause the music", "pausa", "para la música" / "play", "dale play", "pon música" | Pause / play |
+| "Shuffle", "pon aleatorio" · "repeat this song", "repite la lista", "repeat off" | Shuffle and repeat |
+| "Go back 10 seconds", "adelanta 30 segundos", "play it again" | Seek, or back to the start |
+| "Set volume to 30%", "sube el volumen", "baja la música", "mute" | Windows' volume |
+| "Baja el volumen de Spotify", "silencia YouTube" | That app's own volume in the mixer |
+| "What's playing?", "¿qué canción es esta?" | The title and the artist, said out loud |
+
+- **Which app:** the one you name ("pausa YouTube Music"), else the one playing, else the one Windows saw last. With nothing open, "play music" opens the default player (`[media] default_app`, Spotify unless you change it) and plays.
+- **Quiet over the music:** the answer is a short caption, except for "what's playing?". A request with other words in it ("pausa la descarga", "play Patience by Tame Impala") is not a media request and goes to the model as before. So does a verb alone ("skip", "pausa") while nothing plays, since it may mean a button in the window.
+- Shuffle, repeat and seeking depend on the app: when it does not offer them to Windows, the model does it in the app.
 
 ## Settings
 

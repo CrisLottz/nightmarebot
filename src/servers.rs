@@ -604,7 +604,7 @@ mod tests {
         assert!(ureq::get(&url).call().is_err(), "the proxy is not set");
         assert!(healthy(&url, "/health"));
         let english = crate::brain::Language::English;
-        let heard = crate::speech::transcribe(&url, b"", &[], english).unwrap();
+        let heard = crate::speech::transcribe(&url, &[], &[], english).unwrap();
         assert_eq!(heard.text, "hello there");
         assert!(crate::tts::kokoro_wav(&url, "hello", english, "", 1.0).is_ok());
         let window = crate::uia::ForegroundWindow {

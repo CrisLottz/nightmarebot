@@ -683,7 +683,7 @@ impl Assistant {
         let lang = State::load().language(&self.config.ui_language);
         let mut heard = speech::transcribe(
             &self.servers.whisper.base_url(),
-            &audio::wav(&audio),
+            &audio,
             &self.config.whisper.vocabulary,
             lang,
         )?;
@@ -1991,12 +1991,8 @@ impl Assistant {
             }
         };
         let lang = State::load().language(&self.config.ui_language);
-        let heard = match speech::transcribe(
-            whisper,
-            &audio::wav(&audio),
-            &self.config.whisper.vocabulary,
-            lang,
-        ) {
+        let heard = match speech::transcribe(whisper, &audio, &self.config.whisper.vocabulary, lang)
+        {
             Ok(heard) => heard,
             Err(e) => {
                 warn!("could not transcribe what was said during the task: {e:#}");

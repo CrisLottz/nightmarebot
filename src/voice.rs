@@ -12,6 +12,7 @@
 //!
 //! Esc cancels at any point: it sets `Flags::cancel`, which every wait here checks.
 
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -60,6 +61,8 @@ const END_SILENCE: Duration = Duration::from_millis(900);
 const NO_SPEECH: Duration = Duration::from_secs(6);
 /// The longest a spoken reply's caption waits for its voice.
 const CAPTION_WAIT: Duration = Duration::from_secs(6);
+/// How long a tap asked for may take to open: the listener opens it with the next sound it reads.
+const TAP_OPENS: Duration = Duration::from_millis(300);
 /// Audio kept before the moment speech was detected, so the first syllable is not cut.
 const LEAD_IN_SECONDS: f32 = 0.3;
 /// How long after an answer "no, …" corrects it.
@@ -249,6 +252,9 @@ pub struct Assistant {
     /// What the request being handled was heard as: kept in the conversation if the name cuts
     /// it short.
     heard: Option<String>,
+    /// The request being handled is about a private window, the one it began in or one it went on
+    /// in: it is kept as private.
+    saw_private: Cell<bool>,
     /// The last few exchanges, so a follow-up is understood (in memory only).
     conversation: Conversation,
     /// What the next task is told besides the request (a player's search already open).
@@ -322,6 +328,7 @@ impl Assistant {
             endpoint: None,
             last: None,
             heard: None,
+            saw_private: Cell::new(false),
             conversation: Conversation::default(),
             task_notes: Vec::new(),
             speaker: tts::Speaker::new(),
@@ -384,8 +391,10 @@ impl Assistant {
         let host_private = self.is_private(&window);
         let (result, private, process) = match self.see(window) {
             Ok(window) => {
-                let (private, process) = (self.is_private(&window), window.app.clone());
-                (self.ask_inner(window, flags, phase, mode), private, process)
+                self.saw_private.set(self.is_private(&window));
+                let process = window.app.clone();
+                let result = self.ask_inner(window, flags, phase, mode);
+                (result, self.saw_private.get(), process)
             }
             Err(e) => {
                 drop(TapGuard::take(self.wake.as_ref()));
@@ -1250,6 +1259,7 @@ impl Assistant {
         how: DoAs,
     ) -> Result<Outcome> {
         let (auto, teach) = (how == DoAs::Auto, how == DoAs::Lesson);
+        let began = Stamp::now();
         let anchor = Some(window.rect);
         let say = strings::for_language(lang);
         self.last = None;
@@ -1303,6 +1313,7 @@ impl Assistant {
             Some(url) => self.interjection(flags, url),
             None => {
                 info!("Shift during the task, but speech recognition is not loaded");
+                drop(TapGuard::take(self.wake.as_ref()));
                 None
             }
         };
@@ -1381,6 +1392,23 @@ impl Assistant {
             &blocked,
         );
         let task_window = job.window.clone();
+        // Called while the model gave its last answer: the task is over without having heard the
+        // user, so what they say is the next request.
+        let called = flags.interject.swap(false, Ordering::Relaxed);
+        flags.restart.store(false, Ordering::Relaxed);
+        let next = if called && report.is_ok() && !flags.cancelled() {
+            self.show(Status::Listening, say.listening, anchor);
+            next_request(hear())
+        } else {
+            None
+        };
+        // What was kept for the task and not read is dropped: until then the name is not heard.
+        // (The name while it was thinking keeps it for the request that starts now.)
+        if let Some(wake) = &self.wake
+            && !flags.cut.load(Ordering::Relaxed)
+        {
+            wake.close_tap();
+        }
         self.servers.touch();
         let report = match report {
             // Cancelled while the model was being asked for the next step.
@@ -1403,8 +1431,7 @@ impl Assistant {
                 "\"{task}\": replaced during a pause after {} steps",
                 report.steps.len()
             );
-            let window = agent::window_in_front().unwrap_or(task_window);
-            return self.route(said, lang, window, flags, phase, Mode::Teach);
+            return self.go_on_with(said, lang, task_window, flags, phase);
         }
         info!(
             "\"{task}\": {ending:?} after {} steps in {:.1} s",
@@ -1413,6 +1440,8 @@ impl Assistant {
         );
         let anchor = screen::current(&task_window).map(|w| w.rect).or(anchor);
         match &ending {
+            // The user is already on to something else.
+            _ if next.is_some() => {}
             Ending::Done(reply) => self.show_and_say(Status::Answer, reply, reply, anchor, lang),
             Ending::Stopped(why) => self.show_and_say(Status::Error, why, why, anchor, lang),
             Ending::Cancelled | Ending::Replaced(_) => self.hide(),
@@ -1440,13 +1469,49 @@ impl Assistant {
                 }
             }
         }
-        Ok(Outcome::Did {
+        let did = Ok(Outcome::Did {
             request: task.to_string(),
             language: lang,
             ending,
             steps: report.steps,
             took: report.took,
-        })
+        });
+        let Some(said) = next else {
+            return did;
+        };
+        info!(
+            "called as the task ended: a new request ({} characters)",
+            said.chars().count()
+        );
+        // Kept first, so the new request can refer to it ("y ponle la fecha de hoy").
+        self.write_journal(&did, private, &app, began);
+        self.remember(&did, &app, private);
+        self.go_on_with(said, lang, task_window, flags, phase)
+    }
+
+    /// What the user said in place of a task, or as it ended, is the request now. It is about the
+    /// window in front, or `window` when none can be told.
+    fn go_on_with(
+        &mut self,
+        said: String,
+        lang: Language,
+        window: ForegroundWindow,
+        flags: &Flags,
+        phase: &dyn Fn(Phase),
+    ) -> Result<Outcome> {
+        // No task runs any more: the name cuts this request short, as it does any other, instead
+        // of asking a task to listen.
+        phase(Phase::Thinking);
+        flags.paused.store(false, Ordering::Relaxed);
+        self.heard = Some(said.clone());
+        let window = agent::window_in_front().unwrap_or(window);
+        if self.blocked(&window) {
+            return Ok(Outcome::Blocked);
+        }
+        if self.is_private(&window) {
+            self.saw_private.set(true);
+        }
+        self.route(said, lang, window, flags, phase, Mode::Teach)
     }
 
     /// Finds what `request` needs in `window` and points at it.
@@ -1895,7 +1960,7 @@ impl Assistant {
         }
         self.show(Status::Listening, say.say_yes_or_no, anchor);
         if let Some(wake) = &self.wake {
-            wake.wait_for_tap(Duration::from_millis(300));
+            wake.wait_for_tap(TAP_OPENS);
         }
     }
 
@@ -2047,9 +2112,16 @@ struct Tapped {
 }
 
 impl TapGuard {
+    /// The sound kept for this request, if any. A tap just asked for is waited for a moment; one
+    /// that cannot be used is closed, so the listener goes back to hearing the name.
     fn take(shared: Option<&Arc<wake::Shared>>) -> Self {
         Self(shared.and_then(|s| {
-            s.take_tap().map(|info| Tapped {
+            s.wait_for_tap(TAP_OPENS);
+            let info = s.take_tap();
+            if info.is_none() {
+                s.close_tap();
+            }
+            info.map(|info| Tapped {
                 shared: s.clone(),
                 info,
             })
@@ -2063,6 +2135,12 @@ impl Drop for TapGuard {
             t.shared.close_tap();
         }
     }
+}
+
+/// The request in what the user said as a task ended, if there is one: "para" and "sigue" were
+/// about the task, and there is nothing left to stop or go on with.
+fn next_request(said: Option<String>) -> Option<String> {
+    said.filter(|s| !intent::is_stop(s) && !intent::is_go_on(s))
 }
 
 /// The steps of a task for the journal: controls by name, content by kind, never typed text.
@@ -2131,6 +2209,18 @@ mod tests {
             },
             vm: None,
         }
+    }
+
+    #[test]
+    fn what_is_said_as_a_task_ends_is_the_next_request() {
+        let next = |said: &str| next_request(Some(said.into()));
+        assert_eq!(
+            next("y ponle la fecha de hoy").as_deref(),
+            Some("y ponle la fecha de hoy")
+        );
+        assert_eq!(next("para"), None);
+        assert_eq!(next("sigue"), None);
+        assert_eq!(next_request(None), None);
     }
 
     #[test]

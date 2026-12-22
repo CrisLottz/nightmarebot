@@ -14,7 +14,8 @@
 //! - **Privacy:** an endpoint on another computer is never asked about a window in `private`,
 //!   as with Claude; one on this PC (`localhost`) is.
 //! - **Cost:** with `input_price` and `output_price`, its answers count toward `[claude]
-//!   monthly_limit_usd`, the limit for every paid model.
+//!   monthly_limit_usd`, the limit for every paid model: each one as soon as it arrives, whether
+//!   it can be used or not.
 //! - **Pictures:** with `vision = false`, answers in words are given from the text of the
 //!   window's controls alone, and the screenshot path (a window with no controls to read) is
 //!   refused with a clear message instead of being sent.
@@ -26,7 +27,7 @@ use anyhow::{Context, Result, bail};
 use log::info;
 use serde_json::{Value, json};
 
-use crate::claude::{self, Prices, Spend};
+use crate::claude::{self, Ledger, Prices};
 use crate::clock::Stamp;
 use crate::config::ModelChoice;
 
@@ -47,8 +48,10 @@ pub struct Endpoint {
     vision: bool,
     /// Sent with every question besides what Wayfinder sends (see `ModelChoice::extra_body`).
     extra: serde_json::Map<String, Value>,
-    prices: Option<Prices>,
+    /// What its answers cost, when it is paid: with prices in the settings, and not on this PC.
+    paid: Option<Prices>,
     limit_usd: f64,
+    ledger: Ledger,
     agent: ureq::Agent,
     refused: Mutex<Refused>,
 }
@@ -76,12 +79,13 @@ impl Endpoint {
             .into();
         Ok(Self {
             name: choice.name.clone(),
+            paid: choice.prices().filter(|_| !is_loopback(&base_url)),
             base_url,
             model: choice.api_model.trim().to_string(),
             vision: choice.vision,
             extra: choice.extra_body.clone(),
-            prices: choice.prices(),
             limit_usd,
+            ledger: Ledger::open(),
             agent,
             refused: Mutex::new(Refused::default()),
         })
@@ -107,9 +111,8 @@ impl Endpoint {
                 self.name
             );
         }
-        let paid = self.prices.filter(|_| !is_loopback(&self.base_url));
-        if paid.is_some() {
-            let spent = Spend::load();
+        if self.paid.is_some() {
+            let spent = self.ledger.load();
             if spent.usd >= self.limit_usd {
                 bail!(
                     "the paid models have used this month's limit (US${:.2} of US${:.2}, \
@@ -166,51 +169,79 @@ impl Endpoint {
                     error_text(&value)
                 );
             }
-            let choice = &value["choices"][0];
-            let content = choice["message"]["content"].as_str().unwrap_or_default();
-            if content.trim().is_empty() {
-                // A reasoning model that thought until the end of its room, and said nothing.
-                if choice["finish_reason"] == "length" {
-                    bail!(
-                        "{} spent all its room ({max_tokens} tokens) thinking and gave no answer: \
-                         turn its thinking off with extra_body in its [[models]] entry (see the \
-                         README)",
-                        self.name
-                    );
-                }
-                bail!("{} returned no answer: {value}", self.name);
+            // Some gateways send their model's failure as an answer: nothing was written.
+            if value["choices"].is_null() && !value["error"].is_null() {
+                bail!("{} answered: {}", host(&self.base_url), error_text(&value));
             }
-            let answer = json_in(content)
-                .with_context(|| format!("{}'s answer is not JSON: {content}", self.name))?;
-            let (input, output) = (
-                value["usage"]["prompt_tokens"].as_u64().unwrap_or(0),
-                value["usage"]["completion_tokens"].as_u64().unwrap_or(0),
+            // It is billed whatever it says: counted before looking at whether it can be used.
+            let most = (
+                claude::most_input_tokens(system, parts, schema),
+                u64::from(max_tokens),
             );
-            match paid {
-                Some(prices) => {
-                    let cost =
-                        (input as f64 * prices.input + output as f64 * prices.output) / 1_000_000.0;
-                    let total = claude::record_spend(cost, input, output);
-                    info!(
-                        "{}: {input} tokens in, {output} out, US${cost:.5} ({}/month: \
-                         US${total:.5}), {} ms",
-                        self.model,
-                        Stamp::now().month(),
-                        started.elapsed().as_millis()
-                    );
-                }
-                None => info!(
-                    "{}: {input} tokens in, {output} out, {} ms",
-                    self.model,
-                    started.elapsed().as_millis()
-                ),
-            }
-            return Ok(answer.to_string());
+            self.count(&value, most, started);
+            return self.answer_in(&value, max_tokens);
         }
         bail!(
             "{} kept refusing the question's parameters",
             host(&self.base_url)
         )
+    }
+
+    /// Adds an answer to the month's count, from the token counts that come with it; one without
+    /// them (or cut before them) counts as `most`, what the question and the answer can have
+    /// taken.
+    fn count(&self, value: &Value, most: (u64, u64), started: Instant) {
+        let tokens = |name: &str| value["usage"][name].as_u64();
+        let counts = (tokens("prompt_tokens"), tokens("completion_tokens"));
+        let took = started.elapsed().as_millis();
+        let Some(prices) = self.paid else {
+            info!(
+                "{}: {} tokens in, {} out, {took} ms",
+                self.model,
+                counts.0.unwrap_or(0),
+                counts.1.unwrap_or(0)
+            );
+            return;
+        };
+        let (input, output) = match counts {
+            (Some(input), Some(output)) => (input, output),
+            _ => {
+                info!(
+                    "{}: the answer does not say how many tokens it took: counted as the most it \
+                     can be",
+                    self.model
+                );
+                most
+            }
+        };
+        let cost = (input as f64 * prices.input + output as f64 * prices.output) / 1_000_000.0;
+        let total = self.ledger.add(cost, input, output);
+        info!(
+            "{}: {input} tokens in, {output} out, US${cost:.5} ({}/month: US${total:.5}), {took} ms",
+            self.model,
+            Stamp::now().month(),
+        );
+    }
+
+    /// The JSON in an answer that arrived.
+    fn answer_in(&self, value: &Value, max_tokens: u32) -> Result<String> {
+        let choice = &value["choices"][0];
+        let content = choice["message"]["content"].as_str().unwrap_or_default();
+        if content.trim().is_empty() {
+            // A reasoning model that thought until the end of its room, and said nothing.
+            if choice["finish_reason"] == "length" {
+                bail!(
+                    "{} spent all its room ({max_tokens} tokens) thinking and gave no answer: \
+                     turn its thinking off with extra_body in its [[models]] entry (see the \
+                     README)",
+                    self.name
+                );
+            }
+            bail!("{} returned no answer: {value}", self.name);
+        }
+        let answer = json_in(content)
+            .with_context(|| format!("{}'s answer is not JSON: {content}", self.name))?;
+        Ok(answer.to_string())
     }
 
     fn body(
@@ -464,6 +495,91 @@ mod tests {
         let body: Value =
             serde_json::from_str(&e.body("s", &[], "{}", 10, Refused::default()).unwrap()).unwrap();
         assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+    }
+
+    /// A paid endpoint that gives `answers`, one after the other (a status and a body), with a
+    /// count of its own.
+    fn paid(name: &str, limit_usd: f64, answers: &'static [(u16, &'static str)]) -> Endpoint {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let url = crate::stub::serve(move |asked, out| {
+            assert!(asked.head.starts_with("post /v1/chat/completions "));
+            assert!(asked.body.contains(r#""model":"m""#), "{}", asked.body);
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let (status, body) = answers[i.min(answers.len() - 1)];
+            crate::stub::json(out, status, body);
+        });
+        let choice = ModelChoice {
+            name: "Paid".into(),
+            base_url: format!("{url}/v1"),
+            api_model: "m".into(),
+            input_price: Some(1.0),
+            output_price: Some(10.0),
+            ..ModelChoice::default()
+        };
+        let mut endpoint = Endpoint::new(&choice, limit_usd).unwrap();
+        assert!(endpoint.paid.is_none(), "on this PC, it is free");
+        endpoint.paid = choice.prices();
+        endpoint.ledger = Ledger(crate::stub::folder(name).join("spend.json"));
+        endpoint
+    }
+
+    #[test]
+    fn every_paid_answer_is_counted_even_one_that_cannot_be_used() {
+        let hi = [json!({ "type": "text", "text": "hi" })];
+        let thought = r#"{"choices":[{"message":{"content":""},"finish_reason":"length"}],
+            "usage":{"prompt_tokens":1000,"completion_tokens":100}}"#;
+        let words = r#"{"choices":[{"message":{"content":"No JSON."},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":1000,"completion_tokens":100}}"#;
+        let cut = r#"{"choices":[{"message":{"content":"{\"reply\":\"on"#;
+        let good = r#"{"choices":[{"message":{"content":"{\"reply\":\"ok\"}"}}]}"#;
+        static ANSWERS: std::sync::OnceLock<Vec<(u16, &'static str)>> = std::sync::OnceLock::new();
+        let answers = ANSWERS.get_or_init(|| {
+            vec![
+                (200, thought),
+                (200, words),
+                (200, cut),
+                (200, good),
+                (500, r#"{"error":{"message":"down"}}"#),
+                (200, r#"{"error":{"message":"the model is down"}}"#),
+            ]
+        });
+        let e = paid("counted", 5.0, answers);
+        let ask = || e.ask("system", &hi, "{}", 200);
+        let near = |usd: f64| (e.ledger.load().usd - usd).abs() < 1e-9;
+        // 1,000 tokens in at US$1 and 100 out at US$10 per million: US$0.002 each time.
+        assert!(ask().unwrap_err().to_string().contains("thinking"));
+        assert!(near(0.002), "{:?}", e.ledger.load());
+        assert!(ask().is_err());
+        assert!(near(0.004), "{:?}", e.ledger.load());
+        // Without token counts, the most it can be: 200 tokens out, and the question's.
+        let most = 0.002 + claude::most_input_tokens("system", &hi, "{}") as f64 / 1e6;
+        assert!(ask().is_err());
+        assert!(near(0.004 + most), "{:?}", e.ledger.load());
+        assert_eq!(ask().unwrap(), r#"{"reply":"ok"}"#);
+        assert!(near(0.004 + 2.0 * most), "{:?}", e.ledger.load());
+        // An error is not an answer: nothing is billed.
+        assert!(ask().is_err());
+        assert!(ask().unwrap_err().to_string().contains("the model is down"));
+        assert!(near(0.004 + 2.0 * most), "{:?}", e.ledger.load());
+        assert_eq!(e.ledger.load().requests, 4);
+    }
+
+    #[test]
+    fn answers_that_cannot_be_used_reach_the_limit_too() {
+        let e = paid(
+            "limit",
+            0.003,
+            &[(
+                200,
+                r#"{"choices":[{"message":{"content":""},"finish_reason":"length"}],
+                   "usage":{"prompt_tokens":1000,"completion_tokens":100}}"#,
+            )],
+        );
+        let ask = || e.ask("s", &[], "{}", 100).unwrap_err().to_string();
+        assert!(ask().contains("thinking"));
+        assert!(ask().contains("thinking"));
+        assert!(ask().contains("this month's limit"));
+        assert_eq!(e.ledger.load().requests, 2);
     }
 
     #[test]

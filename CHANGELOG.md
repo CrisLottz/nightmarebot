@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- Every answer from a paid endpoint now counts toward the monthly limit, also one that comes back empty, cut off or not as JSON (#167, closes #114).
 - Save in the settings window writes only what you changed in it: a model picked in the menu, a preference added by voice or a line edited by hand while the window was open now stays, and finishing the Setup no longer drops the changes you had not saved (#166, closes #113).
 - Saving a setting that restarts Wayfinder no longer leaves it closed when its servers take a moment to stop, or when the settings window is closed right after Save (#165, closes #112).
 - Lessons no longer keep what was typed on the keyboard, nothing is learned in private windows, and a lessons file that cannot be read is put aside instead of being overwritten (#164, closes #144).

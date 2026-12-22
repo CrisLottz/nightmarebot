@@ -23,6 +23,9 @@ use windows::Win32::Foundation::{
     LPARAM, LRESULT, POINT, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::RemoteDesktop::{
+    NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+};
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::{
     CreateMutexW, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
@@ -44,8 +47,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, UnhookWindowsHookEx,
     WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSEXW,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER, WM_WTSSESSION_CHANGE,
+    WM_XBUTTONDOWN, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -188,6 +191,51 @@ thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     /// Windows calls the keyboard hook on the thread that set it, this one.
     static ESC: Cell<Esc> = const { Cell::new(Esc::NEW) };
+    static LOCK: Cell<Lock> = const { Cell::new(Lock { locked: false, listened: false }) };
+}
+
+/// Whether the PC is locked. Nobody is in front of it then: a voice in the room must not have
+/// Wayfinder read the screen or use a window behind the lock screen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Lock {
+    locked: bool,
+    /// The name was being listened for when it was locked.
+    listened: bool,
+}
+
+/// What Wayfinder does when the PC is locked or unlocked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OnLock {
+    Nothing,
+    /// Drops the request that runs and lets go of the microphone.
+    Stop,
+    /// Listens for the name again.
+    Listen,
+}
+
+impl Lock {
+    /// `event` is what `WM_WTSSESSION_CHANGE` says; `listening`, whether the name is listened for
+    /// now.
+    fn change(&mut self, event: u32, listening: bool) -> OnLock {
+        match event {
+            WTS_SESSION_LOCK if !self.locked => {
+                *self = Lock {
+                    locked: true,
+                    listened: listening,
+                };
+                OnLock::Stop
+            }
+            WTS_SESSION_UNLOCK if self.locked => {
+                self.locked = false;
+                if self.listened {
+                    OnLock::Listen
+                } else {
+                    OnLock::Nothing
+                }
+            }
+            _ => OnLock::Nothing,
+        }
+    }
 }
 
 /// The Esc key as the keyboard hook sees it. The first press of a request cancels it, and so does
@@ -290,6 +338,9 @@ pub fn run(config_path: PathBuf) -> Result<()> {
 
     let hwnd = create_window()?;
     MAIN.store(hwnd.0 as isize, Ordering::Relaxed);
+    if let Err(e) = unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) } {
+        warn!("the name will also be heard while the PC is locked: {e}");
+    }
     TASKBAR_CREATED.store(
         unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
         Ordering::Relaxed,
@@ -574,6 +625,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_PHASE => on_phase(),
         WM_ESCAPE => on_escape(),
+        WM_WTSSESSION_CHANGE => on_session_change(wparam.0 as u32),
         WM_WATCH => watch_clicks(true),
         WM_CLICKED => {
             watch_clicks(false);
@@ -584,15 +636,48 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_TIMER if wparam.0 == VOICE_TIMER => watch_escape(),
         // `taskkill` without /F, or another program asking Wayfinder to close.
         WM_CLOSE => quit(),
-        WM_DESTROY => unsafe { PostQuitMessage(0) },
+        WM_DESTROY => unsafe {
+            let _ = WTSUnRegisterSessionNotification(hwnd);
+            PostQuitMessage(0)
+        },
         m if m != 0 && m == TASKBAR_CREATED.load(Ordering::Relaxed) => add_tray_icon(),
         _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
     LRESULT(0)
 }
 
+/// The PC was locked or unlocked (see `Lock`).
+fn on_session_change(event: u32) {
+    let listening = with_app(|app| app.listener.is_some()).unwrap_or(false);
+    let mut lock = LOCK.get();
+    let what = lock.change(event, listening);
+    LOCK.set(lock);
+    match what {
+        OnLock::Stop => {
+            info!("the PC was locked: nothing is done or listened for until it is unlocked");
+            drop_request();
+            watch_clicks(false);
+            // Waits until it has let go of the microphone and of the sound it kept. One that was
+            // still trying to open it does not try again.
+            if let Some(listener) = with_app(|app| app.listener.take()).flatten() {
+                listener.stop();
+            }
+        }
+        OnLock::Listen => {
+            info!("the PC was unlocked: listening for the name again");
+            if let Some(path) = with_app(|app| app.config_path.clone()) {
+                start_wake(&Config::load(&path).unwrap_or_default());
+            }
+        }
+        OnLock::Nothing => {}
+    }
+}
+
 /// Starts a request about the foreground window; false when there is no window to work on.
 fn start_request(mode: Mode) -> bool {
+    if LOCK.get().locked {
+        return false; // a name heard just before
+    }
     let window = match uia::foreground_window() {
         Ok(w) => w,
         Err(e) => {
@@ -992,8 +1077,9 @@ fn on_phase() {
             RELISTEN_DO => Some(Mode::Do),
             _ => None,
         };
-        if let Some(mode) = mode {
-            start_request(mode);
+        if let Some(mode) = mode
+            && start_request(mode)
+        {
             return;
         }
     }
@@ -1004,17 +1090,17 @@ fn on_phase() {
 }
 
 fn on_escape() {
-    tts::stop();
     if phase() == Phase::Idle {
         info!("Esc: the voice is cut short");
-        with_app(|app| {
-            if let Some(overlay) = &app.overlay {
-                overlay.hide();
-            }
-        });
-        return;
+    } else {
+        info!("Esc: request cancelled");
     }
-    info!("Esc: request cancelled");
+    drop_request();
+}
+
+/// Cancels the request that runs, if any, says no more of an answer and clears the screen.
+fn drop_request() {
+    tts::stop();
     RELISTEN.store(0, Ordering::Relaxed);
     with_app(|app| {
         app.flags.cancel.store(true, Ordering::Relaxed);
@@ -1835,6 +1921,27 @@ mod tests {
         let running = Running::open(short.id()).unwrap();
         assert!(running.ended_within(Duration::from_secs(20)));
         assert!(matches!(short.try_wait(), Ok(Some(_))), "it had ended");
+    }
+
+    #[test]
+    fn a_locked_pc_does_not_listen_and_an_unlocked_one_does_as_before() {
+        use windows::Win32::UI::WindowsAndMessaging::WTS_REMOTE_DISCONNECT;
+        let mut lock = Lock {
+            locked: false,
+            listened: false,
+        };
+        assert_eq!(lock.change(WTS_SESSION_LOCK, true), OnLock::Stop);
+        assert!(lock.locked);
+        // Said twice, or another change of the session (a remote desktop that disconnects).
+        assert_eq!(lock.change(WTS_SESSION_LOCK, false), OnLock::Nothing);
+        assert_eq!(lock.change(WTS_REMOTE_DISCONNECT, false), OnLock::Nothing);
+        assert!(lock.locked);
+        assert_eq!(lock.change(WTS_SESSION_UNLOCK, false), OnLock::Listen);
+        assert!(!lock.locked);
+        // With the wake word off, a request is dropped all the same and nothing listens after.
+        assert_eq!(lock.change(WTS_SESSION_LOCK, false), OnLock::Stop);
+        assert_eq!(lock.change(WTS_SESSION_UNLOCK, false), OnLock::Nothing);
+        assert!(!lock.locked);
     }
 
     #[test]

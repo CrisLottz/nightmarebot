@@ -69,6 +69,25 @@ pub fn wants_teaching(text: &str) -> bool {
     TEACH_STARTS.iter().any(|t| starts_with_words(&plain, t))
 }
 
+/// Whether a request is for a lesson and nothing else: "enséñame a exportar", "show me how…".
+/// The same starts also ask what is there: "enséñame el error", "tell me how many there are",
+/// "dime cómo se llama el documento".
+pub fn wants_lesson(text: &str) -> bool {
+    let plain = without_fillers(text);
+    match plain.split_whitespace().collect::<Vec<_>>().as_slice() {
+        ["ensename" | "enseñame", next, ..] => matches!(*next, "a" | "como" | "donde" | "paso"),
+        ["tell", "me", "how" | "where", next, ..] => {
+            matches!(*next, "to" | "i" | "you" | "can" | "do")
+        }
+        ["dime", "como", "se", verb, ..] => !matches!(*verb, "llama" | "titula" | "ve" | "lee"),
+        ["dime", "como" | "donde", next, ..] => !matches!(
+            *next,
+            "esta" | "estan" | "va" | "van" | "dice" | "sale" | "aparece" | "pone"
+        ),
+        _ => wants_teaching(text),
+    }
+}
+
 /// Words a spoken request may start with that say nothing yet: "please", "okay", "oye"…
 const FILLERS: &[&str] = &[
     "please",
@@ -198,6 +217,16 @@ const COMMAND_VERBS: &[&str] = &[
     "zoom",
     "undo",
     "redo",
+    "share",
+    "record",
+    "capture",
+    "lock",
+    "dim",
+    "extend",
+    "duplicate",
+    "rotate",
+    "arrange",
+    "print",
     "abre",
     "abrir",
     "cierra",
@@ -277,6 +306,43 @@ const COMMAND_VERBS: &[&str] = &[
     "deshaz",
     "rehaz",
     "llevame",
+    "comparte",
+    "compartir",
+    "graba",
+    "grabar",
+    "bloquea",
+    "bloquear",
+    "proyecta",
+    "extiende",
+    "duplica",
+    "gira",
+    "organiza",
+    "acomoda",
+    "imprime",
+];
+
+/// Verbs of a command that only look at something: "busca el error en mi pantalla".
+const LOOK_VERBS: &[&str] = &[
+    "check", "show", "find", "search", "busca", "buscar", "muestra",
+];
+
+/// A command as it follows "quiero que…".
+const ASKED_VERBS: &[&str] = &[
+    "abras",
+    "cierres",
+    "guardes",
+    "cambies",
+    "compartas",
+    "muevas",
+    "pongas",
+    "borres",
+    "envies",
+    "mandes",
+    "copies",
+    "minimices",
+    "maximices",
+    "grabes",
+    "imprimas",
 ];
 
 /// Whether a request asks for something to be done ("open File Explorer", "abre el explorador y
@@ -292,6 +358,40 @@ pub fn is_command(text: &str) -> bool {
         return false;
     }
     COMMAND_VERBS.iter().any(|v| starts_with_verb(&plain, v))
+}
+
+/// Whether a request is a command that does something, not one that only looks: "guarda el
+/// documento que tengo abierto" does, and "¿puedes ver mis dos pantallas?" does not. After "can
+/// you" the verb has to be a known one, as those requests are as often a question.
+fn is_order(text: &str) -> bool {
+    let plain = without_fillers(text);
+    let polite = POLITE_STARTS
+        .iter()
+        .find_map(|p| plain.strip_prefix(p).filter(|rest| rest.starts_with(' ')));
+    let asked = match polite {
+        Some(rest) => without_fillers(rest),
+        None if is_command(text) => plain,
+        None => return false,
+    };
+    let words: Vec<&str> = asked.split_whitespace().collect();
+    match words.as_slice() {
+        // "Ve mi pantalla" looks; "ve a la ventana que tengo abierta" goes.
+        ["ve", next, ..] => matches!(*next, "a" | "al"),
+        // "Haz un resumen de mi pantalla" is answered.
+        ["haz" | "hacer" | "make", rest @ ..]
+            if rest
+                .iter()
+                .any(|w| matches!(*w, "resumen" | "summary" | "lista" | "list")) =>
+        {
+            false
+        }
+        [verb, ..] => {
+            !LOOK_VERBS.contains(verb)
+                && (ASKED_VERBS.contains(verb)
+                    || COMMAND_VERBS.iter().any(|v| starts_with_verb(&asked, v)))
+        }
+        [] => false,
+    }
 }
 
 /// The request in plain words, without the fillers it may start with.
@@ -570,7 +670,12 @@ pub fn yes_or_no(text: &str) -> Option<bool> {
 }
 
 /// Whether a question is about the whole screen: "what do I have open?", "resume mi pantalla".
+/// A command or a lesson that only mentions it is not one ("cambia el fondo de mi pantalla",
+/// "enséñame a compartir mi pantalla").
 pub fn wants_screen(text: &str) -> bool {
+    if is_order(text) || wants_lesson(text) {
+        return false;
+    }
     let plain = format!(" {} ", apps::plain(text));
     SCREEN_PHRASES
         .iter()
@@ -758,13 +863,55 @@ const CLEAR_STARTS: &[&str] = &[
     "limpia las marcas",
 ];
 
-/// Whether a request asks to clear the drawings (checked before commands: "borra" is one).
+/// What may follow them and still be only that: "borra los dibujos de la pantalla, por favor",
+/// "remove the marks you made".
+const CLEAR_ENDS: &[&str] = &[
+    "de",
+    "from",
+    "off",
+    "on",
+    "in",
+    "en",
+    "pantalla",
+    "screen",
+    "mi",
+    "my",
+    "ya",
+    "ahora",
+    "now",
+    "por",
+    "favor",
+    "porfa",
+    "please",
+    "todo",
+    "todos",
+    "todas",
+    "all",
+    "que",
+    "hiciste",
+    "pusiste",
+    "dibujaste",
+    "you",
+    "made",
+    "drew",
+    "put",
+];
+
+/// Whether a request asks to clear the drawings (checked before commands: "borra" is one). Only
+/// the whole of it: "quita las marcas de agua" is about the document.
 pub fn wants_clear(text: &str) -> bool {
     let plain = without_fillers(text);
     matches!(
         plain.as_str(),
         "clear" | "limpia" | "limpiar" | "borra todo"
-    ) || CLEAR_STARTS.iter().any(|c| starts_with_words(&plain, c))
+    ) || CLEAR_STARTS
+        .iter()
+        .any(|c| starts_with_words(&plain, c) && only_ends_with(&plain[c.len()..], CLEAR_ENDS))
+}
+
+/// Whether what is left of a request after the words that matter is only `ends`.
+pub fn only_ends_with(rest: &str, ends: &[&str]) -> bool {
+    rest.split_whitespace().all(|w| ends.contains(&w))
 }
 
 /// Questions that start like an answer but ask what to use, so they are pointed at: "what do I
@@ -977,6 +1124,54 @@ mod tests {
             !wants_screen("Open the screen settings"),
             "no phrase about the screen"
         );
+        for asks in [
+            "¿Puedes ver mis dos pantallas?",
+            "Can you see both screens?",
+            "¿Puedes decirme qué tengo abierto?",
+            "Quiero que me digas qué tengo abierto",
+            "Busca el error en mi pantalla",
+            "Check my screen",
+            "Take a look at my screen",
+            "Ve mi pantalla y dime qué falla",
+            "Enséñame lo que tengo abierto",
+            "Haz un resumen de mi pantalla",
+            "Can you make a summary of my screen?",
+            "¿Puedes darme un resumen de lo que tengo abierto?",
+            "Tell me how many windows I have open",
+            "Dime cómo se llama el documento que tengo abierto",
+        ] {
+            assert!(wants_screen(asks), "{asks}");
+        }
+        for does in [
+            "Guarda el documento que tengo abierto",
+            "¿Puedes guardar el documento que tengo abierto?",
+            "Quiero que guardes el documento que tengo abierto",
+            "Could you please close all my windows?",
+            "Cambia el fondo de mi pantalla",
+            "Share my screen in Teams",
+            "Comparte mi pantalla",
+            "Close all my windows",
+            "Ve a la ventana que tengo abierta",
+        ] {
+            assert!(!wants_screen(does), "{does}");
+            assert!(is_command(does), "{does}");
+        }
+        for lesson in [
+            "Enséñame a compartir mi pantalla",
+            "Show me how to share my screen",
+            "Enséñame a exportar a PDF en Word",
+            "Dime cómo comparto mi pantalla",
+            "Dime cómo se exporta a PDF en Word",
+        ] {
+            assert!(wants_lesson(lesson) && !wants_screen(lesson), "{lesson}");
+        }
+        for shown in [
+            "Enséñame el error en Word",
+            "Dime dónde dice el total en Word",
+            "Tell me how much the invoice in Word adds up to",
+        ] {
+            assert!(!wants_lesson(shown), "{shown}");
+        }
         let notepad = ["Notepad".to_string(), "Bloc de notas".to_string()];
         assert!(names_window(
             "What does the error in Notepad say?",
@@ -1058,6 +1253,17 @@ mod tests {
         assert!(wants_clear("Clear."));
         assert!(wants_clear("Ok, limpia la pantalla"));
         assert!(!wants_clear("Borra el archivo"));
+        assert!(wants_clear("Borra los dibujos de la pantalla, por favor"));
+        assert!(wants_clear("Remove the marks you made"));
+        for other in [
+            "Quita las marcas de agua",
+            "Clear the screen recordings",
+            "Borra los dibujos del documento",
+            "Limpia la pantalla del juego",
+        ] {
+            assert!(!wants_clear(other), "{other}");
+            assert_eq!(of(other), Intent::Do, "{other}");
+        }
         assert_eq!(of("Y ahora ciérralo"), Intent::Do);
         assert_eq!(of("Ábrelo"), Intent::Do);
         assert_eq!(of("Tradúcelo al inglés"), Intent::Answer);

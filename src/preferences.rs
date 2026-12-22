@@ -12,6 +12,7 @@ use anyhow::{Context, Result};
 
 use crate::apps;
 use crate::config::config_dir;
+use crate::intent;
 
 /// At most this many preferences reach the model, the newest ones.
 const MOST: usize = 20;
@@ -44,7 +45,7 @@ const REMEMBER_STARTS: &[&str] = &[
     "ten en cuenta que",
 ];
 
-/// Requests that empty the preferences.
+/// Requests that empty the preferences, when nothing else follows (see `FORGET_ENDS`).
 const FORGET_STARTS: &[&str] = &[
     "forget what i told you",
     "forget my preferences",
@@ -54,6 +55,13 @@ const FORGET_STARTS: &[&str] = &[
     "olvida mis preferencias",
     "olvida todo",
     "olvida todas mis preferencias",
+];
+
+/// What may follow them: "olvida todo lo que te dije, por favor". "Olvida todo eso y abre
+/// Spotify" is another request, and what was kept stays.
+const FORGET_ENDS: &[&str] = &[
+    "lo", "que", "te", "dije", "sobre", "mi", "antes", "ya", "ahora", "por", "favor", "porfa", "i",
+    "told", "you", "about", "me", "before", "now", "please",
 ];
 
 /// Words a request may start with that say nothing yet.
@@ -90,7 +98,10 @@ pub fn command(text: &str) -> Option<Command> {
             .strip_prefix(phrase)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
     };
-    if FORGET_STARTS.iter().any(|f| starts(f)) {
+    if FORGET_STARTS
+        .iter()
+        .any(|f| starts(f) && intent::only_ends_with(&plain[f.len()..], FORGET_ENDS))
+    {
         return Some(Command::Forget);
     }
     let phrase = REMEMBER_STARTS.iter().find(|r| starts(r))?;
@@ -227,6 +238,19 @@ mod tests {
             Some(Command::Remember("Abre los PDF con Edge".into()))
         );
         assert_eq!(command("Olvida lo que te dije"), Some(Command::Forget));
+        for all in [
+            "Olvida todo lo que te dije, por favor",
+            "Forget everything I told you",
+        ] {
+            assert_eq!(command(all), Some(Command::Forget), "{all}");
+        }
+        for other in [
+            "Olvida todo eso y abre Spotify",
+            "Forget everything and open Notepad",
+            "Olvida lo que te dije del correo",
+        ] {
+            assert_eq!(command(other), None, "{other}");
+        }
         assert_eq!(
             command("Please forget my preferences."),
             Some(Command::Forget)

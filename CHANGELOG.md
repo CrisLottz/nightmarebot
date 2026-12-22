@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- Claude Opus 5.6 and Claude Sonnet 5.6 work, with their prices, and a Claude model Wayfinder does not know is asked with a setting all the newer ones accept (#169, closes #115).
 - Esc or the name now stops a question to Claude at once, an answer that takes too long is given up in about a minute instead of half an hour, a key saved again is used from the next request, and the monthly limit also holds for questions that were cancelled or never answered (#168, closes #149).
 - Every answer from a paid endpoint now counts toward the monthly limit, also one that comes back empty, cut off or not as JSON (#167, closes #114).
 - Save in the settings window writes only what you changed in it: a model picked in the menu, a preference added by voice or a line edited by hand while the window was open now stays, and finishing the Setup no longer drops the changes you had not saved (#166, closes #113).

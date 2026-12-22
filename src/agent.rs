@@ -821,7 +821,11 @@ fn steps_until_the_end(
             info!("going on in \"{}\" ({})", front.title, front.app);
             window = screen::current(&front).unwrap_or(front);
             // "Abre Spotify", "ve a la calculadora": being there is the task, no need to ask.
-            if queue.is_empty() && is_just_going_to(task.request) {
+            let app = match steps.last() {
+                Some(s) if s.action == "open" => s.name.as_str(),
+                _ => "",
+            };
+            if queue.is_empty() && is_just_going_to(task.request, app, &window) {
                 return Ok(Ending::Done(step.reply.clone()));
             }
             if !switched {
@@ -1791,12 +1795,15 @@ fn open_in_vm(
     Err(say.app_not_front.replace("{app}", &name))
 }
 
-/// Whether a request only asks to get to an app or a window ("abre Spotify", "ve a la
-/// calculadora", "abre la configuración de Bluetooth"): being there is the whole task.
-fn is_just_going_to(request: &str) -> bool {
+/// Whether a request only asks to get to the place just reached ("abre Spotify", "ve a la
+/// calculadora", "abre la configuración de Bluetooth"): being there is the whole task. What it
+/// names has to be that app, that window or that Settings page and nothing more: "abre el chat
+/// de Ana" opens the chat app first, and goes on. `opened` is the app the step opened, by the
+/// name the model gave it, or empty when it switched to `window`.
+fn is_just_going_to(request: &str, opened: &str, window: &ForegroundWindow) -> bool {
     let plain = apps::plain(request);
     let words: Vec<&str> = plain.split_whitespace().collect();
-    let rest = match words.as_slice() {
+    let mut place = match words.as_slice() {
         [go, to, rest @ ..]
             if matches!(
                 *go,
@@ -1815,12 +1822,39 @@ fn is_just_going_to(request: &str) -> bool {
         }
         _ => return false,
     };
-    const MORE: &[&str] = &[
-        "y", "e", "and", "luego", "then", "despues", "entonces", "tras", "after", "ademas", "also",
-        "para", "to", "en", "in", "on", "at", "with", "con", "que", "that", "where", "donde",
-        "busca", "search", "escribe", "write", "pon", "play",
-    ];
-    !rest.is_empty() && rest.len() <= 4 && !rest.iter().any(|w| MORE.contains(w))
+    // "Ve a la ventana del bloc de notas", "open the Notepad window, please".
+    while let [
+        "ventana" | "programa" | "de" | "del" | "mi" | "mis" | "my" | "los" | "las",
+        rest @ ..,
+    ] = place
+    {
+        place = rest;
+    }
+    while let [
+        rest @ ..,
+        "window" | "program" | "please" | "now" | "por" | "favor" | "ahora",
+    ] = place
+    {
+        place = rest;
+    }
+    if place.is_empty() {
+        return false;
+    }
+    let place = place.join(" ");
+    // Settings opens on the page the request names (`open_app`).
+    if apps::is_settings(opened) {
+        return apps::is_settings_place(&place);
+    }
+    // The part of a title that says what is open: a folder, a document, a contact.
+    let title = [" – ", " — ", " | "]
+        .iter()
+        .fold(window.title.clone(), |t, dash| t.replace(dash, " - "));
+    let shown = title.split(" - ").any(|part| apps::plain(part) == place);
+    apps::plain(opened) == place
+        || shown
+        || apps::names_of(&place)
+            .iter()
+            .any(|name| is_window_of(name, window))
 }
 
 /// Whether a request asks for another window of an app rather than the one already open.
@@ -2492,15 +2526,57 @@ mod tests {
 
     #[test]
     fn a_request_that_only_goes_somewhere_ends_there() {
-        assert!(is_just_going_to("Ve a Spotify."));
-        assert!(is_just_going_to("Abre el bloc de notas"));
-        assert!(is_just_going_to("Abre la configuración de Bluetooth."));
-        assert!(is_just_going_to("open Notepad"));
-        assert!(is_just_going_to("go to the calculator"));
-        assert!(!is_just_going_to("Abre la calculadora y calcula 12 por 8"));
-        assert!(!is_just_going_to("abre Chrome en YouTube"));
-        assert!(!is_just_going_to("open Notepad to write a list"));
-        assert!(!is_just_going_to("¿Dónde está el historial?"));
+        let spotify = window("Artist - Song", "Spotify.exe");
+        let notepad = window("Untitled - Notepad", "Notepad.exe");
+        let calculator = window("Calculator", "CalculatorApp.exe");
+        let settings = window("Settings", "SystemSettings.exe");
+        let browser = window("New tab - Google Chrome", "chrome.exe");
+        let chats = window("WhatsApp", "WhatsApp.exe");
+        let files = window("Home - File Explorer", "explorer.exe");
+        let mail = window("Inbox - Outlook", "olk.exe");
+        for (request, opened, reached) in [
+            ("Ve a Spotify.", "Spotify", &spotify),
+            // By another name than Windows' own, or the model's.
+            ("Abre el bloc de notas", "Notepad", &notepad),
+            ("go to the calculator", "", &calculator),
+            ("ve a la calculadora", "", &calculator),
+            ("Abre los archivos", "File Explorer", &files),
+            ("open Notepad", "Notepad", &notepad),
+            ("Ve a la ventana del bloc de notas", "", &notepad),
+            ("open Google Chrome, please", "Chrome", &browser),
+            ("Abre la configuración de Bluetooth.", "Settings", &settings),
+            ("abre los ajustes", "configuración", &settings),
+            ("abre el bluetooth", "configuración de Bluetooth", &settings),
+            // The folder is what the window shows.
+            (
+                "Go to my downloads",
+                "",
+                &window("Downloads - File Explorer", "explorer.exe"),
+            ),
+        ] {
+            assert!(is_just_going_to(request, opened, reached), "{request}");
+        }
+        for (request, opened, reached) in [
+            ("Abre el chat de Ana", "WhatsApp", &chats),
+            ("Abre la carpeta Descargas", "File Explorer", &files),
+            ("Go to my downloads", "File Explorer", &files),
+            ("Open my last email", "Outlook", &mail),
+            ("Abre la configuración de Chrome", "Chrome", &browser),
+            ("Abre la configuración de mi correo", "Settings", &settings),
+            // The Settings window was open on another page.
+            ("Abre la configuración de Bluetooth", "", &settings),
+            (
+                "Abre la calculadora y calcula 12 por 8",
+                "Calculator",
+                &calculator,
+            ),
+            ("abre Chrome en YouTube", "Chrome", &browser),
+            ("open Notepad to write a list", "Notepad", &notepad),
+            ("¿Dónde está el historial?", "", &browser),
+            ("abre", "Notepad", &notepad),
+        ] {
+            assert!(!is_just_going_to(request, opened, reached), "{request}");
+        }
     }
 
     #[test]

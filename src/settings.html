@@ -370,7 +370,7 @@ O["config.ui_language"] = O.lang;
 
 let S = null;      // what the app sent
 let cur = null;    // what the window shows: { config, state, prefs, autostart }
-let saved = "";    // `cur` as it was saved, to tell what changed
+let saved = "";    // `cur` as it was read, to tell what changed: only that is written
 let lang = "es";
 let t = T.es;
 let section = "general";
@@ -428,10 +428,29 @@ function changed() {
 }
 const accentOf = () => (/^#[0-9a-fA-F]{6}$/.test(get(cur, "config.accent") || "") ? cur.config.accent : "#ff3d7f");
 
+// What the user changed in the window: what it read, and what it shows now.
+const changes = () => ({ was: JSON.parse(saved), now: cur });
+
 async function load() {
-  S = await api("snapshot");
+  show(await api("snapshot"));
+}
+
+// The settings changed under the page: it reads them again and keeps what is not saved yet.
+async function refresh() {
+  let sent, r;
+  do {
+    sent = snapshotOf();
+    r = await api("refresh", changes());
+  } while (snapshotOf() !== sent);   // Something was changed meanwhile: again, with it.
+  show(r.snapshot, r.now);
+}
+
+function show(snapshot, now) {
+  S = snapshot;
   cur = { config: S.config, state: S.state, prefs: S.preferences, autostart: S.autostart };
   saved = snapshotOf();
+  // Into the same fields, in the same order: `saved` is compared as text.
+  if (now) for (const part of Object.keys(cur)) cur[part] = now[part];
   lang = S.lang === "en" ? "en" : "es";
   t = T[lang];
   document.documentElement.lang = lang;
@@ -753,11 +772,11 @@ async function setupPoll() {
     clearInterval(setup.timer);
     setup.timer = 0;
     if (setup.job.written) {
-      // The settings changed under the page: it reads them again, so a later Save keeps the
-      // new paths, and the panel asks for the plan again, which shows them as yours.
+      // The paths are in the settings now: the panel asks for the plan again, which shows them
+      // as yours.
       setup.picked = null;
       setup.plan = null;
-      await load().catch((e) => toast(e.message, true));
+      await refresh().catch((e) => toast(e.message, true));
       toast(t.setupWritten);
       return;
     }
@@ -851,7 +870,7 @@ function templates() {
 async function save() {
   if ($("#save").disabled) return;
   try {
-    const r = await api("save", { config: cur.config, state: cur.state, preferences: cur.prefs, autostart: cur.autostart });
+    const r = await api("save", changes());
     await load();
     toast(r.restart ? t.savedRestart : t.saved);
   } catch (e) { toast(`${t.notSaved}: ${e.message}`, true); }

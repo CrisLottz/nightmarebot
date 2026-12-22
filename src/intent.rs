@@ -473,14 +473,18 @@ const SCREEN_PHRASES: &[&str] = &[
     "ventanas abiertas",
 ];
 
-/// The answer to "shall I send it?": `Some(true)` for yes, `Some(false)` for a plain no, `None`
-/// for anything else ("no, ponle un saludo"), which is more to the task.
+/// The answer to "shall I send it?": `Some(true)` only for a plain yes, `Some(false)` for a plain
+/// no, `None` for anything else ("yes, but change the date", "send it to Pedro instead"), which is
+/// more to the task. A message sent by mistake cannot be taken back, so each word has to be known:
+/// one that is not makes the answer more than a yes or a no.
 pub fn yes_or_no(text: &str) -> Option<bool> {
     const YES: &[&str] = &[
         "si",
+        "sip",
         "yes",
         "yeah",
         "yep",
+        "yup",
         "sure",
         "ok",
         "okay",
@@ -488,47 +492,77 @@ pub fn yes_or_no(text: &str) -> Option<bool> {
         "dale",
         "claro",
         "envialo",
+        "enviala",
+        "enviaselo",
         "envia",
         "enviar",
         "mandalo",
+        "mandala",
+        "mandaselo",
         "manda",
         "send",
         "hazlo",
+        "do",
         "adelante",
         "correcto",
+        "correct",
+        "perfecto",
+        "perfect",
+        "exacto",
+        "absolutely",
+        "confirmo",
         "listo",
         "afirmativo",
         "go",
     ];
+    // Words that change nothing in a plain yes: "sí, por favor, envía el mensaje ya".
+    const WITH_YES: &[&str] = &[
+        "it", "that", "this", "message", "email", "mail", "ahead", "now", "right", "away",
+        "please", "thanks", "thank", "you", "and", "so", "hey", "well", "of", "course", "mensaje",
+        "correo", "lo", "eso", "asi", "que", "esta", "bien", "muy", "ya", "ahora", "mismo", "por",
+        "favor", "porfa", "supuesto", "gracias", "y", "bueno", "oye", "pues",
+    ];
+    // "Don't" is read as "don t": the apostrophe is not a letter.
     const NO: &[&str] = &[
         "no",
         "nope",
         "nah",
+        "not",
+        "don",
+        "dont",
+        "never",
+        "nunca",
         "cancel",
         "cancela",
         "cancelalo",
         "para",
         "espera",
+        "esperate",
+        "wait",
+        "hold",
         "detente",
         "stop",
+        "dejalo",
+        "olvidalo",
         "negativo",
     ];
-    // Words that may go with a plain no: "no, no lo envíes todavía".
+    // Words that may go with a plain no: "no, no lo envíes todavía", "I'm not sure".
     const WITH_NO: &[&str] = &[
-        "lo", "envies", "mandes", "todavia", "aun", "ya", "mejor", "gracias", "it", "dont", "send",
-        "yet", "thanks", "por", "favor", "please",
+        "lo", "la", "envies", "mandes", "hagas", "nada", "todavia", "aun", "ya", "ahora", "mejor",
+        "gracias", "claro", "que", "bueno", "pues", "oye", "y", "por", "favor", "porfa", "un",
+        "momento", "segundo", "estoy", "seguro", "segura", "t", "it", "do", "that", "send", "yet",
+        "now", "on", "a", "moment", "second", "minute", "i", "m", "am", "sure", "want", "to",
+        "please", "thanks", "ok", "okay", "so", "and", "hey", "well",
     ];
-    let plain = without_fillers(text);
+    let plain = apps::plain(text);
     let words: Vec<&str> = plain.split_whitespace().collect();
-    if words.is_empty() {
-        return None;
-    }
+    let only = |a: &[&str], b: &[&str]| words.iter().all(|w| a.contains(w) || b.contains(w));
     if words.iter().any(|w| NO.contains(w)) {
-        let plain_no =
-            words.len() <= 6 && words.iter().all(|w| NO.contains(w) || WITH_NO.contains(w));
-        return plain_no.then_some(false);
+        return only(NO, WITH_NO).then_some(false);
     }
-    (words.len() <= 6 && words.iter().any(|w| YES.contains(w))).then_some(true)
+    // Asked back ("send it?") it is a doubt, or Wayfinder's own question heard again.
+    let yes = words.iter().any(|w| YES.contains(w)) && only(YES, WITH_YES) && !text.contains('?');
+    yes.then_some(true)
 }
 
 /// Whether a question is about the whole screen: "what do I have open?", "resume mi pantalla".
@@ -713,6 +747,64 @@ mod tests {
         assert_eq!(yes_or_no("No, ponle un saludo primero"), None);
         assert_eq!(yes_or_no("Cámbialo a mañana"), None);
         assert_eq!(yes_or_no(""), None);
+    }
+
+    #[test]
+    fn only_a_plain_yes_sends() {
+        for yes in [
+            "Ok",
+            "Okay.",
+            "Sí, dale",
+            "Sí, sí, por favor, envíalo ya",
+            "Claro que sí",
+            "Bueno, envíalo",
+            "Envía el mensaje",
+            "Mándalo ahora",
+            "Send it",
+            "Send it now, please",
+            "Yes, please.",
+            "Yeah, go ahead",
+            "Do it",
+            "Sure",
+            "¡Hazlo!",
+        ] {
+            assert_eq!(yes_or_no(yes), Some(true), "{yes}");
+        }
+        for no in [
+            "Don't send it",
+            "Don’t send it",
+            "Do not send it",
+            "Wait, don't send it",
+            "Not sure",
+            "I'm not sure",
+            "Not yet",
+            "Never",
+            "Wait",
+            "Ok, no",
+            "Mejor no",
+            "No estoy seguro",
+            "Espera un momento",
+            "No lo mandes",
+        ] {
+            assert_eq!(yes_or_no(no), Some(false), "{no}");
+        }
+        // More to the task: it is planned again, and asked again before anything goes.
+        for more in [
+            "Go back",
+            "Yes, but change the date",
+            "Sí, pero ponle un saludo",
+            "Dale, pero quita lo último",
+            "Envíalo mañana a las 8",
+            "Send it to Pedro instead",
+            "Send it tomorrow",
+            "Envía otro mensaje",
+            "A ver si está bien",
+            "¿Lo envío?",
+            "Send it?",
+            "Ya",
+        ] {
+            assert_eq!(yes_or_no(more), None, "{more}");
+        }
     }
 
     #[test]

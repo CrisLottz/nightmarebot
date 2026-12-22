@@ -412,7 +412,10 @@ You need Windows 10 or 11, a GPU with 8 GB of VRAM, and:
 - `llama-server` from a llama.cpp release (the `win-vulkan-x64` build), and the Holo3.1-4B GGUF model with its `mmproj` file;
 - `whisper-server` from whisper.cpp built with Vulkan, and a Whisper model (`ggml-large-v3-turbo.bin`).
 
-Then:
+Then get Wayfinder itself, either way:
+
+- **Download it.** From 0.8.0 on, each version is on the [Releases](https://github.com/CrisLottz/wayfinder/releases) page as a zip with the three programs and `Install.cmd`. Unblock the zip (right-click → Properties → **Unblock**), unzip it, and run `Install.cmd`, which does the `--install` below. The programs are not signed, so Windows may say "Windows protected your PC": choose **More info**, then **Run anyway**. The release page gives the zip's SHA-256.
+- **Build it**, with Rust and the Visual Studio Build Tools (the Windows SDK's `rc.exe` puts the icon into the programs):
 
 ```powershell
 cargo build --release

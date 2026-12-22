@@ -27,16 +27,19 @@ struct VerboseJson {
 }
 
 /// Whisper's prompt for each language: requests of the kind Wayfinder hears, so their words (and
-/// the language) come out right over a poor microphone.
+/// the language) come out right over a poor microphone. Whisper reads it as the text just before
+/// what it hears, so its end weighs most on how a request begins: it ends with a request that
+/// opens something, the most common start, and the stop word comes first. Ending with "Para."
+/// made a request that began with "Abre…" come out as "Para…".
 fn prompt(lang: Language, vocabulary: &[String]) -> String {
     let mut prompt = match lang {
         Language::Spanish => {
-            "Abre la calculadora y saca la raíz cuadrada de 144. Abre la configuración de \
-             Bluetooth, el bloc de notas y el explorador de archivos. Escribe una lista. Para."
+            "Para. Abre la calculadora y saca la raíz cuadrada de 144. Escribe una lista. Abre \
+             la configuración de Bluetooth, el bloc de notas y el explorador de archivos."
         }
         Language::English => {
-            "Open the calculator and work out the square root of 144. Open Bluetooth settings, \
-             Notepad and File Explorer. Write a list. Stop."
+            "Stop. Open the calculator and work out the square root of 144. Write a list. Open \
+             Bluetooth settings, Notepad and File Explorer."
         }
     }
     .to_string();
@@ -245,6 +248,20 @@ mod tests {
         let twice = "Close it. Close it.";
         assert_eq!(without_repeats(twice), twice);
         assert_eq!(without_repeats("very very good"), "very very good");
+    }
+
+    #[test]
+    fn the_prompt_ends_with_a_request_that_opens() {
+        for (lang, opens) in [(Language::Spanish, "Abre "), (Language::English, "Open ")] {
+            let prompt = prompt(lang, &[]);
+            let last = prompt
+                .trim_end_matches('.')
+                .rsplit(". ")
+                .next()
+                .unwrap_or_default();
+            assert!(last.starts_with(opens), "{prompt}");
+        }
+        assert!(prompt(Language::Spanish, &["Obsidian".into()]).ends_with(" Obsidian."));
     }
 
     #[test]

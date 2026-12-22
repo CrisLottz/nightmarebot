@@ -337,10 +337,11 @@ fn steps_until_the_end(
             without_title_bar(&mut snapshot);
         }
         // Few controls (a game, a canvas, a remote desktop): the step is chosen from a picture
-        // of the window, and a click is a spot of it. Without a picture, opening an app,
-        // switching windows and keys still work; a step that needs a control ends the task.
+        // of the window, and a click is a spot of it, when the model reads pictures. Without a
+        // picture, opening an app, switching windows and keys still work; a step that needs a
+        // control ends the task.
         let bare = snapshot.elements.len() < MIN_ELEMENTS;
-        let picture = if bare && !task.teach && queue.is_empty() {
+        let picture = if bare && !task.teach && queue.is_empty() && brain.reads_pictures() {
             match screen::picture(&window, task.screenshot_max_side) {
                 Ok(png) => Some(png),
                 Err(e) => {

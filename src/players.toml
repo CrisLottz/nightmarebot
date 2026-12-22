@@ -1,0 +1,91 @@
+# The music and video players Wayfinder knows by name: how they are said, how Windows tells them
+# apart, and how to open them and their search. "Play Patience by Tame Impala" opens the player's
+# search for it straight away, so the model only has to play the top result.
+#
+# Add your own in %APPDATA%\wayfinder\players.toml, in the same format: a player with the same
+# name replaces the one here.
+#
+# name       how captions call it
+# said       how you say it (accents and capitals do not matter)
+# sessions   parts of its media session's app id (what Windows' media flyout shows)
+# processes  its program, for its own volume in the mixer
+# web        a player in a browser tab: the page that opens it. Its session and sound are the
+#            browser's.
+# open       a link the app registered, which opens it; without one, its Start menu entry
+# search     its search, with {query} for what to look for
+#
+# A search link goes in once it has been checked on the app's current version.
+
+[[player]]
+name = "Spotify"
+said = ["spotify"]
+sessions = ["spotify"]
+processes = ["spotify.exe"]
+open = "spotify:"
+search = "spotify:search:{query}"
+
+[[player]]
+name = "YouTube Music"
+said = ["youtube music", "you tube music", "yt music"]
+web = "https://music.youtube.com"
+search = "https://music.youtube.com/search?q={query}"
+
+[[player]]
+name = "YouTube"
+said = ["youtube", "you tube"]
+web = "https://www.youtube.com"
+search = "https://www.youtube.com/results?search_query={query}"
+
+[[player]]
+name = "SoundCloud"
+said = ["soundcloud", "sound cloud"]
+web = "https://soundcloud.com"
+search = "https://soundcloud.com/search?q={query}"
+
+[[player]]
+name = "Apple Music"
+said = ["apple music", "itunes"]
+sessions = ["applemusic", "itunes"]
+processes = ["applemusic.exe", "itunes.exe"]
+
+[[player]]
+name = "Amazon Music"
+said = ["amazon music"]
+sessions = ["amazon"]
+processes = ["amazon music.exe"]
+
+[[player]]
+name = "Deezer"
+said = ["deezer"]
+sessions = ["deezer"]
+processes = ["deezer.exe"]
+
+[[player]]
+name = "TIDAL"
+said = ["tidal"]
+sessions = ["tidal"]
+processes = ["tidal.exe"]
+
+[[player]]
+name = "VLC"
+said = ["vlc"]
+sessions = ["vlc"]
+processes = ["vlc.exe"]
+
+[[player]]
+name = "Media Player"
+said = ["media player", "reproductor multimedia"]
+sessions = ["zunemusic", "mediaplayer", "media.player"]
+processes = ["microsoft.media.player.exe", "wmplayer.exe"]
+
+[[player]]
+name = "foobar2000"
+said = ["foobar", "foobar2000"]
+sessions = ["foobar"]
+processes = ["foobar2000.exe"]
+
+[[player]]
+name = "MusicBee"
+said = ["musicbee", "music bee"]
+sessions = ["musicbee"]
+processes = ["musicbee.exe"]

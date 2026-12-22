@@ -152,7 +152,7 @@ Wayfinder is not tied to one model. List as many as you like under `[[models]]` 
 | --- | --- | --- |
 | **Local** | Any vision-language model that llama.cpp can run: a GGUF file and its `mmproj`. Holo3.1-4B, trained to use computers, is the default; a general model, Qwen3.5-4B, pointed as well from the accessibility list ([How well it points](#how-well-it-points)) | Free, on your GPU; nothing leaves your PC |
 | **Claude** | Any Claude model through the Anthropic API: Claude Haiku 5.5 for speed, Claude Sonnet 5.5 or Claude Opus 5.5 for long tasks and crowded windows | Paid per question, with a monthly limit; [private windows](#claude-optional-and-paid) never go to it |
-| **Other providers** | Not yet: OpenAI, Gemini, OpenRouter, Ollama and LM Studio endpoints are planned ([#66](https://github.com/CrisLottz/wayfinder/issues/66)) | |
+| **Any OpenAI-compatible endpoint** | In the cloud: OpenAI, Gemini's OpenAI endpoint, OpenRouter, Groq and the like. On your PC: Ollama, LM Studio, vLLM, a `llama-server` you start yourself ([Other providers](#other-providers)) | Cloud: paid per question, counted toward the same monthly limit when you give its price; private windows never go to it. On your PC (`localhost`): free and private |
 
 ```toml
 [[models]]                        # local: any vision model llama.cpp runs
@@ -163,10 +163,15 @@ mmproj = 'D:\Models\holo-3.1-4b\Holo-3.1-4B.mmproj-q8_0.gguf'
 [[models]]                        # Claude, through the Anthropic API
 name = "Claude Haiku 5.5 (cloud)"
 claude = "claude-haiku-5-5"
+
+[[models]]                        # any OpenAI-compatible endpoint: Ollama here
+name = "Qwen3-VL 8B (Ollama)"
+base_url = "http://localhost:11434/v1"
+api_model = "qwen3-vl:8b"
 ```
 
 - **Why a vision model.** Wayfinder reads a window's controls as text first, but answers in words and the screenshot path send a picture, so a local model is always started with its `mmproj`.
-- **Every answer parses.** Answers are forced into a JSON schema (llama.cpp's grammar, Claude's structured outputs), so even a small general model cannot return something Wayfinder cannot use. How *well* it does the job still depends on the model: `wayfinder-cli bench` measures yours on your own windows.
+- **Every answer parses.** Answers are forced into a JSON schema (llama.cpp's grammar, Claude's structured outputs, `response_format: json_schema` on an endpoint), so even a small general model cannot return something Wayfinder cannot use. An endpoint that does not take a schema is told it in words, and the JSON is read out of what it writes. How *well* it does the job still depends on the model: `wayfinder-cli bench` measures yours on your own windows.
 - **Bigger models.** One that does not fit in the GPU next to Whisper can keep part of its layers in RAM with `extra_args = ["-ngl", "24"]` in its entry: slower, but it runs. See [How fast a step is](#how-fast-a-step-is).
 - **A Claude model Wayfinder does not know** works too: give its price per million tokens with `input_price` and `output_price`, so the monthly limit can count it.
 
@@ -270,10 +275,13 @@ Media requests skip the model: Wayfinder knows them by their words and uses Wind
 | "Set volume to 30%", "sube el volumen", "baja la música", "mute" | Windows' volume |
 | "Baja el volumen de Spotify", "silencia YouTube" | That app's own volume in the mixer |
 | "What's playing?", "¿qué canción es esta?" | The title and the artist, said out loud |
+| "Play Patience by Tame Impala", "pon Kanye West en Spotify", "play Radiohead on shuffle" | Opens the player's search for it; the model only plays the top result |
 
 - **Which app:** the one you name ("pausa YouTube Music"), else the one playing, else the one Windows saw last. With nothing open, "play music" opens the default player (`[media] default_app`, Spotify unless you change it) and plays.
 - **Quiet over the music:** the answer is a short caption, except for "what's playing?". A request with other words in it ("pausa la descarga", "play Patience by Tame Impala") is not a media request and goes to the model as before. So does a verb alone ("skip", "pausa") while nothing plays, since it may mean a button in the window.
 - Shuffle, repeat and seeking depend on the app: when it does not offer them to Windows, the model does it in the app.
+- **Playing something by name** opens the search of the player named, the one in front, or the default one: Spotify's own search link, or the search page of YouTube Music, YouTube or SoundCloud. The model is told the search is open, so it plays the best match instead of finding the search box, typing and running it. "Pon…" counts only with a player named, a word such as "la canción" or "algo de", or a player in front, since it also means "put".
+- **The players** Wayfinder knows by name, with their search links, are data in [`src/players.toml`](src/players.toml). Add your own, or change one, in `%APPDATA%\wayfinder\players.toml` with the same format.
 
 ## Settings
 
@@ -349,6 +357,8 @@ When a task finishes, the steps that worked are kept as a lesson, without the wr
 With `enabled = true` under `[wake]` in the settings, say "Wayfinder" and then your request, in one breath or after a pause: "Wayfinder, ¿dónde veo el historial?". What you say after the name goes to the request exactly as if you had pressed the hotkey; "Wayfinder, hazlo…" does the task.
 
 **Only the name is listened for.** While the wake word is on, the microphone stays open (the Windows indicator stays on) and its sound goes to one place: a small network that knows one word. It keeps the last two seconds in memory to score them every 80 ms. Nothing is written, sent or transcribed until it hears the name. The icon's menu turns it off for as long as you like.
+
+**Bluetooth headphones.** A Bluetooth headset can only send its microphone in its hands-free mode, which plays everything in call quality: mono and muffled. While the wake word holds the microphone open, so does your music. **Listen for my name while music plays**, in the icon's menu and the settings, is on by default. Turn it off and Wayfinder lets the microphone go whenever something plays (Windows' media sessions say so), so the headset goes back to stereo; it listens for its name again as soon as nothing plays. Meanwhile the hotkey calls it: the headset takes about a second to switch, so a short tone tells you when to speak. The settings window warns you when the microphone it uses is a hands-free one. A separate microphone (USB, wired, the laptop's) avoids all of this.
 
 **What runs:** openWakeWord's two shared feature models — a melspectrogram and Google's speech embedding, 2.4 MB, downloaded on first use and checked against their SHA-256 — run inside Wayfinder through [tract](https://github.com/sonos/tract), in pure Rust. They feed a network of about 100,000 weights per name. All of it takes about 4 ms of one core every 80 ms.
 
@@ -432,6 +442,27 @@ monthly_limit_usd = 4.5
 - **Private windows never go to Claude.** A window in `private` is answered by the first local model in the list, which loads only then; with no local model, Wayfinder says so and does nothing.
 - **What it costs**: Wayfinder adds up each answer from the token counts the API returns, in `%LOCALAPPDATA%\wayfinder\claude_spend.json`, and stops asking Claude for the month at `monthly_limit_usd`. With Claude Haiku 5.5 (US$0.10 / US$0.50 per million tokens in and out) a question is about US$0.0005: a few dollars a month of daily use. A prepaid balance with auto-reload turned off is the limit that cannot be passed. `wayfinder-cli cloud status` shows the month so far; `wayfinder-cli cloud test` asks one short question.
 - **How**: the official [Anthropic Rust SDK](https://platform.claude.com/docs/en/cli-sdks-libraries/sdks/rust), the same prompts as the local model, and structured outputs for the JSON answer. The schema is the same on every step of a task, so the API compiles it once. Each model is asked not to think in the way it accepts: Claude Haiku 5.5 with thinking off, Claude Sonnet 5.5 with thinking only between tool calls (it refuses "off"), and Claude Opus 5.5, which cannot turn it off, at low effort.
+
+### Other providers
+
+Any model behind an OpenAI-compatible endpoint (`/v1/chat/completions`) is one more entry in the **Model** menu: give its address up to `/v1` and its name there.
+
+```toml
+[[models]]
+name = "My cloud model"
+base_url = "https://openrouter.ai/api/v1"   # or https://api.openai.com/v1, Gemini's, Groq's…
+api_model = "<the provider's name for it>"
+# input_price = …                           # US$ per million tokens, from the provider's page
+# output_price = …
+# vision = false                            # a model that does not read pictures
+# extra_body = { reasoning_effort = "minimal" }  # anything else the provider takes
+```
+
+- **The key** stays in the Windows Credential Manager, one per endpoint: `wayfinder-cli cloud key "My cloud model"`, then paste it (it is not shown). `WAYFINDER_API_KEY` works too. An endpoint on your PC needs none.
+- **Private windows**: an endpoint on another computer is treated like Claude, and never sees them; one on `localhost` answers them too, since nothing leaves your PC.
+- **What it costs**: with `input_price` and `output_price`, each answer is added up from the token counts the endpoint returns and counts toward `[claude] monthly_limit_usd`, the one limit for every paid model. Without them, Wayfinder cannot count what it spends: set your provider's own limit.
+- **What it must do**: read pictures, unless `vision = false`: then answers in words come from the window's text alone, and a window with no controls to read (the screenshot path) gets a clear "this model does not read pictures" instead. A reasoning model should be told not to think, or it can spend its whole answer thinking: with `extra_body`, such as `{ chat_template_kwargs = { enable_thinking = false } }` for llama.cpp and vLLM, or `{ reasoning_effort = "minimal" }` for OpenAI's reasoning models. Wayfinder says so when it happens.
+- **Providers differ**: one that refuses `temperature: 0`, `max_tokens` (OpenAI's reasoning models want `max_completion_tokens`) or `response_format` is asked again without it, and it is not sent again while Wayfinder runs. `wayfinder-cli cloud test --model "My cloud model"` asks one short question; `cloud status` lists each endpoint, its key and its price.
 
 ### Choosing a tier
 
@@ -579,16 +610,18 @@ A task step sends the model the window's controls (2,500 to 4,000 tokens for a b
 - [x] **Hyper-V guests**: a small agent inside the VM, reached over a Hyper-V socket.
 - [x] **Spoken answers**: Windows' voices or Kokoro on your PC, or Microsoft's online voices when you pick one.
 - [x] **Claude, optional**: a quick and a careful tier, a monthly limit, and private windows kept local.
+- [x] **Models from any provider**: OpenAI-compatible endpoints in the cloud or on your PC (Ollama, LM Studio), in the Model menu like Claude.
 - [x] **Do it from a screenshot** in windows without accessible controls: canvases, games, remote desktops, with risky clicks left to you.
 - [x] **A settings window, an installer with its own icon, and release builds** with each version from 0.8.0.
+- [x] **Music by voice**: skip, pause, volume, shuffle and "what's playing?" at once through Windows' media controls, and "play X" straight into the player's search.
 
 ### Next
 
 - [ ] **A first-run setup** that downloads llama.cpp, whisper.cpp and a model, checks them and sets their paths, so nobody has to place files by hand ([#67](https://github.com/CrisLottz/wayfinder/issues/67)).
-- [ ] **Models from any provider**: OpenAI-compatible endpoints such as OpenAI, Gemini, OpenRouter, Ollama and LM Studio, picked in the Model menu like Claude ([#66](https://github.com/CrisLottz/wayfinder/issues/66)).
 - [ ] **Opening apps and dragging inside a VM** ([#69](https://github.com/CrisLottz/wayfinder/issues/69)).
 - [ ] **Online voices streamed**, so they start sooner than the 4 s they take today ([#46](https://github.com/CrisLottz/wayfinder/issues/46)).
-- [ ] **Longer tasks that hold up**: a search-and-shuffle task in a music app that runs out of steps ([#45](https://github.com/CrisLottz/wayfinder/issues/45)), and lesson steps that cost fewer tokens ([#48](https://github.com/CrisLottz/wayfinder/issues/48)).
+- [ ] **Lesson steps that cost fewer tokens** ([#48](https://github.com/CrisLottz/wayfinder/issues/48)).
+- [ ] **Like or save the playing song by voice**, without ever removing one already saved ([#77](https://github.com/CrisLottz/wayfinder/issues/77)).
 
 Problems and ideas are tracked as [issues](https://github.com/CrisLottz/wayfinder/issues).
 

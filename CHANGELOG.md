@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- Pressing Down several times, clicking "+" five times or scrolling a long page no longer stops a task as stuck: only repeats that change nothing in the window count (#162, closes #101).
 - "Guarda el documento que tengo abierto" or "Share my screen in Teams" are done instead of answered, "Enséñame a exportar a PDF en Word" is a lesson even with Word open behind, and "quita las marcas de agua" or "olvida todo eso y abre Spotify" no longer clear the drawings or the preferences (#161, closes #145).
 - "Cancela la tarea", "Detén la tarea", "Stop that", "Cancel the task", "Párate" and the like stop a task, and answer no when Wayfinder asks whether to send (#160, closes #96).
 - "Open Ana's chat", "Abre la carpeta Descargas" or "Open my last email" no longer end as done when only the app has opened (#159, closes #99).

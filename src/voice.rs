@@ -27,6 +27,7 @@ use crate::claude::Claude;
 use crate::clock::Stamp;
 use crate::config::{Config, ModelChoice, State};
 use crate::conversation::{self, Conversation, Kind};
+use crate::endpoint::Endpoint;
 use crate::intent;
 use crate::journal::{self, Ended, Entry, Journal};
 use crate::lessons::{self, How, Lessons};
@@ -239,10 +240,14 @@ pub struct Assistant {
     heard: Option<String>,
     /// The last few exchanges, so a follow-up is understood (in memory only).
     conversation: Conversation,
+    /// What the next task is told besides the request (a player's search already open).
+    task_notes: Vec<String>,
     /// Says the answers out loud, on a thread of its own.
     speaker: tts::Speaker,
     /// The Claude client, made on the first request to a Claude model.
     claude: Option<Arc<Claude>>,
+    /// The endpoint's client, made on its first request: it remembers what the endpoint refused.
+    endpoint: Option<Arc<Endpoint>>,
 }
 
 /// The model picked in the tray menu, or the first one.
@@ -277,9 +282,11 @@ impl Assistant {
             vms: None,
             overlay,
             claude: None,
+            endpoint: None,
             last: None,
             heard: None,
             conversation: Conversation::default(),
+            task_notes: Vec::new(),
             speaker: tts::Speaker::new(),
         }
     }
@@ -295,13 +302,14 @@ impl Assistant {
         let model = chosen_model(&config);
         if model != self.model {
             info!("model: {}", model.name);
-            if model.is_claude() {
+            if !model.runs_here() {
                 // Its VRAM stays free until a private window needs the local model.
                 self.servers.llama.stop();
             }
         }
         if model != self.model || config.claude != self.config.claude {
             self.claude = None;
+            self.endpoint = None;
         }
         self.servers
             .reconfigure(&config, &local_for(&config, &model));
@@ -696,6 +704,16 @@ impl Assistant {
         // off in the menu, by asking for something to be done ("abre el explorador…"); a question
         // is answered by pointing. Just "hazlo" does what was shown last in this window.
         let obey = !State::load().obey_off;
+        // "Play Patience by Tame Impala": the player's search opens at once, and the model only
+        // has to play the top result instead of finding the search, typing and running it.
+        if (obey || mode == Mode::Do)
+            && agent::do_prefix(&text).is_none()
+            && let Some(search) =
+                media::search(&text, &self.config.media.default_app, &window.process)
+            && let Some(found) = self.open_search(&search, lang)
+        {
+            return self.do_task(&text, lang, found, flags, phase, DoAs::Auto);
+        }
         let (task, auto) = match (agent::do_prefix(&text), mode) {
             (Some(task), _) => (Some(task), false),
             (None, Mode::Do) => (Some(text.clone()), false),
@@ -838,6 +856,42 @@ impl Assistant {
         })
     }
 
+    /// Opens a player's search for a "play…" request, and turns shuffle on when it was asked
+    /// for. The player's window, in front; `None` when it did not open, and the model does it all.
+    fn open_search(&mut self, search: &media::Search, lang: Language) -> Option<ForegroundWindow> {
+        let found = match media::open_search(search) {
+            Ok(Some(window)) => window,
+            Ok(None) => {
+                info!(
+                    "media: {}'s search did not come to the front",
+                    search.player.name
+                );
+                return None;
+            }
+            Err(e) => {
+                warn!("media: opening {}'s search: {e:#}", search.player.name);
+                return None;
+            }
+        };
+        if search.shuffle {
+            let shuffle = media::Request {
+                action: media::Action::Shuffle(Some(true)),
+                player: Some(search.player),
+                bare: false,
+            };
+            let say = strings::for_language(lang);
+            if let Err(e) = media::run(&shuffle, &self.config.media.default_app, say) {
+                warn!("media: shuffle before playing: {e:#}");
+            }
+        }
+        self.task_notes.push(format!(
+            "{} is already open on its search for \"{}\": play the result that best matches \
+             the request (the top result, usually). Do not search again.",
+            search.player.name, search.query
+        ));
+        Some(found)
+    }
+
     /// Takes the drawings and the answer off the screen ("borra los dibujos").
     fn clear(&mut self, request: &str, lang: Language) -> Outcome {
         self.hide();
@@ -857,15 +911,16 @@ impl Assistant {
 
     /// Waits for the local model when it is the one answering and still loading, showing so.
     /// `None` when cancelled meanwhile; otherwise how long it waited.
+    /// Waits for Wayfinder's own model server when `runs_here` (the brain asks it).
     fn wait_for_local(
         &mut self,
-        local: bool,
+        runs_here: bool,
         loading: &str,
         thinking: &str,
         anchor: Option<Rect>,
         flags: &Flags,
     ) -> Result<Option<Duration>> {
-        if !local || self.servers.llama.is_ready() {
+        if !runs_here || self.servers.llama.is_ready() {
             return Ok(Some(Duration::ZERO));
         }
         let since = Instant::now();
@@ -899,7 +954,9 @@ impl Assistant {
         let private = self.is_private(&window);
         let (brain, local) = self.brain_for(private)?;
         let loading = format!("{}: {request}", say.loading);
-        let Some(waited) = self.wait_for_local(local, &loading, &thinking, anchor, flags)? else {
+        let Some(waited) =
+            self.wait_for_local(brain.runs_here(), &loading, &thinking, anchor, flags)?
+        else {
             return Ok(Outcome::Cancelled);
         };
         let mut notes = preferences::notes(&preferences::load());
@@ -1019,7 +1076,9 @@ impl Assistant {
             open.iter().filter(|(_, hidden)| *hidden).count()
         );
         let loading = format!("{}: {request}", say.loading);
-        let Some(waited) = self.wait_for_local(local, &loading, &thinking, anchor, flags)? else {
+        let Some(waited) =
+            self.wait_for_local(brain.runs_here(), &loading, &thinking, anchor, flags)?
+        else {
             return Ok(Outcome::Cancelled);
         };
         let mut notes = preferences::notes(&preferences::load());
@@ -1075,8 +1134,10 @@ impl Assistant {
         let private = self.is_private(&window);
         let (brain, local) = self.brain_for(private)?;
         let snapshot = screen::snapshot(&window, WORDS_ELEMENTS)?;
-        // Some windows draw nothing a capture can see (they come out black): the text alone then.
+        // Some windows draw nothing a capture can see (they come out black), and a text-only
+        // model reads none: the text alone then.
         let png = match screen::picture(&window, self.config.screenshot_max_side) {
+            Ok(_) if !brain.reads_pictures() => None,
             Ok(png) => Some(png),
             Err(e) => {
                 info!("no picture of the window for the answer: {e:#}");
@@ -1084,7 +1145,9 @@ impl Assistant {
             }
         };
         let loading = format!("{}: {request}", say.loading);
-        let Some(waited) = self.wait_for_local(local, &loading, &thinking, anchor, flags)? else {
+        let Some(waited) =
+            self.wait_for_local(brain.runs_here(), &loading, &thinking, anchor, flags)?
+        else {
             return Ok(Outcome::Cancelled);
         };
         let mut notes = preferences::notes(&preferences::load());
@@ -1149,7 +1212,7 @@ impl Assistant {
         });
         let private = self.is_private(&window);
         let (brain, local) = self.brain_for(private)?;
-        if local && !self.servers.llama.is_ready() {
+        if brain.runs_here() && !self.servers.llama.is_ready() {
             self.show(Status::Loading, &format!("{}: {task}", say.loading), anchor);
             if !self.servers.llama.wait_ready(&flags.cancel)? {
                 return Ok(Outcome::Cancelled);
@@ -1171,6 +1234,7 @@ impl Assistant {
             }
         }
         notes.extend(preferences::notes(&preferences::load()));
+        notes.append(&mut self.task_notes);
         if conversation::follows_up(task) {
             notes.extend(self.conversation.notes(!local));
         }
@@ -1393,8 +1457,9 @@ impl Assistant {
         // The model may still be loading: wait for it only if memory does not know the answer.
         let (llama, overlay) = (&mut self.servers.llama, self.overlay.as_ref());
         let mut waited = Duration::ZERO;
+        let runs_here = brain.runs_here();
         let mut wait_for_model = || -> Result<bool> {
-            if local && !llama.is_ready() {
+            if runs_here && !llama.is_ready() {
                 let since = Instant::now();
                 if let Some(o) = overlay {
                     o.status(Status::Loading, &loading, anchor);
@@ -1567,8 +1632,26 @@ impl Assistant {
     /// sees a private window, which the local model answers instead. The second value says
     /// whether that is the local model (whose server may still be loading).
     fn brain_for(&mut self, private: bool) -> Result<(Brain, bool)> {
-        if self.model.is_claude() {
-            if !private {
+        // An endpoint on this PC answers private windows too; one elsewhere does not.
+        if self.model.is_endpoint() && !(private && self.model.is_remote()) {
+            let endpoint = match &self.endpoint {
+                Some(endpoint) => endpoint.clone(),
+                None => {
+                    let endpoint = Arc::new(Endpoint::new(
+                        &self.model,
+                        self.config.claude.monthly_limit_usd,
+                    )?);
+                    self.endpoint = Some(endpoint.clone());
+                    endpoint
+                }
+            };
+            return Ok((
+                Brain::endpoint(endpoint, &self.config.name),
+                !self.model.is_remote(),
+            ));
+        }
+        if !self.model.runs_here() {
+            if self.model.is_claude() && !private {
                 let claude = match &self.claude {
                     Some(claude) => claude.clone(),
                     None => {
@@ -1613,6 +1696,7 @@ impl Assistant {
         self.servers
             .reconfigure(&self.config, &local_for(&self.config, &model));
         self.claude = None;
+        self.endpoint = None;
         self.model = model;
         Ok(())
     }
@@ -1650,8 +1734,8 @@ impl Assistant {
     /// Starts both servers without waiting for them; checks the paths first when they are not
     /// running yet.
     fn start_servers(&mut self) -> Result<()> {
-        // A Claude model needs no local model until a private window asks for one.
-        let local = !self.model.is_claude();
+        // A Claude model or an endpoint needs no local model until a private window asks for one.
+        let local = self.model.runs_here();
         if (local && !self.servers.llama.is_running()) || !self.servers.whisper.is_running() {
             self.config.check_paths(&self.model)?;
         }
@@ -1761,6 +1845,11 @@ impl Assistant {
                 (Source::Mic(Box::new(recorder)), rate, None)
             }
         };
+        if let Source::Mic(recorder) = &mut source
+            && audio::is_hands_free(&self.config.microphone)
+        {
+            ready_tone(recorder, flags);
+        }
         let woken = tap.0.is_some();
         let mut vad = Vad::new(rate, END_SILENCE).with_floor(floor);
         let mut recorded = Vec::with_capacity(rate as usize * 8);
@@ -1865,6 +1954,25 @@ impl Assistant {
 
 /// The sound after a heard name, when a name started this request. Given back to the listener
 /// when the request ends, however it ends.
+/// A Bluetooth headset's microphone just opened: the headset takes about a second to switch to
+/// its hands-free mode, and what is said meanwhile is lost. Waits for the microphone's first
+/// sound (and that second at least), drops what came before, then plays the turn tone: speak now.
+fn ready_tone(recorder: &mut Recorder, flags: &Flags) {
+    const SWITCH: Duration = Duration::from_millis(1000);
+    const LIMIT: Duration = Duration::from_secs(4);
+    let started = Instant::now();
+    let mut heard = false;
+    while started.elapsed() < LIMIT && !flags.cancelled() {
+        std::thread::sleep(Duration::from_millis(40));
+        heard |= !recorder.drain().is_empty();
+        if heard && started.elapsed() >= SWITCH {
+            break;
+        }
+    }
+    tts::play_and_wait(&tts::turn_tone());
+    recorder.drain();
+}
+
 struct TapGuard(Option<Tapped>);
 
 struct Tapped {

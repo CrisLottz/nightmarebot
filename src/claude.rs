@@ -52,8 +52,6 @@ pub struct Claude {
     model: String,
     prices: Prices,
     limit_usd: f64,
-    /// Requests from the tray and the terminal must not add to the month's count at once.
-    ledger: Mutex<()>,
 }
 
 /// US$ per million tokens.
@@ -93,7 +91,6 @@ impl Claude {
             model: model.to_string(),
             prices,
             limit_usd,
-            ledger: Mutex::new(()),
         })
     }
 
@@ -196,17 +193,28 @@ impl Claude {
 
     /// Adds an answer to the month's count; returns the month's total.
     fn record(&self, cost: f64, usage: &Usage) -> f64 {
-        let _one_at_a_time = self.ledger.lock();
-        let mut spend = Spend::load();
-        spend.usd += cost;
-        spend.requests += 1;
-        spend.input_tokens += usage.input_tokens.max(0) as u64;
-        spend.output_tokens += usage.output_tokens.max(0) as u64;
-        if let Err(e) = spend.save() {
-            log::warn!("could not save what Claude cost: {e:#}");
-        }
-        spend.usd
+        record_spend(
+            cost,
+            usage.input_tokens.max(0) as u64,
+            usage.output_tokens.max(0) as u64,
+        )
     }
+}
+
+/// Adds a paid answer (Claude's, or a paid endpoint's) to the month's count; returns the
+/// month's total. Requests from the tray and the terminal must not add to it at once.
+pub(crate) fn record_spend(cost: f64, input_tokens: u64, output_tokens: u64) -> f64 {
+    static LEDGER: Mutex<()> = Mutex::new(());
+    let _one_at_a_time = LEDGER.lock();
+    let mut spend = Spend::load();
+    spend.usd += cost;
+    spend.requests += 1;
+    spend.input_tokens += input_tokens;
+    spend.output_tokens += output_tokens;
+    if let Err(e) = spend.save() {
+        log::warn!("could not save what the paid models cost: {e:#}");
+    }
+    spend.usd
 }
 
 /// How a model answers without thinking, which differs between models.
@@ -337,7 +345,12 @@ pub fn for_claude(schema: Value) -> Value {
 
 /// The key saved with `store_key`, if any.
 pub fn stored_key() -> Option<String> {
-    let target = HSTRING::from(CREDENTIAL);
+    read_credential(CREDENTIAL)
+}
+
+/// A secret kept in the Windows Credential Manager under `target`, if there is one.
+pub(crate) fn read_credential(target: &str) -> Option<String> {
+    let target = HSTRING::from(target);
     let mut credential: *mut CREDENTIALW = std::ptr::null_mut();
     unsafe {
         CredReadW(&target, CRED_TYPE_GENERIC, None, &mut credential).ok()?;
@@ -360,10 +373,14 @@ pub fn store_key(key: &str) -> Result<()> {
     if !looks_like_key(key) {
         bail!("that does not look like an Anthropic API key (they start with sk-ant-)");
     }
-    let key = key.trim();
-    let target = HSTRING::from(CREDENTIAL);
+    write_credential(CREDENTIAL, key.trim())
+}
+
+/// Keeps a secret in the Windows Credential Manager under `target`, for this Windows user only.
+pub(crate) fn write_credential(target: &str, secret: &str) -> Result<()> {
+    let target = HSTRING::from(target);
     let user = HSTRING::from("wayfinder");
-    let mut blob = key.as_bytes().to_vec();
+    let mut blob = secret.as_bytes().to_vec();
     let credential = CREDENTIALW {
         Type: CRED_TYPE_GENERIC,
         TargetName: PWSTR(target.as_ptr() as *mut _),
@@ -379,7 +396,12 @@ pub fn store_key(key: &str) -> Result<()> {
 
 /// Deletes the saved key; false when there was none.
 pub fn forget_key() -> bool {
-    let target = HSTRING::from(CREDENTIAL);
+    delete_credential(CREDENTIAL)
+}
+
+/// Deletes a secret from the Credential Manager; false when there was none.
+pub(crate) fn delete_credential(target: &str) -> bool {
+    let target = HSTRING::from(target);
     unsafe { CredDeleteW(&target, CRED_TYPE_GENERIC, None) }.is_ok()
 }
 

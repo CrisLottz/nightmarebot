@@ -214,6 +214,71 @@ pub fn microphones() -> Result<Vec<String>> {
     Ok(names)
 }
 
+/// The microphones as Windows lists them: each one's name, and the bus Windows found it on
+/// (`BTHHFENUM` for a Bluetooth headset's hands-free microphone, `USB`, `HDAUDIO`…). The default
+/// one first.
+pub fn capture_endpoints() -> Result<Vec<(String, String)>> {
+    use windows::Win32::Devices::FunctionDiscovery::{
+        PKEY_Device_EnumeratorName, PKEY_Device_FriendlyName,
+    };
+    use windows::Win32::Media::Audio::{
+        DEVICE_STATE_ACTIVE, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eConsole,
+    };
+    use windows::Win32::System::Com::StructuredStorage::PropVariantToBSTR;
+    use windows::Win32::System::Com::{
+        CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, STGM_READ,
+    };
+    let describe = |device: &IMMDevice| -> Option<(String, String)> {
+        unsafe {
+            let store = device.OpenPropertyStore(STGM_READ).ok()?;
+            let text = |key| {
+                store
+                    .GetValue(key)
+                    .and_then(|v| PropVariantToBSTR(&v))
+                    .map(|b| String::from_utf16_lossy(&b))
+                    .unwrap_or_default()
+            };
+            Some((
+                text(&PKEY_Device_FriendlyName),
+                text(&PKEY_Device_EnumeratorName),
+            ))
+        }
+    };
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+            .context("opening Windows' audio devices")?;
+        let default = devices
+            .GetDefaultAudioEndpoint(eCapture, eConsole)
+            .ok()
+            .and_then(|d| describe(&d));
+        let list = devices.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)?;
+        let mut all = Vec::new();
+        for i in 0..list.GetCount()? {
+            if let Some(found) = list.Item(i).ok().and_then(|d| describe(&d)) {
+                all.push(found);
+            }
+        }
+        if let Some(default) = default {
+            all.retain(|d| *d != default);
+            all.insert(0, default);
+        }
+        Ok(all)
+    }
+}
+
+/// Whether the microphone the settings pick (`device`: part of its name; empty, Windows'
+/// default) is a Bluetooth headset's hands-free one. While it is open, the headset plays
+/// everything in call quality: mono and muffled.
+pub fn is_hands_free(device: &str) -> bool {
+    let wanted = device.trim().to_lowercase();
+    capture_endpoints().is_ok_and(|all| {
+        all.iter()
+            .find(|(name, _)| wanted.is_empty() || name.to_lowercase().contains(&wanted))
+            .is_some_and(|(_, bus)| bus.eq_ignore_ascii_case("BTHHFENUM"))
+    })
+}
+
 fn push<T: Copy>(sink: &Mutex<Vec<f32>>, data: &[T], channels: usize, to_f32: impl Fn(T) -> f32) {
     let mut buffer = sink.lock().unwrap();
     for frame in data.chunks(channels.max(1)) {
@@ -658,5 +723,15 @@ mod tests {
         assert_eq!(rate, RATE);
         assert_eq!(back.len(), samples.len());
         assert!((back[100] - samples[100]).abs() < 1e-3);
+    }
+
+    /// Lists this PC's microphones and their bus: `cargo test -- --ignored --nocapture
+    /// microphones_and_their_bus`.
+    #[test]
+    #[ignore = "reads this PC's devices"]
+    fn microphones_and_their_bus() {
+        for (name, bus) in capture_endpoints().unwrap() {
+            println!("{bus:>12}  {name}");
+        }
     }
 }

@@ -22,6 +22,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::claude::Claude;
+use crate::endpoint::Endpoint;
 use crate::uia::UiSnapshot;
 
 const SYSTEM: &str = "You are {name}, a desktop assistant that shows the user where things \
@@ -248,13 +249,15 @@ struct WordsReply {
     reply: String,
 }
 
-/// Who answers: the local model server, or Claude through the Anthropic API.
+/// Who answers: the local model server, Claude through the Anthropic API, or a model behind an
+/// OpenAI-compatible endpoint.
 enum Backend {
     Local {
         base_url: String,
         agent: ureq::Agent,
     },
     Claude(Arc<Claude>),
+    Endpoint(Arc<Endpoint>),
 }
 
 #[derive(Deserialize)]
@@ -286,6 +289,11 @@ impl Brain {
         Self::with(Backend::Claude(claude), name)
     }
 
+    /// A brain that asks a model behind an OpenAI-compatible endpoint (see `endpoint`).
+    pub fn endpoint(endpoint: Arc<Endpoint>, name: &str) -> Self {
+        Self::with(Backend::Endpoint(endpoint), name)
+    }
+
     fn with(backend: Backend, name: &str) -> Self {
         Self {
             backend,
@@ -299,6 +307,19 @@ impl Brain {
     /// Whether it asks Claude rather than the local model.
     pub fn is_claude(&self) -> bool {
         matches!(self.backend, Backend::Claude(_))
+    }
+
+    /// Whether the model reads pictures: false for an endpoint with `vision = false`.
+    pub fn reads_pictures(&self) -> bool {
+        match &self.backend {
+            Backend::Endpoint(endpoint) => endpoint.reads_pictures(),
+            _ => true,
+        }
+    }
+
+    /// Whether it asks Wayfinder's own model server (which may still be loading).
+    pub fn runs_here(&self) -> bool {
+        matches!(self.backend, Backend::Local { .. })
     }
 
     /// Way 1: choose from the accessibility list.
@@ -620,6 +641,9 @@ impl Brain {
         let think = room == Room::Think;
         let (base_url, agent) = match &self.backend {
             Backend::Claude(claude) => return claude.ask(system, &user, schema, think),
+            Backend::Endpoint(endpoint) => {
+                return endpoint.ask(system, &user, schema, room.max_tokens());
+            }
             Backend::Local { base_url, agent } => (base_url, agent),
         };
         const SLOT: &str = "\"__schema__\"";

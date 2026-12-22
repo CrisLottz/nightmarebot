@@ -14,11 +14,13 @@
 //!   them; Core Audio for the volume: Windows' own unless an app is named, then that app's in
 //!   the mixer. What a session does not offer goes to the model, as before.
 
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use log::info;
+use log::{info, warn};
+use serde::Deserialize;
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session,
     GlobalSystemMediaTransportControlsSessionManager as Manager,
@@ -84,21 +86,35 @@ pub struct Request {
     pub bare: bool,
 }
 
-/// A music or video player Wayfinder knows by name.
-#[derive(Debug, PartialEq, Eq)]
+/// A music or video player Wayfinder knows by name: `src/players.toml`, and the user's own
+/// `%APPDATA%\wayfinder\players.toml` in the same format (one with the same name replaces the
+/// built-in one).
+#[derive(Debug, PartialEq, Eq, Deserialize)]
 pub struct Player {
-    pub name: &'static str,
+    pub name: String,
     /// How it is said, in plain words (see `apps::plain`).
-    said: &'static [&'static str],
+    said: Vec<String>,
     /// Parts of its media session's app id, lower case.
-    ids: &'static [&'static str],
-    /// Its process names, lower case: its sound in the volume mixer.
-    exes: &'static [&'static str],
+    #[serde(default)]
+    sessions: Vec<String>,
+    /// Its process names, lower case: its sound in the volume mixer and its window.
+    #[serde(default)]
+    processes: Vec<String>,
     /// Played in a browser tab, opened at this address: its session and its sound are the
     /// browser's.
-    web: Option<&'static str>,
+    #[serde(default)]
+    web: Option<String>,
     /// What opens the app: a link it registered ("spotify:"); none, its Start menu entry.
-    link: Option<&'static str>,
+    #[serde(default)]
+    open: Option<String>,
+    /// Its search, with `{query}` for what to look for.
+    #[serde(default)]
+    search: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Players {
+    player: Vec<Player>,
 }
 
 /// Browsers, by a part of their media session's app id (Firefox's is a hash).
@@ -120,118 +136,67 @@ const BROWSER_EXES: &[&str] = &[
     "vivaldi.exe",
 ];
 
-const fn web(name: &'static str, said: &'static [&'static str], url: &'static str) -> Player {
-    Player {
-        name,
-        said,
-        ids: &[],
-        exes: &[],
-        web: Some(url),
-        link: None,
-    }
+/// The players Wayfinder knows by name: the user's own first, then the built-in ones. Any other
+/// app in Windows' media flyout still answers when it is the one playing.
+pub fn players() -> &'static [Player] {
+    static PLAYERS: OnceLock<Vec<Player>> = OnceLock::new();
+    PLAYERS.get_or_init(|| {
+        let mut list = Vec::new();
+        if let Ok(path) = crate::config::config_dir().map(|d| d.join("players.toml"))
+            && let Ok(text) = std::fs::read_to_string(&path)
+        {
+            match toml::from_str::<Players>(&text) {
+                Ok(own) => list.extend(own.player),
+                Err(e) => warn!("{} is not valid: {e}", path.display()),
+            }
+        }
+        let built_in: Players =
+            toml::from_str(include_str!("players.toml")).expect("src/players.toml is valid");
+        for player in built_in.player {
+            if !list
+                .iter()
+                .any(|p: &Player| p.name.eq_ignore_ascii_case(&player.name))
+            {
+                list.push(player);
+            }
+        }
+        for player in &mut list {
+            player.said = player.said.iter().map(|s| apps::plain(s)).collect();
+            player.sessions = player.sessions.iter().map(|s| s.to_lowercase()).collect();
+            player.processes = player.processes.iter().map(|s| s.to_lowercase()).collect();
+        }
+        list
+    })
 }
-
-const fn app(
-    name: &'static str,
-    said: &'static [&'static str],
-    ids: &'static [&'static str],
-    exes: &'static [&'static str],
-) -> Player {
-    Player {
-        name,
-        said,
-        ids,
-        exes,
-        web: None,
-        link: None,
-    }
-}
-
-/// The players Wayfinder knows by name. Any other app in Windows' media flyout still answers
-/// when it is the one playing.
-pub static PLAYERS: &[Player] = &[
-    Player {
-        link: Some("spotify:"),
-        ..app("Spotify", &["spotify"], &["spotify"], &["spotify.exe"])
-    },
-    web(
-        "YouTube Music",
-        &["youtube music", "you tube music", "yt music"],
-        "https://music.youtube.com",
-    ),
-    web(
-        "YouTube",
-        &["youtube", "you tube"],
-        "https://www.youtube.com",
-    ),
-    web(
-        "SoundCloud",
-        &["soundcloud", "sound cloud"],
-        "https://soundcloud.com",
-    ),
-    app(
-        "Apple Music",
-        &["apple music", "itunes"],
-        &["applemusic", "itunes"],
-        &["applemusic.exe", "itunes.exe"],
-    ),
-    app(
-        "Amazon Music",
-        &["amazon music"],
-        &["amazon"],
-        &["amazon music.exe"],
-    ),
-    app("Deezer", &["deezer"], &["deezer"], &["deezer.exe"]),
-    app("TIDAL", &["tidal"], &["tidal"], &["tidal.exe"]),
-    app("VLC", &["vlc"], &["vlc"], &["vlc.exe"]),
-    app(
-        "Media Player",
-        &["media player", "reproductor multimedia"],
-        &["zunemusic", "mediaplayer", "media.player"],
-        &["microsoft.media.player.exe", "wmplayer.exe"],
-    ),
-    app(
-        "foobar2000",
-        &["foobar", "foobar2000"],
-        &["foobar"],
-        &["foobar2000.exe"],
-    ),
-    app(
-        "MusicBee",
-        &["musicbee", "music bee"],
-        &["musicbee"],
-        &["musicbee.exe"],
-    ),
-];
 
 impl Player {
     /// Whether a media session (by its app id) is this player's.
     fn has_session(&self, id: &str) -> bool {
         let id = id.to_lowercase();
-        let parts = if self.web.is_some() {
-            BROWSER_IDS
+        if self.web.is_some() {
+            BROWSER_IDS.iter().any(|b| id.contains(b))
         } else {
-            self.ids
-        };
-        parts.iter().any(|p| id.contains(p))
+            self.sessions.iter().any(|p| id.contains(p.as_str()))
+        }
     }
 
-    /// Whether a process (by its file name) plays this player's sound.
+    /// Whether a process (by its file name) plays this player's sound or shows its window.
     fn has_process(&self, exe: &str) -> bool {
         let exe = exe.to_lowercase();
-        let exes = if self.web.is_some() {
-            BROWSER_EXES
+        if self.web.is_some() {
+            BROWSER_EXES.contains(&exe.as_str())
         } else {
-            self.exes
-        };
-        exes.contains(&exe.as_str())
+            self.processes.contains(&exe)
+        }
     }
 }
 
 /// The player called `name` ("Spotify", the setting's default).
 pub fn player(name: &str) -> Option<&'static Player> {
     let plain = apps::plain(name);
-    PLAYERS.iter().find(|p| p.said.contains(&plain.as_str()))
+    players()
+        .iter()
+        .find(|p| p.said.contains(&plain) || apps::plain(&p.name) == plain)
 }
 
 // The words of media requests, plain (see `apps::plain`: lower case, no accents, no "the",
@@ -635,9 +600,9 @@ pub fn parse(text: &str) -> Option<Request> {
 /// request without it.
 fn named_player(plain: &str) -> (Option<&'static Player>, String) {
     let padded = format!(" {plain} ");
-    let found = PLAYERS
+    let found = players()
         .iter()
-        .flat_map(|p| p.said.iter().map(move |s| (p, *s)))
+        .flat_map(|p| p.said.iter().map(move |s| (p, s.as_str())))
         .filter(|(_, s)| padded.contains(&format!(" {s} ")))
         .max_by_key(|(_, s)| s.len());
     let Some((player, said)) = found else {
@@ -836,7 +801,7 @@ pub fn run(request: &Request, default_app: &str, say: &Strings) -> Result<Option
         return match (request.action, request.player) {
             (Action::Play, player) => open_and_play(&manager, player, default_app, say),
             (_, _) if request.bare => Ok(None),
-            (_, Some(player)) => Ok(shown(say.media_not_open.replace("{app}", player.name))),
+            (_, Some(player)) => Ok(shown(say.media_not_open.replace("{app}", &player.name))),
             (_, None) => Ok(shown(say.media_nothing)),
         };
     };
@@ -1010,6 +975,19 @@ fn pick(manager: &Manager, player: Option<&Player>) -> Result<Option<Session>> {
     Ok(sessions.into_iter().next())
 }
 
+/// Whether any app plays media now (what Windows' media flyout shows as playing).
+pub fn anything_playing() -> bool {
+    let Ok(manager) = Manager::RequestAsync().and_then(|r| r.join()) else {
+        return false;
+    };
+    let Ok(list) = manager.GetSessions() else {
+        return false;
+    };
+    (0..list.Size().unwrap_or(0))
+        .filter_map(|i| list.GetAt(i).ok())
+        .any(|s| is_playing(&s))
+}
+
 fn is_playing(session: &Session) -> bool {
     session
         .GetPlaybackInfo()
@@ -1070,16 +1048,14 @@ fn open_and_play(
     say: &Strings,
 ) -> Result<Option<Reply>> {
     let player = player.or_else(|| self::player(default_app));
-    let name = player.map_or(default_app, |p| p.name);
-    match player {
-        Some(Player { web: Some(url), .. }) => {
-            apps::launch(url, None)?;
-            return Ok(shown(say.media_opening.replace("{app}", name)));
-        }
-        Some(Player {
-            link: Some(link), ..
-        }) => apps::launch(link, None)?,
-        _ => match apps::find(name)? {
+    let name = player.map_or(default_app, |p| p.name.as_str());
+    if let Some(url) = player.and_then(|p| p.web.as_deref()) {
+        apps::launch(url, None)?;
+        return Ok(shown(say.media_opening.replace("{app}", name)));
+    }
+    match player.and_then(|p| p.open.as_deref()) {
+        Some(link) => apps::launch(link, None)?,
+        None => match apps::find(name)? {
             Some(app) => app.start()?,
             None => return Ok(None),
         },
@@ -1163,7 +1139,7 @@ fn volume(level: Volume, player: Option<&Player>, say: &Strings) -> Result<Optio
             set = Some(new);
         }
         let Some(new) = set else {
-            return Ok(shown(say.media_not_open.replace("{app}", player.name)));
+            return Ok(shown(say.media_not_open.replace("{app}", &player.name)));
         };
         info!("media: {}'s volume {}%", player.name, percent(new));
         Ok(shown(match level {
@@ -1171,15 +1147,322 @@ fn volume(level: Volume, player: Option<&Player>, say: &Strings) -> Result<Optio
             Volume::Unmute => format!("{}: {}", player.name, say.media_unmuted),
             _ => say
                 .media_app_volume
-                .replace("{app}", player.name)
+                .replace("{app}", &player.name)
                 .replace("{n}", &percent(new)),
         }))
     }
 }
 
+/// "Play Patience by Tame Impala", "pon Kanye West en Spotify": something to look for in a
+/// player, rather than a control to press.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Search {
+    /// What to look for, in the words said.
+    pub query: String,
+    pub player: &'static Player,
+    /// "…on shuffle", "…en aleatorio".
+    pub shuffle: bool,
+}
+
+/// Verbs that ask for something to be played, in plain words. "Pon" and "put on" also mean
+/// other things ("pon el texto en negrita"), so they count only with a player named, a word such
+/// as "la canción", or a player in front.
+const SEARCH_VERBS: &[&[&str]] = &[
+    &["play"],
+    &["put", "on"],
+    &["listen", "to"],
+    &["reproduce"],
+    &["reproducir"],
+    &["toca"],
+    &["tocame"],
+    &["quiero", "escuchar"],
+    &["quiero", "oir"],
+    &["pon"],
+    &["ponme"],
+    &["ponle"],
+];
+const LOOSE_VERBS: &[&str] = &["pon", "ponme", "ponle", "put"];
+/// Said before what to play: "la canción…", "música de…", "algo de…", "the album…".
+const SEARCH_NOUNS: &[&[&str]] = &[
+    &["musica", "de"],
+    &["music", "by"],
+    &["algo", "de"],
+    &["something", "by"],
+    &["some"],
+    &["song"],
+    &["cancion"],
+    &["tema"],
+    &["album"],
+    &["disco"],
+    &["playlist"],
+];
+/// Said before the request: courtesy and its name.
+const SEARCH_FILLERS: &[&str] = &[
+    "hey", "please", "can", "could", "you", "puedes", "podrias", "por", "favor", "oye", "ok",
+];
+
+/// The search in `text`, if it asks to play something by name. The player is the one named, else
+/// the one in front (`front_process`), else `default_app`; one without a search link is left to
+/// the model.
+pub fn search(text: &str, default_app: &str, front_process: &str) -> Option<Search> {
+    // The words as said (for the query) next to their plain form (to compare). Articles are
+    // dropped from the plain form, so "the" is an empty word there.
+    let said: Vec<&str> = text
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '&'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let plain: Vec<String> = said.iter().map(|w| apps::plain(w)).collect();
+    let mut words: Vec<(&str, &str)> = said
+        .iter()
+        .zip(&plain)
+        .map(|(s, p)| (*s, p.as_str()))
+        .collect();
+    let starts = |words: &[(&str, &str)], phrase: &[&str]| -> bool {
+        let kept: Vec<&str> = words
+            .iter()
+            .map(|(_, p)| *p)
+            .filter(|p| !p.is_empty())
+            .take(phrase.len())
+            .collect();
+        kept == phrase
+    };
+    // Drops the first `n` plain words (and the articles among them).
+    let drop = |words: &mut Vec<(&str, &str)>, n: usize| {
+        let mut left = n;
+        while left > 0 && !words.is_empty() {
+            if !words[0].1.is_empty() {
+                left -= 1;
+            }
+            words.remove(0);
+        }
+        while words.first().is_some_and(|(_, p)| p.is_empty()) {
+            words.remove(0);
+        }
+    };
+    while words
+        .first()
+        .is_some_and(|(_, p)| p.is_empty() || SEARCH_FILLERS.contains(p))
+    {
+        words.remove(0);
+    }
+    // "Open Spotify and play…", "abre Spotify y pon…".
+    let mut player = None;
+    if starts(&words, &["open"]) || starts(&words, &["abre"]) {
+        drop(&mut words, 1);
+        let (named, length) = player_at_start(&words)?;
+        drop(&mut words, length);
+        if starts(&words, &["and"]) || starts(&words, &["y"]) {
+            drop(&mut words, 1);
+        }
+        player = Some(named);
+    }
+    let verb = SEARCH_VERBS.iter().find(|v| starts(&words, v))?;
+    drop(&mut words, verb.len());
+    let loose = LOOSE_VERBS.contains(&verb[0]);
+    let mut noun = false;
+    if let Some(n) = SEARCH_NOUNS.iter().find(|n| starts(&words, n)) {
+        drop(&mut words, n.len());
+        noun = true;
+    }
+    // "…on shuffle", "…en modo aleatorio", "…shuffled".
+    let mut shuffle = false;
+    while let Some((_, last)) = words.last() {
+        if [
+            "shuffle",
+            "shuffled",
+            "aleatorio",
+            "aleatoria",
+            "modo",
+            "mode",
+            "on",
+            "in",
+            "en",
+        ]
+        .contains(last)
+            && (shuffle || SHUFFLE.contains(last) || *last == "shuffled")
+        {
+            shuffle = true;
+            words.pop();
+        } else if last.is_empty() {
+            words.pop();
+        } else {
+            break;
+        }
+    }
+    // "…on Spotify", "…en YouTube Music".
+    if let Some((named, at)) = player_at_end(&words) {
+        words.truncate(at);
+        if words
+            .last()
+            .is_some_and(|(_, p)| BEFORE_PLAYER.contains(p) || p.is_empty())
+        {
+            words.pop();
+        }
+        player = player.or(Some(named));
+    }
+    let front = players()
+        .iter()
+        .find(|p| p.web.is_none() && p.has_process(front_process));
+    if loose && player.is_none() && !noun && front.is_none() {
+        return None;
+    }
+    // "Patience by Tame Impala": "by" only joins them.
+    let query: Vec<&str> = words
+        .iter()
+        .filter(|(_, p)| *p != "by")
+        .map(|(s, _)| *s)
+        .collect();
+    // Nothing named, or only "the video", "la música": not a search.
+    if query.is_empty()
+        || words
+            .iter()
+            .all(|(_, p)| p.is_empty() || NOUNS.contains(p) || FILLERS.contains(p))
+    {
+        return None;
+    }
+    let player = player.or(front).or_else(|| self::player(default_app))?;
+    player.search.as_ref()?;
+    Some(Search {
+        query: query.join(" "),
+        player,
+        shuffle,
+    })
+}
+
+/// The player whose name the words start with, and how many plain words it takes.
+fn player_at_start(words: &[(&str, &str)]) -> Option<(&'static Player, usize)> {
+    let plain: Vec<&str> = words
+        .iter()
+        .map(|(_, p)| *p)
+        .filter(|p| !p.is_empty())
+        .collect();
+    players()
+        .iter()
+        .flat_map(|p| p.said.iter().map(move |s| (p, s)))
+        .filter(|(_, s)| {
+            let name: Vec<&str> = s.split(' ').collect();
+            plain.len() >= name.len() && plain[..name.len()] == name[..]
+        })
+        .max_by_key(|(_, s)| s.len())
+        .map(|(p, s)| (p, s.split(' ').count()))
+}
+
+/// The player whose name the words end with, and where its name starts.
+fn player_at_end(words: &[(&str, &str)]) -> Option<(&'static Player, usize)> {
+    players()
+        .iter()
+        .flat_map(|p| p.said.iter().map(move |s| (p, s)))
+        .filter_map(|(p, s)| {
+            let name: Vec<&str> = s.split(' ').collect();
+            let at = words.len().checked_sub(name.len())?;
+            let tail: Vec<&str> = words[at..].iter().map(|(_, w)| *w).collect();
+            (tail == name).then_some((p, at, s.len()))
+        })
+        .max_by_key(|(_, _, length)| *length)
+        .map(|(p, at, _)| (p, at))
+}
+
+/// Opens the search in its player, and waits for the player's window to come to the front. That
+/// window, or `None` when it did not.
+pub fn open_search(search: &Search) -> Result<Option<crate::uia::ForegroundWindow>> {
+    let Some(link) = &search.player.search else {
+        return Ok(None);
+    };
+    let link = link.replace("{query}", &encode(&search.query));
+    info!("media: searching in {}", search.player.name);
+    apps::launch(&link, None)?;
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(10) {
+        thread::sleep(Duration::from_millis(250));
+        if crate::uia::foreground_window().is_ok_and(|w| search.player.has_process(&w.process)) {
+            // The results take a moment to show.
+            thread::sleep(Duration::from_millis(1500));
+            return crate::uia::foreground_window().map(Some);
+        }
+    }
+    Ok(None)
+}
+
+/// `text` for a link: letters, digits and `-._~` as they are, the rest as `%XX` (UTF-8).
+fn encode(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn find(text: &str, front: &str) -> Option<(String, String, bool)> {
+        search(text, "Spotify", front).map(|s| (s.query, s.player.name.clone(), s.shuffle))
+    }
+
+    #[test]
+    fn a_song_or_an_artist_is_searched_in_its_player() {
+        let spotify = |q: &str| Some((q.to_string(), "Spotify".to_string(), false));
+        assert_eq!(
+            find("play Patience by Tame Impala", ""),
+            spotify("Patience Tame Impala")
+        );
+        assert_eq!(
+            find("Open Spotify and play Kanye West", ""),
+            spotify("Kanye West")
+        );
+        assert_eq!(find("pon Kanye West en Spotify", ""), spotify("Kanye West"));
+        assert_eq!(find("reproduce Duvet de bôa", ""), spotify("Duvet de bôa"));
+        assert_eq!(find("pon la canción Without Me", ""), spotify("Without Me"));
+        assert_eq!(find("pon algo de Radiohead", ""), spotify("Radiohead"));
+        assert_eq!(
+            find("quiero escuchar Close to the Edge", ""),
+            spotify("Close to the Edge")
+        );
+        assert_eq!(
+            find("play Radiohead on YouTube Music", ""),
+            Some(("Radiohead".into(), "YouTube Music".into(), false))
+        );
+        assert_eq!(
+            find("abre YouTube y pon el video de Tame Impala", ""),
+            Some(("video de Tame Impala".into(), "YouTube".into(), false))
+        );
+        // #45: the artist on shuffle.
+        assert_eq!(
+            find("play Radiohead on shuffle", ""),
+            Some(("Radiohead".into(), "Spotify".into(), true))
+        );
+        assert_eq!(
+            find("pon Radiohead en Spotify en modo aleatorio", ""),
+            Some(("Radiohead".into(), "Spotify".into(), true))
+        );
+        // "Pon" alone is "put": with a player in front it is a song.
+        assert_eq!(find("pon Without Me", "Spotify.exe"), spotify("Without Me"));
+        assert_eq!(find("pon Without Me", "notepad.exe"), None);
+    }
+
+    #[test]
+    fn other_requests_are_not_searches() {
+        for text in [
+            "pon el texto en negrita",
+            "play the video",
+            "pon música",
+            "play",
+            "abre el bloc de notas y escribe hola",
+            "put on the dark theme",
+            "play Kanye West on VLC",
+        ] {
+            assert_eq!(find(text, "notepad.exe"), None, "{text}");
+        }
+        assert_eq!(
+            encode("Duvet de bôa & co"),
+            "Duvet%20de%20b%C3%B4a%20%26%20co"
+        );
+    }
 
     fn act(text: &str) -> Option<Action> {
         parse(text).map(|r| r.action)
@@ -1260,15 +1543,15 @@ mod tests {
     fn the_player_named_is_kept_apart() {
         let r = parse("pausa YouTube Music").unwrap();
         assert_eq!(r.action, Action::Pause);
-        assert_eq!(r.player.map(|p| p.name), Some("YouTube Music"));
+        assert_eq!(r.player.map(|p| p.name.as_str()), Some("YouTube Music"));
         let r = parse("pon música en Spotify").unwrap();
         assert_eq!(
-            (r.action, r.player.map(|p| p.name)),
+            (r.action, r.player.map(|p| p.name.as_str())),
             (Action::Play, Some("Spotify"))
         );
         let r = parse("baja el volumen de YouTube").unwrap();
         assert_eq!(r.action, Action::Volume(Volume::Down(10)));
-        assert_eq!(r.player.map(|p| p.name), Some("YouTube"));
+        assert_eq!(r.player.map(|p| p.name.as_str()), Some("YouTube"));
     }
 
     #[test]
@@ -1371,7 +1654,7 @@ mod tests {
 
     #[test]
     fn players_are_found_by_name_and_session() {
-        assert_eq!(player("Spotify").map(|p| p.name), Some("Spotify"));
+        assert_eq!(player("Spotify").map(|p| p.name.as_str()), Some("Spotify"));
         let spotify = player("spotify").unwrap();
         assert!(spotify.has_session("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"));
         assert!(spotify.has_process("Spotify.exe"));

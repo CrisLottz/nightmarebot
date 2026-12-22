@@ -108,6 +108,7 @@ const ID_FORGET: usize = 11;
 const ID_CLEAR: usize = 12;
 const ID_THINK: usize = 13;
 const ID_FINISH: usize = 14;
+const ID_WAKE_MEDIA: usize = 15;
 /// "Language you speak": detect it, Spanish, English.
 const ID_SPEECH: usize = 20;
 const SPEECH_CHOICES: [&str; 2] = ["es", "en"];
@@ -1106,6 +1107,14 @@ fn show_menu(hwnd: HWND) {
                 ID_WAKE,
                 &format!("{} {}", ui.listen_for, names.join(" / ")),
             );
+            if listening {
+                let check = if State::load().wake_media_off {
+                    Default::default()
+                } else {
+                    MF_CHECKED
+                };
+                item(menu, MF_STRING | check, ID_WAKE_MEDIA, ui.wake_during_media);
+            }
         }
         if config.voice.speak {
             let check = if State::load().speak_off {
@@ -1218,6 +1227,23 @@ fn show_menu(hwnd: HWND) {
             };
             if let Err(e) = state.save() {
                 warn!("could not save the wake word's state: {e:#}");
+            }
+        }
+        ID_WAKE_MEDIA => {
+            // The listener reads it every few seconds: nothing to restart.
+            let state = State::load();
+            let wake_media_off = !state.wake_media_off;
+            info!(
+                "listening for the name while media plays: {}",
+                if wake_media_off { "off" } else { "on" }
+            );
+            if let Err(e) = (State {
+                wake_media_off,
+                ..state
+            })
+            .save()
+            {
+                warn!("could not save the menu's state: {e:#}");
             }
         }
         ID_SPEAK => {

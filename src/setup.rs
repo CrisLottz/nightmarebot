@@ -21,6 +21,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -302,7 +303,11 @@ pub fn plan(config: &Config, gpus: &[Gpu]) -> Plan {
     let set = |p: &Path| (!p.as_os_str().is_empty() && p.exists()).then(|| p.to_path_buf());
     let local = config.model_choices().into_iter().find(|m| m.runs_here());
     let have_model = local.as_ref().and_then(|m| set(&m.model));
-    let have_mmproj = local.as_ref().and_then(|m| set(&m.mmproj));
+    // The projector goes with its model: without the model, another one is downloaded with its own.
+    let have_mmproj = local
+        .as_ref()
+        .filter(|_| have_model.is_some())
+        .and_then(|m| set(&m.mmproj));
     let item = |download: &'static Download, have: Option<PathBuf>, wanted: bool| Item {
         download,
         chosen: wanted && have.is_none(),
@@ -368,10 +373,11 @@ pub fn fetch(d: &Download, progress: &dyn Fn(u64, u64), cancel: &AtomicBool) -> 
         None => Ok(file),
         Some((folder, program)) => {
             let to = dir.join(folder);
-            if let Some(found) = find(&to, program) {
-                return Ok(found);
+            // Its folder can be there without everything: a program without its libraries, from an
+            // unpacking that was cut short.
+            if !is_unpacked(&file, &to)? {
+                unzip(&file, &to)?;
             }
-            unzip(&file, &to)?;
             find(&to, program).with_context(|| format!("{program} is not in {}", d.file))
         }
     }
@@ -404,67 +410,68 @@ fn download(
         }
         progress(have, d.size);
     }
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(30)))
-        .timeout_recv_response(Some(Duration::from_secs(60)))
-        .http_status_as_error(false)
-        .build()
-        .into();
-    let mut request = agent.get(d.url);
-    if have > 0 {
-        request = request.header("Range", format!("bytes={have}-"));
+    // All of it can be there already: it was cancelled at the end, or could not be renamed.
+    if have < d.size {
+        let pieces = Pieces::of(d.url, have, STALLED);
+        let status = match pieces.next(cancel)? {
+            Some(Piece::Status(status)) => status,
+            _ => bail!("{} did not answer", host(d.url)),
+        };
+        let mut out = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&part)?;
+        match status {
+            206 if have > 0 => {
+                out.seek(SeekFrom::End(0))?;
+                info!("{}: going on from {have} bytes", d.file);
+            }
+            200 => {
+                // The whole file again (the server did not take the range).
+                out.set_len(0)?;
+                hasher = Sha256::new();
+                have = 0;
+            }
+            416 => {
+                drop(out);
+                fs::remove_file(&part)?;
+                bail!(
+                    "{} has no more of {} than what was downloaded, which is not all of it: it \
+                     was deleted, and starts again next time",
+                    host(d.url),
+                    d.file
+                );
+            }
+            _ => bail!("{} answered {status} for {}", host(d.url), d.file),
+        }
+        let mut told = Instant::now();
+        progress(have, d.size);
+        while let Some(piece) = pieces.next(cancel)? {
+            let Piece::Bytes(bytes) = piece else {
+                continue;
+            };
+            out.write_all(&bytes)?;
+            hasher.update(&bytes);
+            have += bytes.len() as u64;
+            if have > d.size {
+                break;
+            }
+            if told.elapsed() > Duration::from_millis(200) {
+                progress(have, d.size);
+                told = Instant::now();
+            }
+        }
+        progress(have, d.size);
+        if have < d.size {
+            bail!(
+                "the download of {} ended early ({have} of {} bytes): it goes on from there next \
+                 time",
+                d.file,
+                d.size
+            );
+        }
     }
-    let response = request
-        .call()
-        .with_context(|| format!("downloading {}", d.file))?;
-    let status = response.status().as_u16();
-    let mut out = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(&part)?;
-    match status {
-        206 if have > 0 => {
-            out.seek(SeekFrom::End(0))?;
-            info!("{}: going on from {have} bytes", d.file);
-        }
-        200 => {
-            // The whole file again (the server did not take the range).
-            out.set_len(0)?;
-            hasher = Sha256::new();
-            have = 0;
-        }
-        _ => bail!("{} answered {status} for {}", host(d.url), d.file),
-    }
-    let mut body = response.into_body().into_reader();
-    let mut buf = vec![0u8; CHUNK];
-    let mut told = Instant::now();
-    progress(have, d.size);
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            out.flush()?;
-            bail!("cancelled");
-        }
-        let n = body
-            .read(&mut buf)
-            .with_context(|| format!("downloading {}", d.file))?;
-        if n == 0 {
-            break;
-        }
-        out.write_all(&buf[..n])?;
-        hasher.update(&buf[..n]);
-        have += n as u64;
-        if have > d.size {
-            break;
-        }
-        if told.elapsed() > Duration::from_millis(200) {
-            progress(have, d.size);
-            told = Instant::now();
-        }
-    }
-    out.flush()?;
-    drop(out);
-    progress(have, d.size);
     let sha = hex(&hasher.finalize());
     if have != d.size || sha != d.sha256 {
         let _ = fs::remove_file(&part);
@@ -475,9 +482,94 @@ fn download(
             d.size
         );
     }
-    fs::rename(&part, file)?;
+    fs::rename(&part, file).with_context(|| format!("naming {}", file.display()))?;
     info!("{} downloaded and checked", d.file);
     Ok(())
+}
+
+/// How long a download may bring nothing before it is given up; what came stays for next time.
+const STALLED: Duration = Duration::from_secs(60);
+
+/// What arrives of a download: the status first, then its bytes.
+enum Piece {
+    Status(u16),
+    Bytes(Vec<u8>),
+}
+
+/// A download read on a thread of its own, so neither Cancel nor the setup hangs on a connection
+/// that stalls. That thread ends when nobody takes its pieces any more.
+struct Pieces {
+    arriving: Receiver<Result<Piece>>,
+    stalled: Duration,
+}
+
+impl Pieces {
+    /// Asks for `url` from byte `from` on.
+    fn of(url: &str, from: u64, stalled: Duration) -> Self {
+        let (pieces, arriving) = mpsc::sync_channel(4);
+        let url = url.to_string();
+        std::thread::spawn(move || {
+            if let Err(e) = read_pieces(&url, from, stalled, &pieces) {
+                let _ = pieces.send(Err(e));
+            }
+        });
+        Self { arriving, stalled }
+    }
+
+    /// The next one; `None` at the end.
+    fn next(&self, cancel: &AtomicBool) -> Result<Option<Piece>> {
+        let since = Instant::now();
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                bail!("cancelled");
+            }
+            match self.arriving.recv_timeout(Duration::from_millis(100)) {
+                Ok(piece) => return piece.map(Some),
+                Err(RecvTimeoutError::Disconnected) => return Ok(None),
+                Err(RecvTimeoutError::Timeout) if since.elapsed() > self.stalled => bail!(
+                    "nothing arrived for {} s: the connection stalled. What was downloaded stays, \
+                     and it goes on from there next time",
+                    self.stalled.as_secs()
+                ),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+}
+
+fn read_pieces(
+    url: &str,
+    from: u64,
+    stalled: Duration,
+    pieces: &SyncSender<Result<Piece>>,
+) -> Result<()> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(30)))
+        .timeout_recv_response(Some(stalled))
+        .timeout_per_read(Some(stalled))
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let mut request = agent.get(url);
+    if from > 0 {
+        request = request.header("Range", format!("bytes={from}-"));
+    }
+    let asking = || format!("downloading from {}", host(url));
+    let response = request.call().with_context(asking)?;
+    if pieces
+        .send(Ok(Piece::Status(response.status().as_u16())))
+        .is_err()
+    {
+        return Ok(());
+    }
+    let mut body = response.into_body().into_reader();
+    let mut buf = vec![0u8; CHUNK];
+    loop {
+        let n = body.read(&mut buf).with_context(asking)?;
+        if n == 0 || pieces.send(Ok(Piece::Bytes(buf[..n].to_vec()))).is_err() {
+            return Ok(());
+        }
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -491,17 +583,22 @@ fn host(url: &str) -> &str {
         .unwrap_or(url)
 }
 
-/// Unpacks a zip with Windows' own `tar`, into a fresh folder.
-fn unzip(zip: &Path, to: &Path) -> Result<()> {
-    if to.exists() {
-        fs::remove_dir_all(to)?;
-    }
-    fs::create_dir_all(to)?;
+/// Windows' own `tar`, which reads zips.
+fn tar() -> Result<std::process::Command> {
     let tar = std::env::var_os("SystemRoot")
         .map(|r| PathBuf::from(r).join("System32").join("tar.exe"))
         .filter(|p| p.exists())
         .context("Windows' tar.exe was not found to unpack the zip")?;
-    let status = std::process::Command::new(tar)
+    Ok(std::process::Command::new(tar))
+}
+
+/// Unpacks a zip into a fresh folder.
+fn unzip(zip: &Path, to: &Path) -> Result<()> {
+    if to.exists() {
+        fs::remove_dir_all(to).with_context(|| format!("emptying {}", to.display()))?;
+    }
+    fs::create_dir_all(to)?;
+    let status = tar()?
         .arg("-xf")
         .arg(zip)
         .arg("-C")
@@ -512,6 +609,21 @@ fn unzip(zip: &Path, to: &Path) -> Result<()> {
         bail!("{} could not be unpacked", zip.display());
     }
     Ok(())
+}
+
+/// Whether every file of a zip is in `to`.
+fn is_unpacked(zip: &Path, to: &Path) -> Result<bool> {
+    if !to.is_dir() {
+        return Ok(false);
+    }
+    let list = tar()?.arg("-tf").arg(zip).output().context("running tar")?;
+    if !list.status.success() {
+        bail!("{} could not be read", zip.display());
+    }
+    Ok(String::from_utf8_lossy(&list.stdout)
+        .lines()
+        .filter(|name| !name.ends_with('/'))
+        .all(|name| to.join(name).is_file()))
 }
 
 /// The file called `name` in `dir` or the folders under it.
@@ -536,7 +648,9 @@ fn find(dir: &Path, name: &str) -> Option<PathBuf> {
 // The settings
 
 /// `config` with the paths of what was downloaded: the servers and Whisper's model, and the
-/// screen model as the `[llama]` one, or as one more `[[models]]` entry when there is a list.
+/// screen model as the `[llama]` one, or in the `[[models]]` list when there is one. There it
+/// takes the place of the first local model when that one's file is gone (`is_needed` looks at the
+/// first, so added after it the setup would open on every start), and else it is one more entry.
 pub fn with_paths(config: &Config, got: &[(Part, PathBuf)]) -> Config {
     let mut config = config.clone();
     let path = |part: Part| got.iter().find(|(p, _)| *p == part).map(|(_, p)| p.clone());
@@ -561,9 +675,29 @@ pub fn with_paths(config: &Config, got: &[(Part, PathBuf)]) -> Config {
             }
         } else {
             let local = config.models.iter().position(|m| m.runs_here());
-            match (local, model) {
+            let gone = local.filter(|&i| !config.models[i].model.exists());
+            match (local, gone, model) {
+                (_, Some(i), Some(m)) => {
+                    // Its own entry, if it was downloaded before, with the name it has there.
+                    let own = config.models.iter().position(|e| e.model == m);
+                    let mut entry = own.map_or_else(
+                        || ModelChoice {
+                            name: "Holo3.1-4B".into(),
+                            model: m,
+                            ..ModelChoice::default()
+                        },
+                        |own| config.models[own].clone(),
+                    );
+                    if let Some(p) = mmproj {
+                        entry.mmproj = p;
+                    }
+                    config.models[i] = entry;
+                    if let Some(own) = own.filter(|&own| own != i) {
+                        config.models.remove(own);
+                    }
+                }
                 // A new model: its own entry, with the projector.
-                (_, Some(m)) if !config.models.iter().any(|e| e.model == m) => {
+                (_, None, Some(m)) if !config.models.iter().any(|e| e.model == m) => {
                     config.models.push(ModelChoice {
                         name: "Holo3.1-4B".into(),
                         model: m,
@@ -572,7 +706,7 @@ pub fn with_paths(config: &Config, got: &[(Part, PathBuf)]) -> Config {
                     });
                 }
                 // Only the projector was missing: the local entry gets it.
-                (Some(i), None) => {
+                (Some(i), _, None) => {
                     if let Some(p) = mmproj {
                         config.models[i].mmproj = p;
                     }
@@ -587,6 +721,8 @@ pub fn with_paths(config: &Config, got: &[(Part, PathBuf)]) -> Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
 
     fn gpu(vendor: Vendor, vram_mb: u64) -> Gpu {
         Gpu {
@@ -763,6 +899,62 @@ mod tests {
     }
 
     #[test]
+    fn a_model_whose_file_is_gone_makes_way_for_the_downloaded_one() {
+        let dir = crate::stub::folder("setup-models");
+        let file = |name: &str| {
+            let path = dir.join(name);
+            fs::write(&path, b"").unwrap();
+            path
+        };
+        let got = [
+            (Part::ScreenModel, file("holo.gguf")),
+            (Part::Projector, file("holo-mmproj.gguf")),
+        ];
+        let entry = |name: &str, model: PathBuf| ModelChoice {
+            name: name.into(),
+            model,
+            mmproj: file("mmproj.gguf"),
+            ..ModelChoice::default()
+        };
+        let mut config = Config::default();
+        config.whisper.server = file("whisper-server.exe");
+        config.whisper.model = file("whisper.bin");
+        config.llama.server = file("llama-server.exe");
+        config.models = vec![
+            ModelChoice {
+                name: "Cloud".into(),
+                claude: "claude-haiku-5-5".into(),
+                ..ModelChoice::default()
+            },
+            entry("Gone", dir.join("gone.gguf")),
+            entry("Other", file("other.gguf")),
+        ];
+        assert!(is_needed(&config));
+        // Its projector is another model's: the downloaded one brings its own.
+        let projector = &plan(&config, &[gpu(Vendor::Amd, 8176)]).items[2];
+        assert!(projector.chosen && projector.have.is_none());
+        let names =
+            |c: &Config| -> Vec<String> { c.models.iter().map(|m| m.name.clone()).collect() };
+        let fixed = with_paths(&config, &got);
+        assert!(!is_needed(&fixed), "the setup does not open again");
+        assert_eq!(names(&fixed), ["Cloud", "Holo3.1-4B", "Other"]);
+        assert_eq!(fixed.models[1].mmproj, got[1].1);
+        // Added after the missing one by an earlier setup: it takes its place.
+        config.models.push(entry("Mine", got[0].1.clone()));
+        assert!(is_needed(&config));
+        let fixed = with_paths(&config, &got);
+        assert!(!is_needed(&fixed));
+        assert_eq!(names(&fixed), ["Cloud", "Mine", "Other"]);
+        // With its file there, another model is one more.
+        config.models[1].model = file("back.gguf");
+        config.models.pop();
+        assert_eq!(
+            names(&with_paths(&config, &got)),
+            ["Cloud", "Gone", "Other", "Holo3.1-4B"]
+        );
+    }
+
+    #[test]
     fn every_download_is_pinned() {
         for d in ALL {
             assert_eq!(d.sha256.len(), 64, "{}", d.id);
@@ -775,6 +967,134 @@ mod tests {
             assert!(d.url.ends_with(d.file), "{}", d.id);
             assert_eq!(by_id(d.id), Some(d));
         }
+    }
+
+    /// A made-up download of `BYTES`, from a server on this PC.
+    fn made_up(url: String) -> Download {
+        Download {
+            id: "made-up",
+            part: Part::SpeechModel,
+            label: "Made up",
+            file: "made-up.bin",
+            url: Box::leak(url.into_boxed_str()),
+            size: BYTES.len() as u64,
+            sha256: Box::leak(hex(&Sha256::digest(BYTES)).into_boxed_str()),
+            unzip: None,
+        }
+    }
+    const BYTES: &[u8] = b"0123456789abcdefghij";
+
+    /// Serves `BYTES` from the byte asked for, or a 416 past the end, as the real servers do.
+    fn serve() -> (Download, Arc<AtomicUsize>) {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        let url = crate::stub::serve(move |asked, out| {
+            count.fetch_add(1, Ordering::Relaxed);
+            let from: usize = asked
+                .head
+                .lines()
+                .find_map(|l| l.strip_prefix("range: bytes="))
+                .map_or(0, |r| r.trim_end_matches('-').parse().unwrap());
+            let (status, body) = match from {
+                0 => (200, BYTES),
+                _ if from < BYTES.len() => (206, &BYTES[from..]),
+                _ => (416, &b""[..]),
+            };
+            let _ = write!(
+                out,
+                "HTTP/1.1 {status} Stub\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = out.write_all(body);
+        });
+        (made_up(format!("{url}/made-up.bin")), asked)
+    }
+
+    #[test]
+    fn a_download_goes_on_from_what_there_is_even_all_of_it() {
+        let (d, asked) = serve();
+        let never = AtomicBool::new(false);
+        for have in [0, 7, BYTES.len(), BYTES.len() + 3] {
+            let dir = crate::stub::folder("setup-part");
+            let (part, file) = (dir.join("made-up.bin.part"), dir.join("made-up.bin"));
+            let mut before = BYTES.to_vec();
+            before.resize(have, b'x');
+            fs::write(&part, before).unwrap();
+            download(&d, &dir, &file, &|_, _| {}, &never).unwrap();
+            assert_eq!(fs::read(&file).unwrap(), BYTES, "from {have} bytes");
+            assert!(!part.exists());
+        }
+        // Complete, it only needed its name.
+        assert_eq!(asked.load(Ordering::Relaxed), 3);
+        // Complete but wrong: deleted, and right the next time.
+        let dir = crate::stub::folder("setup-wrong");
+        let (part, file) = (dir.join("made-up.bin.part"), dir.join("made-up.bin"));
+        fs::write(&part, vec![b'x'; BYTES.len()]).unwrap();
+        assert!(download(&d, &dir, &file, &|_, _| {}, &never).is_err());
+        download(&d, &dir, &file, &|_, _| {}, &never).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), BYTES);
+    }
+
+    #[test]
+    fn a_connection_that_stalls_holds_neither_cancel_nor_the_setup() {
+        // It sends the first bytes, and then nothing.
+        let url = crate::stub::serve(|_, out| {
+            let _ = write!(out, "HTTP/1.1 200 Stub\r\nContent-Length: 20\r\n\r\n01234");
+            std::thread::sleep(Duration::from_secs(20));
+        });
+        let never = AtomicBool::new(false);
+        let started = Instant::now();
+        let pieces = Pieces::of(&url, 0, Duration::from_millis(600));
+        assert!(matches!(pieces.next(&never), Ok(Some(Piece::Status(200)))));
+        assert!(matches!(pieces.next(&never), Ok(Some(Piece::Bytes(b))) if b == b"01234"));
+        assert!(pieces.next(&never).is_err());
+        assert!(started.elapsed() < Duration::from_secs(10));
+
+        // Cancelled while nothing arrives: what came stays.
+        let dir = crate::stub::folder("setup-stalled");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let later = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            later.store(true, Ordering::Relaxed);
+        });
+        let started = Instant::now();
+        let d = made_up(url);
+        let file = dir.join("made-up.bin");
+        let error = download(&d, &dir, &file, &|_, _| {}, &cancel).unwrap_err();
+        assert_eq!(error.to_string(), "cancelled");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(fs::read(dir.join("made-up.bin.part")).unwrap(), b"01234");
+    }
+
+    #[test]
+    fn a_folder_without_all_of_its_zip_is_unpacked_again() {
+        let dir = crate::stub::folder("setup-zip");
+        let made = dir.join("made");
+        fs::create_dir_all(made.join("Release")).unwrap();
+        fs::write(made.join("Release").join("server.exe"), b"program").unwrap();
+        fs::write(made.join("Release").join("library.dll"), b"library").unwrap();
+        let zip = dir.join("made.zip");
+        let status = tar()
+            .unwrap()
+            .args(["-a", "-cf"])
+            .arg(&zip)
+            .arg("-C")
+            .arg(&made)
+            .arg("Release")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let to = dir.join("unpacked");
+        assert!(!is_unpacked(&zip, &to).unwrap());
+        unzip(&zip, &to).unwrap();
+        assert!(is_unpacked(&zip, &to).unwrap());
+        // As an unpacking cut short leaves it: the program is there, its library is not.
+        fs::remove_file(to.join("Release").join("library.dll")).unwrap();
+        assert!(find(&to, "server.exe").is_some());
+        assert!(!is_unpacked(&zip, &to).unwrap());
+        unzip(&zip, &to).unwrap();
+        assert!(is_unpacked(&zip, &to).unwrap());
     }
 
     #[test]

@@ -1291,21 +1291,55 @@ fn stale_plan(before: &[(&'static str, String)], now: &[UiElement], next: &Step)
 /// which browsers' address bars do ("Address and search bar", "Search or enter address"). A
 /// music app's search often asks what to play instead. "Address" alone is not enough: a form's
 /// "Billing address" is submitted by Enter.
+///
+/// A chat's message box is named after who reads it, and that can be anything: "Message
+/// #job-search" is no search, nor is "Type to group Find Friends". Enter there sends, so only
+/// whole words count, and never in a name that says a message goes in the field.
 fn is_search_field(kind: &str, name: &str) -> bool {
     const SEARCH: &[&str] = &[
-        "search",
-        "busca",
-        "busqueda",
-        "find",
-        "filter",
-        "filtra",
+        "search", "busca", "buscar", "buscador", "busqueda", "find", "filter", "filtra", "filtrar",
+        "filtro",
+    ];
+    const PLAY: &[&str] = &[
         "want to play",
         "want to listen",
         "quieres reproducir",
         "quieres escuchar",
     ];
+    // What a field one writes to people holds.
+    const MESSAGE: &[&str] = &[
+        "message",
+        "mensaje",
+        "comment",
+        "comentario",
+        "reply",
+        "responder",
+        "respuesta",
+    ];
+    // What a search goes through, when the name starts with it ("Search messages"), or else
+    // whom one writes to.
+    const PEOPLE: &[&str] = &[
+        "messages",
+        "mensajes",
+        "comments",
+        "comentarios",
+        "replies",
+        "respuestas",
+        "chat",
+        "group",
+        "grupo",
+        "channel",
+        "canal",
+    ];
     let name = apps::plain(name);
-    kind == "combobox" || SEARCH.iter().any(|w| name.contains(w))
+    let words: Vec<&str> = name.split_whitespace().collect();
+    let has = |list: &[&str]| words.iter().any(|w| list.contains(w));
+    if has(MESSAGE) {
+        return false;
+    }
+    let searches = has(SEARCH) || PLAY.iter().any(|p| name.contains(p));
+    let searches_first = words.first().is_some_and(|w| SEARCH.contains(w));
+    kind == "combobox" || (searches && (searches_first || !has(PEOPLE)))
 }
 
 /// In a lesson, a step the user does: a click (on the control pointed at) or a key.
@@ -2557,6 +2591,11 @@ mod tests {
             ("combobox", "Search with Google or enter address"),
             ("edit", "Buscar un chat o iniciar uno nuevo"),
             ("edit", "cuadro de búsqueda"),
+            ("edit", "Type here to search"),
+            ("edit", "Search messages"),
+            ("edit", "Buscar en mensajes"),
+            ("edit", "Find in page"),
+            ("edit", "Filter channels"),
         ] {
             let focused = element(0, kind, name);
             assert!(
@@ -2570,6 +2609,15 @@ mod tests {
             ("document", "Message body"),
             ("edit", "Asunto"),
             ("edit", "Billing address"),
+            // Named after who reads it.
+            ("edit", "Message #research"),
+            ("edit", "Message to job-search"),
+            ("edit", "Type a message to Findlay"),
+            ("edit", "Mensaje para #busca-empleo"),
+            ("edit", "Type to group Find Friends"),
+            ("edit", "Reply to the search team"),
+            ("edit", "Escribe un comentario en Filtros"),
+            ("combobox", "Add a comment"),
         ] {
             let focused = element(0, kind, name);
             assert!(

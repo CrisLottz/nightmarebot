@@ -136,6 +136,9 @@ pub struct Task<'a> {
     /// The model may end its plan with "done" when the result needs no checking: the task then
     /// ends after its last step, without one more call to the model to see that it worked.
     pub finish_unchecked: bool,
+    /// The longest side of a screenshot, for a window whose controls cannot be read: its steps
+    /// are chosen from a picture of it (see `Brain::step_from_screenshot`).
+    pub screenshot_max_side: u32,
 }
 
 /// Says the first text and shows the second, together, where the anchor is.
@@ -333,15 +336,33 @@ fn steps_until_the_end(
         if task.teach {
             without_title_bar(&mut snapshot);
         }
-        // Few controls (a terminal, a game, the desktop): opening an app, switching windows and
-        // keys still work, so the model is asked anyway; a step that needs a control ends it.
+        // Few controls (a game, a canvas, a remote desktop): the step is chosen from a picture
+        // of the window, and a click is a spot of it, when the model reads pictures. Without a
+        // picture, opening an app, switching windows and keys still work; a step that needs a
+        // control ends the task.
         let bare = snapshot.elements.len() < MIN_ELEMENTS;
+        let picture = if bare && !task.teach && queue.is_empty() && brain.reads_pictures() {
+            match screen::picture(&window, task.screenshot_max_side) {
+                Ok(png) => Some(png),
+                Err(e) => {
+                    info!("no picture of the window to choose a step from: {e:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         if bare {
             info!(
-                "\"{}\" ({}) shows {} controls: only opening, switching and keys can work in it",
+                "\"{}\" ({}) shows {} controls: {}",
                 window.title,
                 window.app,
-                snapshot.elements.len()
+                snapshot.elements.len(),
+                if picture.is_some() {
+                    "the step is chosen from a screenshot"
+                } else {
+                    "only opening, switching and keys can work in it"
+                }
             );
         }
         // A step that changed the window can make the steps planned with it wrong even where
@@ -375,16 +396,31 @@ fn steps_until_the_end(
                 calls += 1;
                 let mut said = notes.clone();
                 said.extend(retry_note.take());
-                let (step, then) = brain.next_step(
-                    task.request,
-                    task.lang,
-                    &snapshot,
-                    &done,
-                    &listed,
-                    &said,
-                    task.think,
-                    task.finish_unchecked && !task.teach,
-                )?;
+                let (step, then) = match &picture {
+                    Some(png) => {
+                        let step = brain.step_from_screenshot(
+                            task.request,
+                            task.lang,
+                            &window.title,
+                            png,
+                            &done,
+                            &listed,
+                            &said,
+                            task.think,
+                        )?;
+                        (step, Vec::new())
+                    }
+                    None => brain.next_step(
+                        task.request,
+                        task.lang,
+                        &snapshot,
+                        &done,
+                        &listed,
+                        &said,
+                        task.think,
+                        task.finish_unchecked && !task.teach,
+                    )?,
+                };
                 // A lesson goes one pointer at a time.
                 if !task.teach {
                     // A send planned: its question is made ahead, while the message is typed.
@@ -432,7 +468,11 @@ fn steps_until_the_end(
         if flags.cancel.load(Ordering::Relaxed) {
             return Ok(Ending::Cancelled);
         }
-        let planned = match plan(&step, &snapshot.elements, &others) {
+        let planned = match step.point {
+            Some(_) if step.action == "click" => plan_spot(&step, &window.rect),
+            _ => plan(&step, &snapshot.elements, &others),
+        };
+        let planned = match planned {
             // Done or stopped needs no hands: taking over or Shift does not hold it up.
             Ok(Planned::Finished(ending)) => {
                 if from_queue {
@@ -474,7 +514,9 @@ fn steps_until_the_end(
                 queue.clear();
                 continue;
             }
-            Err(_) if bare => return Ok(Ending::Stopped(say.no_controls.into())),
+            Err(_) if bare && picture.is_none() => {
+                return Ok(Ending::Stopped(say.no_controls.into()));
+            }
             // A name that is not in the list: the model is told, and chooses again.
             Err(why) if misses < MISS_LIMIT => {
                 misses += 1;
@@ -501,8 +543,10 @@ fn steps_until_the_end(
         let anchor = Some(window.rect);
         let progress = format!("{n}. {}", step.reply);
         if let Some(o) = overlay {
-            if let Planned::Use { element, .. } = &planned {
-                o.point(Mark::Area(element.rect), &element.name);
+            match &planned {
+                Planned::Use { element, .. } => o.point(Mark::Area(element.rect), &element.name),
+                Planned::ClickAt { x, y, label, .. } => o.point(Mark::Spot { x: *x, y: *y }, label),
+                _ => {}
             }
             // Wayfinder's cursor goes to what is about to be used, so it is seen coming.
             if let Some(r) = planned.target() {
@@ -833,6 +877,16 @@ enum Planned {
         from: UiElement,
         to: UiElement,
     },
+    /// A click on a spot of the screen, chosen from a screenshot of a window whose controls
+    /// cannot be read; `label` is what the model says is there. `within` is the window: left to
+    /// the user, their own click anywhere in it is theirs to choose (the model's spot is rarely
+    /// the control's center), and the next step sees what it did.
+    ClickAt {
+        x: i32,
+        y: i32,
+        label: String,
+        within: Rect,
+    },
     Finished(Ending),
 }
 
@@ -846,6 +900,12 @@ impl Planned {
                 ..
             } => Some(element.rect),
             Planned::Drag { from, .. } => Some(from.rect),
+            Planned::ClickAt { x, y, .. } => Some(Rect {
+                left: *x,
+                top: *y,
+                right: *x,
+                bottom: *y,
+            }),
             _ => None,
         }
     }
@@ -891,6 +951,7 @@ impl Planned {
                 "drag {} \"{}\" onto {} \"{}\"",
                 from.kind, from.name, to.kind, to.name
             ),
+            Planned::ClickAt { label, .. } => format!("click \"{label}\" in the screenshot"),
             Planned::Finished(_) => String::new(),
         }
     }
@@ -951,6 +1012,13 @@ impl Planned {
                 action: "drag".into(),
                 kind: from.kind,
                 name: from.name,
+                by_user,
+            },
+            Planned::ClickAt { label, .. } => DoneStep {
+                line,
+                action: "click".into(),
+                kind: "spot",
+                name: label,
                 by_user,
             },
             Planned::Finished(_) => unreachable!("a finished step is never done"),
@@ -1083,6 +1151,26 @@ fn plan(
     }
 }
 
+/// A click the model chose on a screenshot of `window` (`step.point`, in thousandths of it): the
+/// spot on screen, and what the model says is there.
+fn plan_spot(step: &Step, window: &Rect) -> Result<Planned, String> {
+    let [x, y] = step
+        .point
+        .ok_or_else(|| "the model wanted to click without a spot".to_string())?;
+    let label = step.name.as_deref().unwrap_or_default().trim();
+    // Whether the click waits for the user is decided by these words: none, no click.
+    if label.is_empty() {
+        return Err("the model did not say what is at the spot it wanted to click".into());
+    }
+    let (x, y) = crate::teach::to_screen(window, x.min(1000), y.min(1000));
+    Ok(Planned::ClickAt {
+        x,
+        y,
+        label: label.to_string(),
+        within: *window,
+    })
+}
+
 /// The element listed as `name` (see `brain::step_name`): the first interactive one of that name.
 /// A model not held to the list's names (Claude) may copy the whole line, `combobox "Search"`, or
 /// the name in quotes: the kind then picks among elements of that name.
@@ -1127,6 +1215,9 @@ fn risky(planned: &Planned, typed_into: Option<&UiElement>) -> Option<(Option<Re
         Planned::Use {
             action, element, ..
         } if action == "click" && is_risky_name(&element.name) => Some((Some(element.rect), None)),
+        Planned::ClickAt { label, within, .. } if is_risky_label(label) => {
+            Some((Some(*within), None))
+        }
         // Enter in a search box runs the search: nothing is sent. The field is the one typed
         // into by name or, after keystrokes, the one with the focus.
         Planned::Press { shortcut, .. }
@@ -1267,6 +1358,7 @@ fn is_send(planned: &Planned) -> bool {
         Planned::Use {
             action, element, ..
         } if action == "click" => sends(&element.name),
+        Planned::ClickAt { label, .. } => sends(label),
         Planned::Press { shortcut, .. } => shortcut.key == VK_RETURN,
         _ => false,
     }
@@ -1781,6 +1873,96 @@ fn is_risky_drag(name: &str) -> bool {
         })
 }
 
+/// Whether a click chosen from a screenshot waits for the user's own click. Its label comes from
+/// the model, not from the app, so more words count than for a listed control: anything that
+/// deletes, recycles, modifies, runs, sends, confirms, finishes or saves, besides
+/// `is_risky_name`'s and the places a drop deletes. Anything else is clicked at once, after the
+/// step says what it clicks.
+pub fn is_risky_label(label: &str) -> bool {
+    let plain = apps::plain(label);
+    is_risky_drag(label)
+        || plain
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| RISKY_LABEL_WORDS.contains(&word))
+}
+
+/// The words `is_risky_label` adds to `RISKY_WORDS`.
+const RISKY_LABEL_WORDS: &[&str] = &[
+    // Delete, recycle.
+    "recycle",
+    "trash",
+    "suprimir",
+    "suprime",
+    "reciclar",
+    "recicla",
+    "elimina",
+    "quita",
+    "descarta",
+    // Modify.
+    "modify",
+    "edit",
+    "change",
+    "rename",
+    "move",
+    "modificar",
+    "modifica",
+    "editar",
+    "edita",
+    "cambiar",
+    "cambia",
+    "renombrar",
+    "renombra",
+    "mover",
+    "mueve",
+    // Run.
+    "run",
+    "execute",
+    "launch",
+    "ejecutar",
+    "ejecuta",
+    "lanzar",
+    // Send.
+    "mandar",
+    "manda",
+    "reply",
+    "responder",
+    "responde",
+    "share",
+    "compartir",
+    "comparte",
+    "upload",
+    "publica",
+    // Confirm.
+    "apply",
+    "aplicar",
+    "acepta",
+    "confirma",
+    "agree",
+    // Finish.
+    "finish",
+    "end",
+    "done",
+    "complete",
+    "finalizar",
+    "finaliza",
+    "terminar",
+    "termina",
+    "completar",
+    "completa",
+    "listo",
+    // Save.
+    "save",
+    "guardar",
+    "guarda",
+    // Leave, block.
+    "quit",
+    "exit",
+    "salir",
+    "block",
+    "bloquear",
+    "bloquea",
+];
+
 pub fn is_risky_name(name: &str) -> bool {
     let plain: String = name
         .to_lowercase()
@@ -1824,6 +2006,10 @@ fn carry_out(planned: &Planned, window: &ForegroundWindow) -> Result<()> {
             info!("scrolled with {how}");
         }
         Planned::Drag { from, to } => screen::drag(window, from, to)?,
+        Planned::ClickAt { x, y, label, .. } => {
+            screen::click_at(window, *x, *y)?;
+            info!("clicked \"{label}\" at ({x}, {y}), from the screenshot");
+        }
         Planned::Open { .. } | Planned::Switch { .. } | Planned::Finished(_) => {}
     }
     Ok(())
@@ -2020,6 +2206,7 @@ mod tests {
     #[test]
     fn keys_never_hold_enter() {
         let keys = |text: &str| Step {
+            point: None,
             action: "keys".into(),
             name: None,
             text: text.into(),
@@ -2092,6 +2279,7 @@ mod tests {
     fn step(action: &str, element: Option<i64>, text: &str) -> Step {
         let names = ["", "Seven", "Search", "Send"];
         Step {
+            point: None,
             action: action.into(),
             name: element.map(|id| {
                 names
@@ -2195,6 +2383,7 @@ mod tests {
         );
         assert_eq!(id("combobox \"Search\""), None);
         let step = Step {
+            point: None,
             action: "click".into(),
             name: Some("button \"Buscar\"".into()),
             text: String::new(),
@@ -2214,6 +2403,7 @@ mod tests {
         ];
         let drag = |name: &str, text: &str| {
             let step = Step {
+                point: None,
                 action: "drag".into(),
                 name: Some(name.into()),
                 text: text.into(),
@@ -2268,6 +2458,7 @@ mod tests {
         );
         assert_eq!(to("Excel"), None);
         let named = Step {
+            point: None,
             action: "switch".into(),
             name: Some("Notepad \"shopping list.txt - Notepad\"".into()),
             text: String::new(),
@@ -2307,6 +2498,7 @@ mod tests {
         assert_eq!(scroll_part("Línea arriba"), Some(false));
         assert_eq!(scroll_part("Download"), None);
         let click_page_down = Step {
+            point: None,
             action: "click".into(),
             name: Some("Page down".into()),
             text: String::new(),
@@ -2511,5 +2703,130 @@ mod tests {
         );
         assert_eq!(do_prefix("doing the dishes"), None);
         assert_eq!(do_prefix("¿dónde veo el historial?"), None);
+    }
+
+    #[test]
+    fn a_click_from_a_screenshot_waits_only_when_its_label_is_risky() {
+        for label in [
+            "Delete",
+            "Eliminar",
+            "Move to Recycle Bin",
+            "trash can icon",
+            "Papelera",
+            "Edit",
+            "Modificar perfil",
+            "Rename",
+            "Run",
+            "Ejecutar",
+            "Send",
+            "Enviar mensaje",
+            "Confirm",
+            "Confirmar compra",
+            "OK",
+            "Finish",
+            "Finalizar",
+            "Terminar partida",
+            "End call",
+            "Done",
+            "Listo",
+            "Save",
+            "Guardar",
+            "Save as…",
+            "Apply",
+            "Quit",
+            "Salir",
+        ] {
+            assert!(is_risky_label(label), "{label} should wait");
+        }
+        for label in [
+            "Play",
+            "Reproducir",
+            "Settings",
+            "Configuración",
+            "Next level",
+            "Siguiente",
+            "Search",
+            "Inventory",
+            "Menú",
+            "Map",
+            "New game",
+            "Back",
+            "Atrás",
+            "Zoom in",
+        ] {
+            assert!(!is_risky_label(label), "{label} should not wait");
+        }
+    }
+
+    #[test]
+    fn a_spot_in_the_screenshot_is_clicked_on_screen() {
+        let window = Rect {
+            left: 100,
+            top: 50,
+            right: 1100,
+            bottom: 550,
+        };
+        let click = |name: Option<&str>, point: Option<[u32; 2]>| Step {
+            action: "click".into(),
+            name: name.map(str::to_string),
+            text: String::new(),
+            reply: "Abro el mapa".into(),
+            point,
+        };
+        let planned = plan_spot(&click(Some(" Map "), Some([500, 500])), &window).unwrap();
+        assert_eq!(
+            planned,
+            Planned::ClickAt {
+                x: 600,
+                y: 300,
+                label: "Map".into(),
+                within: window,
+            }
+        );
+        assert_eq!(planned.line(), "click \"Map\" in the screenshot");
+        // Harmless: done at once.
+        assert_eq!(risky(&planned, None), None);
+        // Past the edge: the window's edge.
+        let edge = plan_spot(&click(Some("Close"), Some([1000, 1000])), &window).unwrap();
+        assert_eq!(edge.target().map(|r| r.center()), Some((1100, 550)));
+        // Risky: left to the user's own click in the window; a send is read back first.
+        let send = plan_spot(&click(Some("Send"), Some([900, 900])), &window).unwrap();
+        let (rect, key) = risky(&send, None).expect("a send waits");
+        assert_eq!(key, None);
+        assert_eq!(rect, Some(window));
+        assert!(is_send(&send));
+        // Without saying what is there, or where, there is no click.
+        assert!(plan_spot(&click(None, Some([10, 10])), &window).is_err());
+        assert!(plan_spot(&click(Some("  "), Some([10, 10])), &window).is_err());
+        assert!(plan_spot(&click(Some("Map"), None), &window).is_err());
+        let done = plan_spot(&click(Some("Map"), Some([0, 0])), &window)
+            .unwrap()
+            .into_done(false);
+        assert_eq!((done.action.as_str(), done.kind), ("click", "spot"));
+    }
+
+    #[test]
+    fn a_step_from_a_screenshot_reads_its_spot() {
+        let step: Step = serde_json::from_str(
+            r#"{"reply":"Abro el mapa","action":"click","name":"Map","point":[120,880],"text":""}"#,
+        )
+        .unwrap();
+        assert_eq!(step.point, Some([120, 880]));
+        // A step from the accessibility list has none.
+        let step: Step =
+            serde_json::from_str(r#"{"reply":"x","action":"click","name":"Map","text":""}"#)
+                .unwrap();
+        assert_eq!(step.point, None);
+        let prompt = crate::brain::screenshot_step_prompt(
+            "open the map",
+            Language::English,
+            "A game",
+            &["click \"Play\" in the screenshot".into()],
+            &[],
+            &[],
+        );
+        assert!(prompt.contains("\"A game\"") && prompt.contains("Task: open the map"));
+        assert!(prompt.contains("1. click \"Play\" in the screenshot"));
+        assert!(prompt.contains("thousandths"));
     }
 }

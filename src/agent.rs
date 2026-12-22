@@ -1339,8 +1339,8 @@ fn open_app(
     blocked: &dyn Fn(&ForegroundWindow) -> Option<String>,
     say: &Strings,
 ) -> Result<ForegroundWindow, String> {
-    if from.vm.is_some() {
-        return Err(say.open_in_vm.into());
+    if let Some(vm) = &from.vm {
+        return open_in_vm(app, from, vm, flags, blocked, say);
     }
     // Settings opens on the page asked for ("configuración de Bluetooth"): no clicking there.
     let page = apps::is_settings(app)
@@ -1415,6 +1415,36 @@ fn open_app(
     Err(say.app_not_front.replace("{app}", &found.name))
 }
 
+/// Opens an app inside the VM `from` is in, by its Start-menu name there, and waits for the VM's
+/// front window to change to it.
+fn open_in_vm(
+    app: &str,
+    from: &ForegroundWindow,
+    vm: &crate::guest::Vm,
+    flags: &Flags,
+    blocked: &dyn Fn(&ForegroundWindow) -> Option<String>,
+    say: &Strings,
+) -> Result<ForegroundWindow, String> {
+    let name = crate::guest::open(vm, app).map_err(|e| format!("{e:#}"))?;
+    info!("opened \"{name}\" in the VM");
+    let since = Instant::now();
+    while since.elapsed() < APP_START {
+        if flags.cancel.load(Ordering::Relaxed) {
+            return Ok(from.clone());
+        }
+        if let Ok(front) = crate::guest::front_now(vm)
+            && front.hwnd != from.hwnd
+        {
+            return match blocked(&front) {
+                Some(why) => Err(why),
+                None => Ok(front),
+            };
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Err(say.app_not_front.replace("{app}", &name))
+}
+
 /// Whether a request only asks to get to an app or a window ("abre Spotify", "ve a la
 /// calculadora", "abre la configuración de Bluetooth"): being there is the whole task.
 fn is_just_going_to(request: &str) -> bool {
@@ -1474,7 +1504,7 @@ fn is_window_of(name: &str, window: &ForegroundWindow) -> bool {
 
 /// The window an app opened since `before` was listed: one of the app's own, else the only new
 /// one.
-fn new_window_of(name: &str, before: &[isize]) -> Option<ForegroundWindow> {
+pub(crate) fn new_window_of(name: &str, before: &[isize]) -> Option<ForegroundWindow> {
     let new: Vec<ForegroundWindow> = crate::uia::open_windows(64)
         .into_iter()
         .filter(|w| !before.contains(&w.hwnd))

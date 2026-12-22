@@ -56,7 +56,7 @@ Call it by name ("Wayfinder…", or any name you give it) or with a hotkey. By d
 
 - [At a glance](#at-a-glance): what it does, what it does not do yet, and how you talk to it
 - [Getting started](#getting-started) and [Use any model](#use-any-model)
-- **Using it:** [Using it](#using-it) · [Answers in words](#answers-in-words) · [Follow-ups](#follow-ups) · [Preferences](#preferences) · [Settings](#settings) · [Do it](#do-it) · [The wake word](#the-wake-word) · [Windows inside a VM](#windows-inside-a-vm) · [Spoken answers](#spoken-answers) · [What it draws](#what-it-draws)
+- **Using it:** [Using it](#using-it) · [Answers in words](#answers-in-words) · [Follow-ups](#follow-ups) · [Preferences](#preferences) · [Music](#music) · [Settings](#settings) · [Do it](#do-it) · [The wake word](#the-wake-word) · [Windows inside a VM](#windows-inside-a-vm) · [Spoken answers](#spoken-answers) · [What it draws](#what-it-draws)
 - **How it works:** [How it finds things](#how-it-finds-things) · [Claude, optional and paid](#claude-optional-and-paid) · [How it learns](#how-it-learns) · [Session log](#session-log) · [What runs](#what-runs) · [How well it points](#how-well-it-points) · [How fast a step is](#how-fast-a-step-is)
 - [Command line](#command-line) · [Roadmap](#roadmap) · [Versions](#versions) · [Development](#development) · [License](#license)
 
@@ -67,6 +67,7 @@ Call it by name ("Wayfinder…", or any name you give it) or with a hotkey. By d
 - **Does tasks in a window**, one step at a time: clicks, typing, shortcuts, scrolling, dragging, opening an app from the Start menu and switching to a window you have open. "Abre el bloc de notas y escribe hola", "where is the history?" and "switch to scientific mode" are all done for you. See [Do it](#do-it).
 - **Answers about what a window shows**: what an error means, a sum, a summary, a translation. It can also answer about another window you name, or about everything you have open. See [Answers in words](#answers-in-words).
 - **Teaches when you ask** ("explain to me how…", "enséñame…"): a lesson, step by step and across windows. It opens the app the lesson needs, then points at each control, says what to do, and waits for your click before reading the window again and pointing at the next; "show me around" gives a numbered tour of the window. See [What it draws](#what-it-draws).
+- **Plays your music like a phone assistant**: "skip that song", "eskipea esa canción", "pausa la música", "set volume to 30%", "what's playing?" are done at once, in about 20 ms and without the model, in Spotify, YouTube Music or whatever app is playing. See [Music](#music).
 - **Keeps the thread**: follow-ups for five minutes, corrections ("no, I meant…"), preferences you tell it to remember, and lessons from your clicks. See [Follow-ups](#follow-ups), [Preferences](#preferences) and [How it learns](#how-it-learns).
 - **Works inside Hyper-V VMs** through a small agent in the VM. See [Windows inside a VM](#windows-inside-a-vm).
 - **Stays in your hands**: your mouse or keyboard pauses a task, Esc stops anything, risky steps (send, delete, pay…) wait for your own click, and windows you block are never read.
@@ -260,6 +261,28 @@ Tell Wayfinder what to keep in mind on every request, and it does until you say 
 
 They live in `%APPDATA%\wayfinder\preferences.md`, one per line, so you can also write or edit them by hand (**Open my preferences** opens them in the settings window). Each one is added to the question for pointing, answers in words and "do it" (the newest 20, each up to 200 characters). When a Claude model answers, they go to Claude too: never put a password there. What you asked to keep in mind is not written to the log or the session log.
 
+## Music
+
+Media requests skip the model: Wayfinder knows them by their words and uses Windows' own media controls, the ones in the volume flyout. They work with any app listed there: a music app on the desktop, or a browser tab playing YouTube Music, YouTube or a web player.
+
+| Say | It does |
+|---|---|
+| "Skip that song", "next song", "salta esa canción", "eskipea", "pon otra" | Next song |
+| "Go back one track", "pon la anterior" | The song before |
+| "Pause the music", "pausa", "para la música" / "play", "dale play", "pon música" | Pause / play |
+| "Shuffle", "pon aleatorio" · "repeat this song", "repite la lista", "repeat off" | Shuffle and repeat |
+| "Go back 10 seconds", "adelanta 30 segundos", "play it again" | Seek, or back to the start |
+| "Set volume to 30%", "sube el volumen", "baja la música", "mute" | Windows' volume |
+| "Baja el volumen de Spotify", "silencia YouTube" | That app's own volume in the mixer |
+| "What's playing?", "¿qué canción es esta?" | The title and the artist, said out loud |
+| "Play Patience by Tame Impala", "pon Kanye West en Spotify", "play Radiohead on shuffle" | Opens the player's search for it; the model only plays the top result |
+
+- **Which app:** the one you name ("pausa YouTube Music"), else the one playing, else the one Windows saw last. With nothing open, "play music" opens the default player (`[media] default_app`, Spotify unless you change it) and plays.
+- **Quiet over the music:** the answer is a short caption, except for "what's playing?". A request with other words in it ("pausa la descarga", "play Patience by Tame Impala") is not a media request and goes to the model as before. So does a verb alone ("skip", "pausa") while nothing plays, since it may mean a button in the window.
+- Shuffle, repeat and seeking depend on the app: when it does not offer them to Windows, the model does it in the app.
+- **Playing something by name** opens the search of the player named, the one in front, or the default one: Spotify's own search link, or the search page of YouTube Music, YouTube or SoundCloud. The model is told the search is open, so it plays the best match instead of finding the search box, typing and running it. "Pon…" counts only with a player named, a word such as "la canción" or "algo de", or a player in front, since it also means "put".
+- **The players** Wayfinder knows by name, with their search links, are data in [`src/players.toml`](src/players.toml). Add your own, or change one, in `%APPDATA%\wayfinder\players.toml` with the same format.
+
 ## Settings
 
 ![The settings window in the glass look, over a made-up desktop: Voice and listening](docs/media/settings.png)
@@ -326,6 +349,8 @@ When a task finishes, the steps that worked are kept as a lesson, without the wr
 With `enabled = true` under `[wake]` in the settings, say "Wayfinder" and then your request, in one breath or after a pause: "Wayfinder, ¿dónde veo el historial?". What you say after the name goes to the request exactly as if you had pressed the hotkey; "Wayfinder, hazlo…" does the task.
 
 **Only the name is listened for.** While the wake word is on, the microphone stays open (the Windows indicator stays on) and its sound goes to one place: a small network that knows one word. It keeps the last two seconds in memory to score them every 80 ms. Nothing is written, sent or transcribed until it hears the name. The icon's menu turns it off for as long as you like.
+
+**Bluetooth headphones.** A Bluetooth headset can only send its microphone in its hands-free mode, which plays everything in call quality: mono and muffled. While the wake word holds the microphone open, so does your music. **Listen for my name while music plays**, in the icon's menu and the settings, is on by default. Turn it off and Wayfinder lets the microphone go whenever something plays (Windows' media sessions say so), so the headset goes back to stereo; it listens for its name again as soon as nothing plays. Meanwhile the hotkey calls it: the headset takes about a second to switch, so a short tone tells you when to speak. The settings window warns you when the microphone it uses is a hands-free one. A separate microphone (USB, wired, the laptop's) avoids all of this.
 
 **What runs:** openWakeWord's two shared feature models — a melspectrogram and Google's speech embedding, 2.4 MB, downloaded on first use and checked against their SHA-256 — run inside Wayfinder through [tract](https://github.com/sonos/tract), in pure Rust. They feed a network of about 100,000 weights per name. All of it takes about 4 ms of one core every 80 ms.
 
@@ -579,6 +604,7 @@ A task step sends the model the window's controls (2,500 to 4,000 tokens for a b
 - [x] **Claude, optional**: a quick and a careful tier, a monthly limit, and private windows kept local.
 - [x] **Models from any provider**: OpenAI-compatible endpoints in the cloud or on your PC (Ollama, LM Studio), in the Model menu like Claude.
 - [x] **A settings window, an installer with its own icon, and release builds** with each version from 0.8.0.
+- [x] **Music by voice**: skip, pause, volume, shuffle and "what's playing?" at once through Windows' media controls, and "play X" straight into the player's search.
 
 ### Next
 
@@ -586,7 +612,8 @@ A task step sends the model the window's controls (2,500 to 4,000 tokens for a b
 - [ ] **Do it from a screenshot** in windows without accessible controls: canvases, games, remote desktops ([#68](https://github.com/CrisLottz/wayfinder/issues/68)).
 - [ ] **Opening apps and dragging inside a VM** ([#69](https://github.com/CrisLottz/wayfinder/issues/69)).
 - [ ] **Online voices streamed**, so they start sooner than the 4 s they take today ([#46](https://github.com/CrisLottz/wayfinder/issues/46)).
-- [ ] **Longer tasks that hold up**: a search-and-shuffle task in a music app that runs out of steps ([#45](https://github.com/CrisLottz/wayfinder/issues/45)), and lesson steps that cost fewer tokens ([#48](https://github.com/CrisLottz/wayfinder/issues/48)).
+- [ ] **Lesson steps that cost fewer tokens** ([#48](https://github.com/CrisLottz/wayfinder/issues/48)).
+- [ ] **Like or save the playing song by voice**, without ever removing one already saved ([#77](https://github.com/CrisLottz/wayfinder/issues/77)).
 
 Problems and ideas are tracked as [issues](https://github.com/CrisLottz/wayfinder/issues).
 

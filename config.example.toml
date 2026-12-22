@@ -114,6 +114,11 @@ words = ["wayfinder"]
 [vm]
 enabled = false
 
+# Music by voice ("skip that song", "pausa la música", "set volume to 30%"): done at once through
+# Windows' media controls. "Play music" opens this player when nothing is there to play.
+[media]
+default_app = "Spotify"
+
 # Saying the answers out loud. The icon's menu turns it off and on.
 # engine = "windows": the voices installed in Windows (Settings → Time & language → Speech): nothing
 #   to set up; a language with no voice installed stays silent.

@@ -452,6 +452,9 @@ pub struct Shared {
     /// Shift during a task: the listener opens a tap at once, so nothing said is lost while the
     /// task finishes its step.
     wanted: AtomicBool,
+    /// The listener let the microphone go while media plays (see `wait_out_media`): a request
+    /// opens it itself.
+    released: AtomicBool,
     tap: Mutex<Tap>,
 }
 
@@ -498,6 +501,11 @@ impl Shared {
 
     fn deaf(&self) -> bool {
         self.recording.load(Ordering::Relaxed)
+    }
+
+    /// Whether the listener let the microphone go while media plays.
+    pub fn released(&self) -> bool {
+        self.released.load(Ordering::Relaxed)
     }
 
     /// Waits until a tap asked for with `want_tap` is open (at most `limit`): the listener opens
@@ -646,6 +654,55 @@ const MIC_SILENT: Duration = Duration::from_secs(3);
 /// How often the listener checks that the microphone still sends sound, and whether another one
 /// should be used.
 const MIC_CHECK: Duration = Duration::from_secs(5);
+/// How often it checks whether media plays, when the menu says not to listen during it.
+const MEDIA_CHECK: Duration = Duration::from_secs(2);
+
+/// Whether the microphone should be let go now: media plays and the menu turned off listening
+/// for the name during it.
+fn release_for_media() -> bool {
+    crate::config::State::load().wake_media_off && crate::media::anything_playing()
+}
+
+/// Lets the microphone go while media plays: a Bluetooth headset with its microphone open plays
+/// everything in call quality (mono, muffled), and only goes back to stereo once nothing has the
+/// microphone open. Meanwhile the hotkey opens it for its request. Once nothing plays, or the
+/// menu changes, the microphone is opened again; `None` when the listener is stopped first.
+fn wait_out_media(
+    microphone: &str,
+    shared: &Shared,
+    stop: &AtomicBool,
+    recorder: Recorder,
+) -> Option<Recorder> {
+    drop(recorder);
+    shared.released.store(true, Ordering::Relaxed);
+    log::info!("media is playing: the microphone is let go until it stops");
+    let mut checked_at = Instant::now();
+    let mut warned = false;
+    while !stop.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(100));
+        if checked_at.elapsed() < MEDIA_CHECK || shared.busy() || release_for_media() {
+            continue;
+        }
+        checked_at = Instant::now();
+        match Recorder::start(microphone) {
+            Ok(recorder) => {
+                shared.released.store(false, Ordering::Relaxed);
+                // A Shift asked for while it was let go was answered by the request's own
+                // microphone.
+                shared.wanted.store(false, Ordering::Relaxed);
+                log::info!("nothing is playing: listening for the name again");
+                return Some(recorder);
+            }
+            Err(e) if !warned => {
+                log::warn!("could not open the microphone again: {e:#}; trying until it opens");
+                warned = true;
+            }
+            Err(_) => {}
+        }
+    }
+    shared.released.store(false, Ordering::Relaxed);
+    None
+}
 
 fn listen(
     microphone: &str,
@@ -667,6 +724,7 @@ fn listen(
     log::info!("listening for {}", names.join(", "));
     let mut sound_at = Instant::now();
     let mut checked_at = Instant::now();
+    let mut media_at = Instant::now();
     let mut lost = false;
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(40));
@@ -705,6 +763,21 @@ fn listen(
                     Err(e) if switch => log::warn!("could not open the other microphone: {e:#}"),
                     Err(_) => {} // still gone: tried again at the next check
                 }
+            }
+        }
+        if now.duration_since(media_at) >= MEDIA_CHECK {
+            media_at = now;
+            if !shared.busy() && release_for_media() {
+                let Some(again) = wait_out_media(microphone, shared, stop, recorder) else {
+                    break;
+                };
+                recorder = again;
+                rate = recorder.rate();
+                resampler = Resampler::new(rate);
+                room = Vad::new(rate, Duration::from_secs(1));
+                detector.reset();
+                sound_at = Instant::now();
+                continue;
             }
         }
         if raw.is_empty() {

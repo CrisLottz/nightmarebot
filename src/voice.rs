@@ -31,6 +31,7 @@ use crate::endpoint::Endpoint;
 use crate::intent;
 use crate::journal::{self, Ended, Entry, Journal};
 use crate::lessons::{self, How, Lessons};
+use crate::media;
 use crate::overlay::{Mark, Overlay, Status};
 use crate::preferences;
 use crate::servers::Servers;
@@ -81,6 +82,8 @@ pub const PREFERENCES: &str = "preferences";
 pub const TOUR: &str = "tour";
 /// The `place` of a request that cleared the drawings.
 pub const CLEARED: &str = "cleared";
+/// The `place` of a media request ("skip that song"), done without the model.
+pub const MEDIA: &str = "media";
 
 /// Set from other threads while a request runs.
 #[derive(Default)]
@@ -237,6 +240,8 @@ pub struct Assistant {
     heard: Option<String>,
     /// The last few exchanges, so a follow-up is understood (in memory only).
     conversation: Conversation,
+    /// What the next task is told besides the request (a player's search already open).
+    task_notes: Vec<String>,
     /// Says the answers out loud, on a thread of its own.
     speaker: tts::Speaker,
     /// The Claude client, made on the first request to a Claude model.
@@ -281,6 +286,7 @@ impl Assistant {
             last: None,
             heard: None,
             conversation: Conversation::default(),
+            task_notes: Vec::new(),
             speaker: tts::Speaker::new(),
         }
     }
@@ -377,7 +383,9 @@ impl Assistant {
     /// Keeps an answered request in the conversation, for a follow-up.
     fn remember(&mut self, result: &Result<Outcome>, app: &str, private: bool) {
         let (request, reply, kind) = match result {
-            Ok(Outcome::Answered { place, .. }) if place == PREFERENCES || place == CLEARED => {
+            Ok(Outcome::Answered { place, .. })
+                if place == PREFERENCES || place == CLEARED || place == MEDIA =>
+            {
                 return;
             }
             Ok(Outcome::Answered {
@@ -425,6 +433,11 @@ impl Assistant {
     ) -> Result<Outcome> {
         tts::stop();
         let anchor = Some(window.rect);
+        // A media request needs neither the window nor the models.
+        let lang = State::load().language(&self.config.ui_language);
+        if let Some(done) = self.media(request, lang, anchor) {
+            return self.finish(Ok(done), flags, anchor);
+        }
         let result = match self.see(window) {
             Ok(window) if self.blocked(&window) => Ok(Outcome::Blocked),
             Ok(window) => {
@@ -507,7 +520,9 @@ impl Assistant {
         let (ended, request, target, took, correction) = match result {
             Ok(Outcome::Blocked) => return,
             // What the user asked to keep in mind is in its own file, not in the session log.
-            Ok(Outcome::Answered { place, .. }) if place == PREFERENCES || place == CLEARED => {
+            Ok(Outcome::Answered { place, .. })
+                if place == PREFERENCES || place == CLEARED || place == MEDIA =>
+            {
                 return;
             }
             Ok(Outcome::Answered {
@@ -675,6 +690,10 @@ impl Assistant {
         if intent::wants_clear(&text) {
             return Ok(self.clear(&text, lang));
         }
+        // "Skip that song", "pausa la música", "volume 30%": at once, without the model.
+        if let Some(done) = self.media(&text, lang, anchor) {
+            return Ok(done);
+        }
 
         // "¿Puedes ver mis dos pantallas?" reads like a request ("puedes…") but asks about the
         // screen: it is answered from pictures of every monitor, not done as a task.
@@ -685,6 +704,16 @@ impl Assistant {
         // off in the menu, by asking for something to be done ("abre el explorador…"); a question
         // is answered by pointing. Just "hazlo" does what was shown last in this window.
         let obey = !State::load().obey_off;
+        // "Play Patience by Tame Impala": the player's search opens at once, and the model only
+        // has to play the top result instead of finding the search, typing and running it.
+        if (obey || mode == Mode::Do)
+            && agent::do_prefix(&text).is_none()
+            && let Some(search) =
+                media::search(&text, &self.config.media.default_app, &window.process)
+            && let Some(found) = self.open_search(&search, lang)
+        {
+            return self.do_task(&text, lang, found, flags, phase, DoAs::Auto);
+        }
         let (task, auto) = match (agent::do_prefix(&text), mode) {
             (Some(task), _) => (Some(task), false),
             (None, Mode::Do) => (Some(text.clone()), false),
@@ -788,6 +817,79 @@ impl Assistant {
             from_memory: false,
             correction: false,
         })
+    }
+
+    /// A media request ("skip that song", "pausa la música", "set volume to 30%"), done at once
+    /// through Windows' media sessions and the mixer, without the model. `None`: it is not one,
+    /// or there is nothing to do it on, and the request goes on as before.
+    fn media(&mut self, text: &str, lang: Language, anchor: Option<Rect>) -> Option<Outcome> {
+        let request = media::parse(text)?;
+        let started = Instant::now();
+        let say = strings::for_language(lang);
+        let reply = match media::run(&request, &self.config.media.default_app, say) {
+            Ok(Some(reply)) => reply,
+            Ok(None) => {
+                info!("media: nothing to do it on, so the model takes it");
+                return None;
+            }
+            Err(e) => {
+                warn!("media: {e:#}; the model takes it");
+                return None;
+            }
+        };
+        // Only an answer to a question is said: the rest is shown, not spoken over the music.
+        if reply.speak {
+            self.show_and_say(Status::Answer, &reply.text, &reply.text, anchor, lang);
+        } else {
+            self.show(Status::Answer, &reply.text, anchor);
+        }
+        Some(Outcome::Answered {
+            request: text.to_string(),
+            language: lang,
+            target: None,
+            reply: reply.text,
+            label: String::new(),
+            place: MEDIA.into(),
+            took: started.elapsed(),
+            from_memory: false,
+            correction: false,
+        })
+    }
+
+    /// Opens a player's search for a "play…" request, and turns shuffle on when it was asked
+    /// for. The player's window, in front; `None` when it did not open, and the model does it all.
+    fn open_search(&mut self, search: &media::Search, lang: Language) -> Option<ForegroundWindow> {
+        let found = match media::open_search(search) {
+            Ok(Some(window)) => window,
+            Ok(None) => {
+                info!(
+                    "media: {}'s search did not come to the front",
+                    search.player.name
+                );
+                return None;
+            }
+            Err(e) => {
+                warn!("media: opening {}'s search: {e:#}", search.player.name);
+                return None;
+            }
+        };
+        if search.shuffle {
+            let shuffle = media::Request {
+                action: media::Action::Shuffle(Some(true)),
+                player: Some(search.player),
+                bare: false,
+            };
+            let say = strings::for_language(lang);
+            if let Err(e) = media::run(&shuffle, &self.config.media.default_app, say) {
+                warn!("media: shuffle before playing: {e:#}");
+            }
+        }
+        self.task_notes.push(format!(
+            "{} is already open on its search for \"{}\": play the result that best matches \
+             the request (the top result, usually). Do not search again.",
+            search.player.name, search.query
+        ));
+        Some(found)
     }
 
     /// Takes the drawings and the answer off the screen ("borra los dibujos").
@@ -1132,6 +1234,7 @@ impl Assistant {
             }
         }
         notes.extend(preferences::notes(&preferences::load()));
+        notes.append(&mut self.task_notes);
         if conversation::follows_up(task) {
             notes.extend(self.conversation.notes(!local));
         }
@@ -1742,6 +1845,11 @@ impl Assistant {
                 (Source::Mic(Box::new(recorder)), rate, None)
             }
         };
+        if let Source::Mic(recorder) = &mut source
+            && audio::is_hands_free(&self.config.microphone)
+        {
+            ready_tone(recorder, flags);
+        }
         let woken = tap.0.is_some();
         let mut vad = Vad::new(rate, END_SILENCE).with_floor(floor);
         let mut recorded = Vec::with_capacity(rate as usize * 8);
@@ -1846,6 +1954,25 @@ impl Assistant {
 
 /// The sound after a heard name, when a name started this request. Given back to the listener
 /// when the request ends, however it ends.
+/// A Bluetooth headset's microphone just opened: the headset takes about a second to switch to
+/// its hands-free mode, and what is said meanwhile is lost. Waits for the microphone's first
+/// sound (and that second at least), drops what came before, then plays the turn tone: speak now.
+fn ready_tone(recorder: &mut Recorder, flags: &Flags) {
+    const SWITCH: Duration = Duration::from_millis(1000);
+    const LIMIT: Duration = Duration::from_secs(4);
+    let started = Instant::now();
+    let mut heard = false;
+    while started.elapsed() < LIMIT && !flags.cancelled() {
+        std::thread::sleep(Duration::from_millis(40));
+        heard |= !recorder.drain().is_empty();
+        if heard && started.elapsed() >= SWITCH {
+            break;
+        }
+    }
+    tts::play_and_wait(&tts::turn_tone());
+    recorder.drain();
+}
+
 struct TapGuard(Option<Tapped>);
 
 struct Tapped {

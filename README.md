@@ -196,7 +196,7 @@ api_model = "qwen3-vl:8b"
 `wayfinder.exe` lives in the taskbar's hidden icons. Bring the window you have a question about to the front, then:
 
 1. Press **Ctrl+Alt+Space** (`hotkey` in the settings) and ask: "where do I change the theme?", "¿dónde veo el historial?". Or, with the [wake word](#the-wake-word) on, just say it: "Wayfinder, where do I change the theme?".
-2. It stops listening a moment after you stop talking (or press the hotkey again), writes down what you said and finds it.
+2. It stops listening a moment after you stop talking, a little later with music or a TV on (or when you press the hotkey again), writes down what you said and finds it.
 3. It does it for you: what it heard is shown for 2 s, then a ring shows what each step is about to use. If you asked to be taught ("explain to me how…", "enséñame…"), it gives a lesson instead: it opens or switches to the window the lesson needs, and each click or key is yours. A ring goes around the control, the caption and the voice say what to do, and once you click it reads the window again and points at the next one. Clicking somewhere else just makes it look again; the title bar's controls are never pointed at. **Esc** cancels at any time.
 
 A question about what the window shows gets an answer in words instead: "what does this error mean?", "summarize this email", "how many files are selected?", "¿cuánto suma esta columna?", "léeme el asunto". See [Answers in words](#answers-in-words).

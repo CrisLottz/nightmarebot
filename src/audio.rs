@@ -5,6 +5,7 @@
 //! - A small voice-activity detector ends the recording about a second after you stop talking.
 //! - Whisper expects 16 kHz mono; microphones give 44.1 or 48 kHz, often stereo.
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -298,17 +299,43 @@ pub enum Voice {
     Done,
 }
 
+/// How many frames the room's level is taken from: 3 s. What stays that long (music, a fan) is
+/// the room; between a voice's words the room itself is heard, so a voice does not become it.
+const ROOM_FRAMES: usize = 150;
+/// How many frames in a row make a sound: 60 ms. Fewer are a click, or a gap in the stream.
+const RUN: usize = 3;
+/// Over this level (dBFS) the room is not quiet: something plays, or a fan is on.
+const LOUD_ROOM: f32 = -50.0;
+/// How far under the voice (dB) a sound is still taken for it: a sentence's end is softer than
+/// its start.
+const VOICE_RANGE: f32 = 12.0;
+
 /// An energy-based voice-activity detector. It follows the room's noise floor and calls a
 /// 20 ms frame speech when it is 10 dB above that floor (and above -50 dBFS).
+///
+/// The request is over after `end_silence` without speech. Over music that would never come, or
+/// come too soon, so there:
+///
+/// - The floor is the quietest moment of the last 3 s, so sound that goes on becomes the room.
+/// - The silence is a third longer, since the soft parts of the words are under the music and
+///   a pause seems longer than it is.
+/// - The request is over too when, for twice `end_silence`, nothing came near the level of the
+///   voice so far: what is still heard is somebody else, such as a TV.
 pub struct Vad {
     frame: usize,
     pending: Vec<f32>,
-    floor_db: Option<f32>,
-    speech_run: u32,
+    /// The levels of the last `ROOM_FRAMES` frames, oldest first.
+    levels: VecDeque<f32>,
+    speech_run: usize,
     silence_run: u32,
     started_at: Option<usize>,
     seen: usize,
     end_frames: u32,
+    /// How many speech frames had each level, from -100 dBFS up in steps of 1 dB.
+    voice: [u32; 100],
+    /// Frames in a row as loud as the voice, and frames since the last `RUN` of them.
+    near_run: usize,
+    away: u32,
     /// The request is over: it stays so, whatever comes after.
     done: bool,
 }
@@ -320,12 +347,15 @@ impl Vad {
         Self {
             frame,
             pending: Vec::new(),
-            floor_db: None,
+            levels: VecDeque::with_capacity(ROOM_FRAMES + 1),
             speech_run: 0,
             silence_run: 0,
             started_at: None,
             seen: 0,
             end_frames: (end_silence.as_secs_f32() * 50.0).round().max(1.0) as u32,
+            voice: [0; 100],
+            near_run: 0,
+            away: 0,
             done: false,
         }
     }
@@ -335,16 +365,22 @@ impl Vad {
         self.started_at
     }
 
-    /// The room's noise level as followed so far, in dBFS.
+    /// The room's noise level as followed so far, in dBFS: the quietest `RUN` frames of the last
+    /// 3 s. One frame of digital silence, as a muted or noise-suppressed microphone gives, is
+    /// not the room.
     pub fn floor_db(&self) -> Option<f32> {
-        self.floor_db
+        let levels: Vec<f32> = self.levels.iter().copied().collect();
+        levels
+            .windows(RUN.min(levels.len().max(1)))
+            .map(|sound| sound.iter().copied().fold(f32::MIN, f32::max))
+            .reduce(f32::min)
     }
 
     /// Starts from a known noise level instead of taking the first frame's: a recording that
     /// begins in the middle of speech still tells speech from the room.
     pub fn with_floor(mut self, floor_db: Option<f32>) -> Self {
-        if floor_db.is_some() {
-            self.floor_db = floor_db;
+        if let Some(floor) = floor_db {
+            self.levels = VecDeque::from(vec![floor; ROOM_FRAMES]);
         }
         self
     }
@@ -355,32 +391,65 @@ impl Vad {
         self.pending.extend_from_slice(samples);
         while self.pending.len() >= self.frame {
             let frame: Vec<f32> = self.pending.drain(..self.frame).collect();
-            let db = level_db(&frame);
-            let floor = *self.floor_db.get_or_insert(db);
-            let speech = db > (floor + 10.0).max(-50.0);
-            if speech {
-                self.speech_run += 1;
-                self.silence_run = 0;
-                if self.started_at.is_none() && self.speech_run >= 3 {
-                    // Speech began three frames ago.
-                    self.started_at = Some(self.seen.saturating_sub(2 * self.frame));
-                }
-            } else {
-                self.speech_run = 0;
-                // The floor follows quiet frames: down at once, up slowly.
-                self.floor_db = Some(if db < floor {
-                    db
-                } else {
-                    floor + 0.05 * (db - floor)
-                });
-                if self.started_at.is_some() {
-                    self.silence_run += 1;
-                }
-            }
-            self.seen += self.frame;
-            self.done |= self.started_at.is_some() && self.silence_run >= self.end_frames;
+            self.hear(level_db(&frame));
         }
         self.state()
+    }
+
+    /// Takes one frame, by its level.
+    fn hear(&mut self, db: f32) {
+        self.levels.push_back(db);
+        if self.levels.len() > ROOM_FRAMES {
+            self.levels.pop_front();
+        }
+        let floor = self.floor_db().unwrap_or(db);
+        let near = self
+            .voice_db()
+            .is_some_and(|voice| db > voice - VOICE_RANGE);
+        if db > (floor + 10.0).max(-50.0) {
+            self.speech_run += 1;
+            self.silence_run = 0;
+            self.voice[(db + 100.0).clamp(0.0, 99.0) as usize] += 1;
+            if self.started_at.is_none() && self.speech_run >= RUN {
+                // Speech began three frames ago.
+                self.started_at = Some(self.seen.saturating_sub(2 * self.frame));
+            }
+        } else {
+            self.speech_run = 0;
+            if self.started_at.is_some() {
+                self.silence_run += 1;
+            }
+        }
+        self.seen += self.frame;
+        if self.started_at.is_none() {
+            return;
+        }
+        self.near_run = if near { self.near_run + 1 } else { 0 };
+        self.away = if self.near_run >= RUN {
+            0
+        } else {
+            self.away + 1
+        };
+        let silence = if floor > LOUD_ROOM {
+            self.end_frames * 4 / 3
+        } else {
+            self.end_frames
+        };
+        self.done |= self.silence_run >= silence || self.away >= 2 * self.end_frames;
+    }
+
+    /// The level of the voice so far, in dBFS: what its loudest tenth is over. `None` before any
+    /// speech.
+    fn voice_db(&self) -> Option<f32> {
+        let frames: u32 = self.voice.iter().sum();
+        let mut louder = (frames / 10).max(4).min(frames.checked_sub(1)?);
+        for (level, &count) in self.voice.iter().enumerate().rev() {
+            if louder < count {
+                return Some(level as f32 - 100.0);
+            }
+            louder -= count;
+        }
+        None
     }
 
     fn state(&self) -> Voice {
@@ -727,6 +796,149 @@ mod tests {
             assert!(vad.pending.len() < vad.frame, "{} left", vad.pending.len());
         }
         assert!(vad.floor_db().unwrap() > before + 5.0);
+    }
+
+    const VAD_RATE: u32 = 16_000;
+
+    /// A hum at this level (dBFS), swelling and falling 3 dB every half second as music does.
+    fn music(seconds: f32, db: f32) -> Vec<f32> {
+        let swell =
+            |i: usize| 3.0 * (std::f32::consts::TAU * 2.0 * i as f32 / VAD_RATE as f32).sin();
+        tone(220.0, VAD_RATE, seconds, std::f32::consts::SQRT_2)
+            .iter()
+            .enumerate()
+            .map(|(i, s)| s * 10f32.powf((db + swell(i)) / 20.0))
+            .collect()
+    }
+
+    /// Syllables of 160 ms at this level with 80 ms between them, 25 dB softer.
+    fn talk(seconds: f32, db: f32) -> Vec<f32> {
+        let syllable = VAD_RATE as usize * 240 / 1000;
+        tone(300.0, VAD_RATE, seconds, std::f32::consts::SQRT_2)
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let soft = if i % syllable < syllable * 2 / 3 {
+                    0.0
+                } else {
+                    25.0
+                };
+                s * 10f32.powf((db - soft) / 20.0)
+            })
+            .collect()
+    }
+
+    /// What is heard with something else sounding all along (as many seconds as it lasts).
+    fn over(room: &[f32], said: &[Vec<f32>]) -> Vec<f32> {
+        let said = said.concat().into_iter().chain(std::iter::repeat(0.0));
+        room.iter().zip(said).map(|(r, s)| r + s).collect()
+    }
+
+    fn pause(seconds: f32) -> Vec<f32> {
+        vec![0.0; (VAD_RATE as f32 * seconds) as usize]
+    }
+
+    /// When the detector says that the request is over, in seconds from the start.
+    fn ends(mut vad: Vad, heard: &[f32]) -> Option<f32> {
+        let piece = VAD_RATE as usize / 50;
+        heard
+            .chunks(piece)
+            .position(|c| vad.feed(c) == Voice::Done)
+            .map(|i| (i + 1) as f32 / 50.0)
+    }
+
+    /// The detector of a request after the wake word, which knows the room's level.
+    fn after_the_name(room_db: f32) -> Vad {
+        Vad::new(VAD_RATE, Duration::from_millis(900)).with_floor(Some(room_db))
+    }
+
+    /// A room at about -62 dBFS.
+    fn quiet(seconds: f32) -> Vec<f32> {
+        noise(VAD_RATE, seconds, 0.0014)
+    }
+
+    #[test]
+    fn a_request_ends_over_music_and_over_a_tv() {
+        // Music that began after the room was last quiet, and music the room already had.
+        for (known, level) in [(-62.0, -35.0), (-38.0, -35.0), (-62.0, -28.0)] {
+            let heard = over(&music(16.0, level), &[pause(0.3), talk(2.0, -15.0)]);
+            let end = ends(after_the_name(known), &heard);
+            assert!(
+                end.is_some_and(|t| (2.9..4.8).contains(&t)),
+                "music at {level}, known {known}: {end:?}"
+            );
+        }
+        // Somebody else goes on talking, farther away.
+        let tv = over(&quiet(16.0), &[talk(16.0, -35.0)]);
+        let heard = over(&tv, &[pause(0.3), talk(2.0, -15.0)]);
+        let end = ends(after_the_name(-62.0), &heard);
+        assert!(end.is_some_and(|t| (2.9..4.8).contains(&t)), "{end:?}");
+    }
+
+    #[test]
+    fn a_pause_does_not_end_a_request() {
+        let said = [
+            pause(0.3),
+            talk(1.5, -18.0),
+            pause(0.7),
+            talk(1.5, -20.0),
+            pause(0.7),
+            talk(1.0, -18.0),
+        ];
+        let over_at = 5.7;
+        for (room, known) in [
+            (quiet(12.0), Some(-62.0)),
+            (quiet(12.0), None),
+            (music(12.0, -35.0), Some(-38.0)),
+            (music(12.0, -35.0), Some(-62.0)),
+            (music(12.0, -35.0), None),
+        ] {
+            let vad = Vad::new(VAD_RATE, Duration::from_millis(900)).with_floor(known);
+            let end = ends(vad, &over(&room, &said));
+            assert!(
+                end.is_some_and(|t| (over_at + 0.7..over_at + 2.0).contains(&t)),
+                "known {known:?}: {end:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_soft_end_of_a_sentence_is_still_the_request() {
+        let said = [pause(0.3), talk(2.0, -15.0), talk(3.0, -25.0)];
+        let end = ends(after_the_name(-62.0), &over(&quiet(9.0), &said)).unwrap();
+        assert!((6.1..6.4).contains(&end), "{end}");
+    }
+
+    #[test]
+    fn one_silent_frame_is_not_the_room() {
+        // A fan at about -46 dBFS, and a frame of digital silence before and during the request.
+        let mut heard = over(
+            &noise(VAD_RATE, 9.0, 0.0087),
+            &[pause(0.6), talk(2.0, -20.0)],
+        );
+        for at in [0.2, 1.5] {
+            let at = (VAD_RATE as f32 * at) as usize;
+            heard[at..at + VAD_RATE as usize / 50].fill(0.0);
+        }
+        for known in [Some(-46.0), None] {
+            let vad = Vad::new(VAD_RATE, Duration::from_millis(900)).with_floor(known);
+            let end = ends(vad, &heard);
+            assert!(
+                end.is_some_and(|t| (3.4..4.2).contains(&t)),
+                "known {known:?}: {end:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sound_that_goes_on_becomes_the_room() {
+        let mut room = Vad::new(VAD_RATE, Duration::from_secs(1));
+        room.feed(&quiet(2.0));
+        assert!(room.floor_db().unwrap() < -60.0);
+        room.feed(&music(3.5, -35.0));
+        assert!((-39.0..-33.0).contains(&room.floor_db().unwrap()));
+        room.feed(&quiet(0.1));
+        assert!(room.floor_db().unwrap() < -60.0);
     }
 
     #[test]

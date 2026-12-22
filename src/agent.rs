@@ -45,7 +45,7 @@ use crate::uia::{ForegroundWindow, Rect, UiElement, UiSnapshot};
 use crate::voice::Flags;
 
 /// A pause longer than this ends the run.
-const PAUSE_LIMIT: Duration = Duration::from_secs(60);
+pub(crate) const PAUSE_LIMIT: Duration = Duration::from_secs(60);
 /// The most steps a run takes, for each call to the model it may make: steps planned together
 /// (`then`) are carried out without asking again.
 const STEPS_PER_CALL: usize = 4;
@@ -235,6 +235,8 @@ fn steps_until_the_end(
             o.status(status, text, anchor);
         }
     };
+    // What the caption says once the user has done their part, until the next step.
+    let thinking = format!("{}…", say.thinking);
     let mut window = task.window.clone();
     let mut opened: Option<ForegroundWindow> = None;
     // Steps the model planned to follow the last one, in the same window.
@@ -732,7 +734,10 @@ fn steps_until_the_end(
                 info!("risky step left to the user: {}", planned.for_log());
             }
             match gate.confirm(flags, rect, key) {
-                Confirmation::Done => true,
+                Confirmation::Done => {
+                    show(Status::Thinking, &thinking, anchor);
+                    true
+                }
                 // Shift after a send question nobody answered: "sí" sends it, "no" stops.
                 // Shift, or the name, after a send question nobody answered: "sí" sends it.
                 Confirmation::Talk if unanswered_send && task.hear.is_some() => {
@@ -781,6 +786,7 @@ fn steps_until_the_end(
                 // In a lesson the user may click elsewhere: the window is read again.
                 Confirmation::No if lesson.is_some() => {
                     info!("lesson: the user did something else; reading the window again");
+                    show(Status::Thinking, &thinking, anchor);
                     continue;
                 }
                 Confirmation::TimedOut => {
@@ -934,6 +940,8 @@ fn wait_while_paused(
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+    // "Paused" stays on screen as long as the pause, so it is taken off here.
+    show(Status::Thinking, &format!("{}…", say.thinking), Some(rect));
     !flags.cancel.load(Ordering::Relaxed)
 }
 

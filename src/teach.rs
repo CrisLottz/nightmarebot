@@ -99,10 +99,7 @@ pub fn find(
     {
         match lessons.recall(&window.app, q.request, &snapshot.elements) {
             Recall::Known(lesson, element) => {
-                info!(
-                    "answered from memory: {} \"{}\"",
-                    element.kind, element.name
-                );
+                info!("answered from memory: {}", element.kind);
                 let reply = if lesson.reply.is_empty() {
                     match q.lang {
                         Language::Spanish => format!("Usa «{}».", element.name),

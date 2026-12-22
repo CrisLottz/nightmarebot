@@ -32,6 +32,7 @@ use crate::endpoint::Endpoint;
 use crate::intent;
 use crate::journal::{self, Ended, Entry, Journal};
 use crate::lessons::{self, How, Lessons};
+use crate::logged;
 use crate::media;
 use crate::overlay::{Mark, Overlay, Status};
 use crate::preferences;
@@ -197,6 +198,57 @@ pub enum Outcome {
     NothingHeard,
     Cancelled,
     Blocked,
+}
+
+impl Outcome {
+    /// How a request ended, for the log: what kind of answer, how long it took, and lengths in
+    /// place of the words (see `logged`).
+    pub fn for_log(&self) -> String {
+        match self {
+            Outcome::Answered { place, .. } if place == PREFERENCES => {
+                "a request about the preferences".into()
+            }
+            Outcome::Answered {
+                request,
+                reply,
+                place,
+                took,
+                from_memory,
+                correction,
+                target,
+                ..
+            } => {
+                // What was pointed at is told by its kind: its name may be a person or a file.
+                let kind = target.as_deref().and_then(|t| t.split_whitespace().next());
+                format!(
+                    "a request ({}) → {}{}{} in {} ms: {}",
+                    logged::length(request),
+                    kind.unwrap_or(place),
+                    if *from_memory { ", from memory" } else { "" },
+                    if *correction { ", corrected" } else { "" },
+                    took.as_millis(),
+                    logged::length(reply)
+                )
+            }
+            Outcome::Did {
+                request,
+                ending,
+                steps,
+                took,
+                ..
+            } => format!(
+                "a task ({}) {} after {} steps in {:.1} s",
+                logged::length(request),
+                ending.for_log(),
+                steps.len(),
+                took.as_secs_f32()
+            ),
+            Outcome::NoTask => "\"do it\" without a task".into(),
+            Outcome::NothingHeard => "nothing was heard".into(),
+            Outcome::Cancelled => "the request was cancelled".into(),
+            Outcome::Blocked => "the window is blocked".into(),
+        }
+    }
 }
 
 /// The last answer that pointed at an element: what a correction or a click refers to.
@@ -741,7 +793,7 @@ impl Assistant {
             "heard ({}) in {} ms: {}",
             heard.language,
             heard.took.as_millis(),
-            heard.text
+            logged::length(&heard.text)
         );
         self.heard = Some(heard.text.clone());
         if flags.cancelled() {
@@ -833,7 +885,11 @@ impl Assistant {
                 .clone()
                 .filter(|l| l.hwnd == window.hwnd && l.at.elapsed() < CORRECTION_WINDOW)
         {
-            info!("correction of \"{}\": {}", last.request, text);
+            info!(
+                "a correction ({}) of the last answer ({})",
+                logged::length(&text),
+                last.element.kind
+            );
             let mut wrong = last.rejected.clone();
             wrong.push(last.element.clone());
             let fix = Correction {
@@ -960,7 +1016,12 @@ impl Assistant {
                 return None;
             }
             Err(e) => {
-                warn!("media: opening {}'s search: {e:#}", search.player.name);
+                // The link it could not open holds what to search for.
+                warn!(
+                    "media: opening {}'s search: {}",
+                    search.player.name,
+                    logged::unquoted(&format!("{e:#}"))
+                );
                 return None;
             }
         };
@@ -1139,7 +1200,10 @@ impl Assistant {
                         read.push(s);
                         continue;
                     }
-                    Err(e) => info!("a window could not be read for the screen: {e:#}"),
+                    Err(e) => info!(
+                        "a window could not be read for the screen: {}",
+                        logged::unquoted(&format!("{e:#}"))
+                    ),
                 }
             }
             if listed.len() < SCREEN_LISTED {
@@ -1246,7 +1310,10 @@ impl Assistant {
             Ok(_) if !brain.reads_pictures() => None,
             Ok(png) => Some(png),
             Err(e) => {
-                info!("no picture of the window for the answer: {e:#}");
+                info!(
+                    "no picture of the window for the answer: {}",
+                    logged::unquoted(&format!("{e:#}"))
+                );
                 None
             }
         };
@@ -1479,13 +1546,15 @@ impl Assistant {
         // Called during a pause with something else to do: that is the request now.
         if let Ending::Replaced(said) = ending {
             info!(
-                "\"{task}\": replaced during a pause after {} steps",
+                "the task was replaced during a pause after {} steps",
                 report.steps.len()
             );
             return self.go_on_with(said, lang, task_window, flags, phase);
         }
         info!(
-            "\"{task}\": {ending:?} after {} steps in {:.1} s",
+            "the task ({}) {} after {} steps in {:.1} s",
+            logged::length(task),
+            ending.for_log(),
             report.steps.len(),
             report.took.as_secs_f32()
         );
@@ -1788,10 +1857,7 @@ impl Assistant {
                 Stamp::now(),
             )
             .clone();
-        info!(
-            "learned ({:?}, {}×): \"{}\" → {kind} \"{name}\"",
-            lesson.how, lesson.hits, lesson.request
-        );
+        info!("learned ({:?}, {}×): {kind}", lesson.how, lesson.hits);
         if let Err(e) = self.lessons.save() {
             log::warn!("could not save the lessons: {e:#}");
         }
@@ -2404,6 +2470,39 @@ mod tests {
         assert_eq!(next("para"), None);
         assert_eq!(next("sigue"), None);
         assert_eq!(next_request(None), None);
+    }
+
+    #[test]
+    fn the_log_tells_an_answer_without_its_words() {
+        let answered = |place: &str, target: Option<&str>| {
+            Outcome::Answered {
+                request: "write to Robin".into(),
+                language: Language::English,
+                reply: "Click the chat with Robin.".into(),
+                label: "Robin".into(),
+                place: place.into(),
+                took: Duration::from_millis(1200),
+                from_memory: false,
+                correction: true,
+                target: target.map(str::to_string),
+            }
+            .for_log()
+        };
+        assert_eq!(
+            answered(
+                "element 3, button \"Robin\"",
+                Some("button \"Chat with Robin\"")
+            ),
+            "a request (14 characters) → button, corrected in 1200 ms: 26 characters"
+        );
+        assert_eq!(
+            answered(WORDS, None),
+            "a request (14 characters) → words, corrected in 1200 ms: 26 characters"
+        );
+        assert_eq!(
+            answered(PREFERENCES, None),
+            "a request about the preferences"
+        );
     }
 
     #[test]

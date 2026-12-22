@@ -48,6 +48,7 @@ use windows::core::{HSTRING, PWSTR};
 
 use crate::clock::Stamp;
 use crate::config::{data_dir, replace_file};
+use crate::logged;
 
 /// The entry in the Windows Credential Manager that holds the API key.
 pub const CREDENTIAL: &str = "Wayfinder/Anthropic API key";
@@ -301,7 +302,11 @@ impl Question {
                 _ => None,
             };
             if let Some(wait) = wait.filter(|wait| again && *wait <= LONGEST_WAIT) {
-                info!("asking Claude again in {} ms: {error}", wait.as_millis());
+                info!(
+                    "asking Claude again in {} ms: {}",
+                    wait.as_millis(),
+                    logged::unquoted(&error.to_string())
+                );
                 again = false;
                 tokio::time::sleep(wait).await;
                 if !self.given_up.load(Ordering::Relaxed) {

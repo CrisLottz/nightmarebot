@@ -36,9 +36,10 @@ use crate::brain::{Brain, Language, Step};
 use crate::config::Pace;
 use crate::intent;
 use crate::lessons::TYPED_KEYS;
+use crate::logged;
 use crate::overlay::{Mark, Overlay, Status};
 use crate::screen::{self, Blocked, OffLimits};
-use crate::strings::Strings;
+use crate::strings::{self, Strings};
 use crate::teach::{MAX_ELEMENTS, MIN_ELEMENTS};
 use crate::uia::{ForegroundWindow, Rect, UiElement, UiSnapshot};
 use crate::voice::Flags;
@@ -161,6 +162,20 @@ pub enum Ending {
     /// During a pause the user called Wayfinder and asked for something else: their words, a new
     /// request in place of this one.
     Replaced(String),
+}
+
+impl Ending {
+    /// How a task ended, for the log. Why it stopped is told when the words are Wayfinder's own;
+    /// the model's, and what the user said instead, only by their length (see `logged`).
+    pub fn for_log(&self) -> String {
+        match self {
+            Ending::Done(words) => format!("was done ({})", logged::length(words)),
+            Ending::Stopped(why) if strings::is_a_reason(why) => format!("stopped (\"{why}\")"),
+            Ending::Stopped(why) => format!("stopped ({})", logged::length(why)),
+            Ending::Cancelled => "was cancelled".into(),
+            Ending::Replaced(said) => format!("was replaced ({})", logged::length(said)),
+        }
+    }
 }
 
 /// A step that was carried out.
@@ -340,12 +355,16 @@ fn steps_until_the_end(
                 let front =
                     window_in_front().filter(|f| f.hwnd != window.hwnd && blocked(f).is_none());
                 let Some(front) = front else {
-                    info!("the window cannot be read ({e:#}) and none other is in front");
+                    info!(
+                        "the window cannot be read ({}) and none other is in front",
+                        why_for_log(&e)
+                    );
                     return Ok(Ending::Stopped(say.window_closed.into()));
                 };
                 info!(
-                    "the window cannot be read ({e:#}); going on in \"{}\" ({})",
-                    front.title, front.app
+                    "the window cannot be read ({}); going on in the one in front ({})",
+                    why_for_log(&e),
+                    front.app
                 );
                 window = front;
                 queue.clear();
@@ -368,7 +387,10 @@ fn steps_until_the_end(
                 Ok(png) => Some(png),
                 Err(e) if e.is::<OffLimits>() => return Ok(Ending::Stopped(e.to_string())),
                 Err(e) => {
-                    info!("no picture of the window to choose a step from: {e:#}");
+                    info!(
+                        "no picture of the window to choose a step from: {}",
+                        why_for_log(&e)
+                    );
                     None
                 }
             }
@@ -377,8 +399,7 @@ fn steps_until_the_end(
         };
         if bare {
             info!(
-                "\"{}\" ({}) shows {} controls: {}",
-                window.title,
+                "the window ({}) shows {} controls: {}",
                 window.app,
                 snapshot.elements.len(),
                 if picture.is_some() {
@@ -492,9 +513,12 @@ fn steps_until_the_end(
             }
         };
         if from_queue {
-            info!("step {n} (planned with the one before): {step:?}");
+            info!(
+                "step {n} (planned with the one before): {}",
+                step_for_log(&step)
+            );
         } else {
-            info!("step {n}: {step:?}");
+            info!("step {n}: {}", step_for_log(&step));
         }
         if flags.cancel.load(Ordering::Relaxed) {
             return Ok(Ending::Cancelled);
@@ -541,7 +565,10 @@ fn steps_until_the_end(
             Ok(p) => p,
             // A step planned ahead no longer fits the window: ask the model again.
             Err(why) if from_queue => {
-                info!("a step planned ahead no longer fits: {why}");
+                info!(
+                    "a step planned ahead no longer fits: {}",
+                    logged::unquoted(&why)
+                );
                 queue.clear();
                 continue;
             }
@@ -553,7 +580,7 @@ fn steps_until_the_end(
                 misses += 1;
                 // Steps planned after it were chosen with it in mind.
                 queue.clear();
-                info!("asking the model again: {why}");
+                info!("asking the model again: {}", logged::unquoted(&why));
                 retry_note = Some(format!(
                     "Your last answer could not be used ({why}). Use only names exactly as the \
                      list shows them, and choose again from the list as it is now."
@@ -565,7 +592,6 @@ fn steps_until_the_end(
         if window.vm.is_some() && keys_for_a_password(&planned, steps) {
             return Ok(Ending::Stopped(act::NO_PASSWORDS.into()));
         }
-        let line = planned.line();
         if is_stuck(&planned, steps, idle, window.vm.is_some()) {
             return Ok(Ending::Stopped(say.stuck.into()));
         }
@@ -596,7 +622,7 @@ fn steps_until_the_end(
             } else {
                 from
             };
-            info!("risky drag refused: {line}");
+            info!("risky drag refused: {}", planned.for_log());
             return Ok(Ending::Stopped(
                 say.drag_risky.replace("{name}", &what.name),
             ));
@@ -639,7 +665,7 @@ fn steps_until_the_end(
                 .or_else(|| snapshot.values.last().map(|(_, v)| v.clone()));
             let question = send_question(say, &step.reply, message.as_deref());
             // What is sent and to whom stay out of the log.
-            info!("asking by voice before a send: {line}");
+            info!("asking by voice before a send: {}", planned.for_log());
             let answer = ask(&question, anchor);
             if flags.cancel.load(Ordering::Relaxed) {
                 return Ok(Ending::Cancelled);
@@ -689,21 +715,21 @@ fn steps_until_the_end(
                     Some(say_aloud) => say_aloud(instruction, &shown, anchor),
                     None => show(Status::Confirm, &shown, anchor),
                 }
-                info!("lesson: left to the user: {line}");
+                info!("lesson: left to the user: {}", planned.for_log());
             } else if unanswered_send {
                 let waits = match &task.wake_name {
                     Some(name) => say.send_waits.replace("{name}", name),
                     None => say.send_waits_shift.to_string(),
                 };
                 show(Status::Confirm, &waits, anchor);
-                info!("risky step left to the user: {line}");
+                info!("risky step left to the user: {}", planned.for_log());
             } else {
                 let what = match key {
                     Some(_) => say.your_turn_key.replace("{key}", &step.text),
                     None => say.your_turn.to_string(),
                 };
                 show(Status::Confirm, &format!("{progress} — {what}"), anchor);
-                info!("risky step left to the user: {line}");
+                info!("risky step left to the user: {}", planned.for_log());
             }
             match gate.confirm(flags, rect, key) {
                 Confirmation::Done => true,
@@ -719,6 +745,7 @@ fn steps_until_the_end(
                             info!("the user said yes, the second time");
                             show(Status::Acting, &progress, anchor);
                             if let Err(e) = carry_out(&planned, &window) {
+                                info!("the step failed: {}", why_for_log(&e));
                                 return Ok(Ending::Stopped(format!("{e:#}")));
                             }
                             false
@@ -777,7 +804,10 @@ fn steps_until_the_end(
             if let Planned::Open { app } = &planned {
                 match open_app(app, task.request, &window, flags, blocked, say) {
                     Ok(front) => opened = Some(front),
-                    Err(why) => return Ok(Ending::Stopped(why)),
+                    Err(why) => {
+                        info!("the app did not open: {}", logged::unquoted(&why));
+                        return Ok(Ending::Stopped(why));
+                    }
                 }
             } else if let Planned::Switch { to } = &planned {
                 match switch_to(&to.0, blocked, say) {
@@ -791,12 +821,13 @@ fn steps_until_the_end(
                     && let Some(note) = another_way(&e)
                 {
                     misses += 1;
-                    info!("{e:#}: reading the window again");
+                    info!("{}: reading the window again", why_for_log(&e));
                     retry_note = Some(note);
                     queue.clear();
                     std::thread::sleep(GONE_SETTLE);
                     continue;
                 }
+                info!("the step failed: {}", why_for_log(&e));
                 return Ok(Ending::Stopped(format!("{e:#}")));
             }
             false
@@ -833,7 +864,7 @@ fn steps_until_the_end(
         }
         // An app the task opened or a window it switched to: the next steps happen there.
         if let Some(front) = opened.take() {
-            info!("going on in \"{}\" ({})", front.title, front.app);
+            info!("going on in another window ({})", front.app);
             window = screen::current(&front).unwrap_or(front);
             // "Abre Spotify", "ve a la calculadora": being there is the task, no need to ask.
             let app = match steps.last() {
@@ -857,7 +888,7 @@ fn steps_until_the_end(
             if let Some(why) = blocked(&front) {
                 return Ok(Ending::Stopped(why));
             }
-            info!("following the app's window \"{}\"", front.title);
+            info!("following another window of the app ({})", front.app);
             window = front;
         }
         match screen::current(&window) {
@@ -1198,6 +1229,41 @@ impl Planned {
         }
     }
 
+    /// The step for the log: `line` without the names and what is typed (see `logged`).
+    fn for_log(&self) -> String {
+        match self {
+            Planned::Use {
+                action,
+                element,
+                text,
+            } if action == "type" => {
+                format!("type {} into {}", logged::length(text), element.kind)
+            }
+            Planned::Use {
+                action,
+                element,
+                text,
+            } if action == "add" => format!(
+                "add {} at the end of {}",
+                logged::length(text),
+                element.kind
+            ),
+            Planned::Use { element, .. } => format!("click {}", element.kind),
+            Planned::Press { key, .. } => format!("press {key}"),
+            Planned::Keys { text } => format!("type {} on the keyboard", logged::length(text)),
+            Planned::Scroll { down, element } => format!(
+                "scroll {} in {}",
+                if *down { "down" } else { "up" },
+                element.as_ref().map_or("the window", |e| e.kind)
+            ),
+            Planned::Open { .. } => "open an app".into(),
+            Planned::Switch { to } => format!("switch to the {} window", app_label(&to.0.app)),
+            Planned::Drag { from, to } => format!("drag {} onto {}", from.kind, to.kind),
+            Planned::ClickAt { x, y, .. } => format!("click at ({x}, {y}) in the screenshot"),
+            Planned::Finished(ending) => ending.for_log(),
+        }
+    }
+
     fn into_done(self, by_user: bool) -> DoneStep {
         let line = if by_user {
             format!("the user did it: {}", self.line())
@@ -1266,6 +1332,35 @@ impl Planned {
             Planned::Finished(_) => unreachable!("a finished step is never done"),
         }
     }
+}
+
+/// The step the model chose, for the log: what it does, and lengths in place of the name of the
+/// control, what is typed and what it says (see `logged`).
+fn step_for_log(step: &Step) -> String {
+    const ACTIONS: &[&str] = &[
+        "click", "type", "add", "keys", "press", "scroll", "drag", "open", "switch", "done", "stop",
+    ];
+    let mut out = match ACTIONS.iter().find(|a| **a == step.action) {
+        Some(action) => action.to_string(),
+        None => format!("an unknown action ({})", logged::length(&step.action)),
+    };
+    if step.action == "press" && act::shortcut(&step.text).is_some() {
+        out.push_str(&format!(" {}", step.text.trim()));
+    } else if !step.text.is_empty() {
+        out.push_str(&format!(", text of {}", logged::length(&step.text)));
+    }
+    if let Some(name) = &step.name {
+        out.push_str(&format!(", name of {}", logged::length(name)));
+    }
+    if let Some([x, y]) = step.point {
+        out.push_str(&format!(", at [{x}, {y}]"));
+    }
+    out
+}
+
+/// An error for the log, without the names and texts it quotes.
+fn why_for_log(e: &anyhow::Error) -> String {
+    logged::unquoted(&format!("{e:#}"))
 }
 
 /// Checks the model's step: the element must be on the list, the key must be one of the allowed,
@@ -1997,8 +2092,8 @@ fn wait_for_controls(window: &mut ForegroundWindow, flags: &Flags, blocked: Bloc
         std::thread::sleep(Duration::from_millis(200));
     }
     info!(
-        "\"{}\" still shows {} controls after {} ms",
-        window.title,
+        "the window ({}) still shows {} controls after {} ms",
+        window.app,
         last,
         since.elapsed().as_millis()
     );
@@ -2461,7 +2556,7 @@ fn carry_out(planned: &Planned, window: &ForegroundWindow) -> Result<()> {
                 "type" => screen::use_element(window, element, Some(text))?,
                 _ => screen::use_element(window, element, None)?,
             };
-            info!("{used} on {} \"{}\"", element.kind, element.name);
+            info!("{used} on {}", element.kind);
         }
         Planned::Press { key, shortcut } => screen::press(window, key, shortcut)?,
         Planned::Keys { text } => {
@@ -2473,9 +2568,9 @@ fn carry_out(planned: &Planned, window: &ForegroundWindow) -> Result<()> {
             info!("scrolled with {how}");
         }
         Planned::Drag { from, to } => screen::drag(window, from, to)?,
-        Planned::ClickAt { x, y, label, .. } => {
+        Planned::ClickAt { x, y, .. } => {
             screen::click_at(window, *x, *y)?;
-            info!("clicked \"{label}\" at ({x}, {y}), from the screenshot");
+            info!("clicked at ({x}, {y}), from the screenshot");
         }
         Planned::Open { .. } | Planned::Switch { .. } | Planned::Finished(_) => {}
     }
@@ -2567,6 +2662,97 @@ mod tests {
             rect: Rect::default(),
             vm: None,
         }
+    }
+
+    #[test]
+    fn the_log_tells_a_step_without_its_words() {
+        let element = |kind: &'static str| UiElement {
+            id: 1,
+            name: "Chat with Robin".into(),
+            full_name: Some("Chat with Robin, last seen today".into()),
+            kind,
+            rect: Rect::default(),
+        };
+        let step = Step {
+            action: "type".into(),
+            name: Some("Message to Robin".into()),
+            text: "see you at 8".into(),
+            reply: "I write to Robin".into(),
+            point: None,
+        };
+        assert_eq!(
+            step_for_log(&step),
+            "type, text of 12 characters, name of 16 characters"
+        );
+        // A key is an action; words where a key should be are not.
+        let press = |text: &str| Step {
+            action: "press".into(),
+            name: None,
+            text: text.into(),
+            reply: "I send it to Robin".into(),
+            point: None,
+        };
+        assert_eq!(step_for_log(&press("ctrl+s")), "press ctrl+s");
+        assert_eq!(
+            step_for_log(&press("see you")),
+            "press, text of 7 characters"
+        );
+        let planned = [
+            Planned::Use {
+                action: "type".into(),
+                element: element("edit"),
+                text: "see you at 8".into(),
+            },
+            Planned::Use {
+                action: "add".into(),
+                element: element("document"),
+                text: "see you at 8".into(),
+            },
+            Planned::Use {
+                action: "click".into(),
+                element: element("listitem"),
+                text: String::new(),
+            },
+            Planned::Keys {
+                text: "Robin".into(),
+            },
+            Planned::Drag {
+                from: element("listitem"),
+                to: element("treeitem"),
+            },
+        ];
+        let logged: Vec<String> = planned.iter().map(Planned::for_log).collect();
+        assert_eq!(
+            logged,
+            [
+                "type 12 characters into edit",
+                "add 12 characters at the end of document",
+                "click listitem",
+                "type 5 characters on the keyboard",
+                "drag listitem onto treeitem"
+            ]
+        );
+        // Why a step could not be used quotes the step.
+        let why = plan(&step, &[], &[]).unwrap_err();
+        assert!(why.contains("Robin"));
+        assert!(!logged::unquoted(&why).contains("Robin"), "{why}");
+        assert!(!logged::unquoted(&why).contains("see you"), "{why}");
+    }
+
+    #[test]
+    fn the_log_tells_how_a_task_ended_without_the_models_words() {
+        let said = "I told Robin you are late";
+        for ending in [
+            Ending::Done(said.into()),
+            Ending::Stopped(said.into()),
+            Ending::Replaced(said.into()),
+        ] {
+            assert!(ending.for_log().contains("25 characters"));
+            assert!(!ending.for_log().contains("Robin"));
+        }
+        // Wayfinder's own reasons say what to look into.
+        let ours = Ending::Stopped(strings::ES.window_closed.into());
+        assert_eq!(ours.for_log(), "stopped (\"La ventana se cerró.\")");
     }
 
     #[test]

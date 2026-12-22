@@ -538,6 +538,8 @@ With `[journal] dir` set, for instance to a folder of an Obsidian vault, Wayfind
 
 The digest keeps only the names of controls (buttons, tabs, menus); a list item, a link or a document could be an email subject or a file name, so they appear only as their kind. Windows that match `[journal] private` are logged as "work (details omitted)", and blocked windows are not logged at all.
 
+The app's own log, for finding out what went wrong (**Open logs** in the icon's menu; `%LOCALAPPDATA%\wayfinder\logs\wayfinder.log`, and `guest.log` inside a VM), says what was done and never the words: the action, the kind of control, the app, how long it took and how it ended. What you said, what was typed or sent and to whom, the names of controls, windows' titles and the replies are told only by their length ("a request (24 characters) → button in 1200 ms: 31 characters"). Only `RUST_LOG=debug`, an environment variable you would set yourself to look into a problem, writes the questions to the model and its answers whole.
+
 ## What it draws
 
 - A **ring** around what to use, pulsing for a moment so the eye finds it, with a short label.

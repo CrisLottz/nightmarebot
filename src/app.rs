@@ -53,8 +53,8 @@ use crate::config::{self, CaptionSize, CaptionStyle, Config, Pace, State, data_d
 use crate::overlay::{self, Overlay, Remote};
 use crate::strings::{self, Strings};
 use crate::uia::{self, ForegroundWindow, Rect};
-use crate::voice::{Assistant, CLICK_WINDOW, Flags, Mode, Outcome, PREFERENCES, Phase, WORDS};
-use crate::{autostart, guest, icon, tts, wake};
+use crate::voice::{Assistant, CLICK_WINDOW, Flags, Mode, Phase};
+use crate::{autostart, guest, icon, logged, tts, wake};
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_PHASE: u32 = WM_APP + 2;
@@ -1710,45 +1710,8 @@ fn ask(assistant: &mut Assistant, window: ForegroundWindow, flags: &Flags, mode:
         return;
     }
     match assistant.ask(window, flags, &post_phase, mode) {
-        // An answer in words may repeat what the window shows: its text stays out of the log.
-        Ok(Outcome::Answered {
-            request,
-            place,
-            took,
-            ..
-        }) if place == WORDS || place == PREFERENCES => {
-            if place == PREFERENCES {
-                info!("a request about the preferences (its words are not logged)")
-            } else {
-                info!(
-                    "\"{request}\" → answered in words in {} ms",
-                    took.as_millis()
-                )
-            }
-        }
-        Ok(Outcome::Answered {
-            request,
-            reply,
-            place,
-            took,
-            ..
-        }) => info!(
-            "\"{request}\" → {place} in {} ms: {reply}",
-            took.as_millis()
-        ),
-        Ok(Outcome::Did {
-            request,
-            ending,
-            steps,
-            took,
-            ..
-        }) => info!(
-            "\"{request}\" → {ending:?} after {} steps in {:.1} s",
-            steps.len(),
-            took.as_secs_f32()
-        ),
-        Ok(other) => info!("request ended: {other:?}"),
-        Err(e) => error!("request failed: {e:#}"),
+        Ok(outcome) => info!("{}", outcome.for_log()),
+        Err(e) => error!("request failed: {}", logged::unquoted(&format!("{e:#}"))),
     }
 }
 

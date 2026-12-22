@@ -403,6 +403,28 @@ pub fn for_language(lang: Language) -> &'static Strings {
     }
 }
 
+/// Whether `why` is one of the reasons Wayfinder gives, word for word, for ending a task: they
+/// hold nothing of the user's, so the log may (see `logged`).
+pub fn is_a_reason(why: &str) -> bool {
+    why == crate::act::NO_PASSWORDS
+        || [&EN, &ES].iter().any(|s| {
+            [
+                s.stopped_by_voice,
+                s.pause_too_long,
+                s.not_confirmed,
+                s.not_confirmed_in_time,
+                s.not_sent,
+                s.no_controls,
+                s.stuck,
+                s.window_closed,
+                s.blocked,
+                s.private_on_cloud,
+                s.terminal_cannot_confirm,
+            ]
+            .contains(&why)
+        })
+}
+
 /// The interface language: `setting` ("es", "en") or, when empty, Windows' display language.
 /// The menu's and captions' words: the language picked in the menu, else `setting` (the
 /// settings' `ui_language`) or Windows'.

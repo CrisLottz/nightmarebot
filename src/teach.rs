@@ -13,7 +13,7 @@ use crate::brain::{self, Brain, Language, Target};
 use crate::config::Config;
 use crate::lessons::{Lessons, Recall};
 use crate::overlay::Mark;
-use crate::screen;
+use crate::screen::{self, Blocked};
 use crate::uia::{self, Rect, UiElement};
 
 /// Fewer elements, shorter prompt, faster answer; 80 covers a busy window.
@@ -54,6 +54,8 @@ pub struct Question<'a> {
     pub lessons: Option<&'a Lessons>,
     /// Elements the user said are wrong (kind, name): they are left off the list.
     pub exclude: Vec<(&'a str, &'a str)>,
+    /// Why the window must not be looked at, if it comes to that.
+    pub blocked: Blocked<'a>,
 }
 
 impl<'a> Question<'a> {
@@ -65,6 +67,7 @@ impl<'a> Question<'a> {
             notes: Vec::new(),
             lessons: None,
             exclude: Vec::new(),
+            blocked: &|_| None,
         }
     }
 }
@@ -73,13 +76,12 @@ pub fn find(
     brain: &Brain,
     config: &Config,
     q: &Question,
-    window: uia::ForegroundWindow,
+    mut window: uia::ForegroundWindow,
     wait_for_model: &mut dyn FnMut() -> Result<bool>,
 ) -> Result<Option<Found>> {
     let started = Instant::now();
     let window_rect = window.rect;
-    let title = window.title.clone();
-    let mut snapshot = screen::snapshot(&window, MAX_ELEMENTS)?;
+    let mut snapshot = screen::read(&mut window, MAX_ELEMENTS, q.blocked)?;
     if !q.exclude.is_empty() {
         snapshot
             .elements
@@ -158,8 +160,9 @@ pub fn find(
     let answer = match answer {
         Some(a) => a,
         None => {
-            let png = screen::picture(&window, config.screenshot_max_side)?;
-            let a = brain.point_with_screenshot(q.request, q.lang, &title, &png, &notes)?;
+            let png = screen::read_picture(&mut window, config.screenshot_max_side, q.blocked)?;
+            let title = &window.title;
+            let a = brain.point_with_screenshot(q.request, q.lang, title, &png, &notes)?;
             info!(
                 "screenshot answer in {} ms: {:?}",
                 a.took.as_millis(),

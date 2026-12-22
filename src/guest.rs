@@ -987,20 +987,28 @@ pub fn click_at(window: &ForegroundWindow, vm: &Vm, x: i32, y: i32) -> Result<()
     Ok(())
 }
 
-/// Where the window is now on this PC's screen, with the map measured again; `None` when the
-/// window or the VM's window is gone.
+/// Where the window is now on this PC's screen, with the map measured again, and its title;
+/// `None` when the window or the VM's window is gone.
 pub fn current(window: &ForegroundWindow, vm: &Vm) -> Option<ForegroundWindow> {
-    if !uia::is_window(vm.host) {
-        return None;
-    }
-    let Ok(Reply::Where { rect: Some(rect) }) = vm.link.ask(&Request::Where {
-        window: window.hwnd as i64,
-    }) else {
-        return None;
+    let host = uia::window(vm.host).ok()?;
+    let mut now = window.clone();
+    // Only the window in front says its title. One behind it says where it is, and its title
+    // comes with its controls.
+    let rect = match vm.link.ask(&Request::Front) {
+        Ok(Reply::Front { window: front, .. }) if front.hwnd == window.hwnd as i64 => {
+            now.title = front.title;
+            front.rect
+        }
+        _ => match vm.link.ask(&Request::Where {
+            window: window.hwnd as i64,
+        }) {
+            Ok(Reply::Where { rect: Some(rect) }) => rect,
+            _ => return None,
+        },
     };
     let mut vm = vm.clone();
+    vm.host_title = host.title;
     vm.map = Mapping::fit(vm.map.guest, display_area(vm.host, vm.map.guest));
-    let mut now = window.clone();
     now.rect = vm.map.to_host(rect);
     now.vm = Some(Box::new(vm));
     Some(now)
@@ -1480,6 +1488,26 @@ mod tests {
                     rect: Some(rect(0, 0, 10, 10)),
                 })
                 .unwrap();
+            // The browser in front there went to another page; then another window is in front.
+            for hwnd in [7, 8] {
+                let request: Request = socket.receive().unwrap();
+                assert!(matches!(request, Request::Front));
+                socket
+                    .send(&Reply::Front {
+                        window: GuestWindow {
+                            hwnd,
+                            title: "My Bank - Browser".into(),
+                            process: "browser.exe".into(),
+                            app: "browser.exe".into(),
+                            rect: rect(0, 0, 20, 20),
+                        },
+                        screen: rect(0, 0, 100, 100),
+                    })
+                    .unwrap();
+            }
+            let request: Request = socket.receive().unwrap();
+            assert!(matches!(request, Request::Where { window: 7 }));
+            socket.send(&Reply::Where { rect: None }).unwrap();
         });
         let (mut socket, _) = listener.accept().unwrap();
         socket.set_timeout(Duration::from_secs(5));
@@ -1495,6 +1523,32 @@ mod tests {
             socket.receive::<Reply>().unwrap(),
             Reply::Where { rect: Some(_) }
         ));
+        let vm = Vm {
+            link: Arc::new(Link {
+                computer: "TEST".into(),
+                vm: GUID::zeroed(),
+                socket: Mutex::new(socket),
+                alive: AtomicBool::new(true),
+            }),
+            // Any window of this PC does: only its title and its place are read.
+            host: unsafe { windows::Win32::UI::WindowsAndMessaging::GetDesktopWindow() }.0 as isize,
+            host_title: String::new(),
+            host_process: String::new(),
+            map: Mapping::fit(rect(0, 0, 100, 100), rect(0, 0, 100, 100)),
+        };
+        let before = seen(
+            GuestWindow {
+                hwnd: 7,
+                title: "Weather - Browser".into(),
+                process: "browser.exe".into(),
+                app: "browser.exe".into(),
+                rect: rect(0, 0, 10, 10),
+            },
+            vm.clone(),
+        );
+        let now = current(&before, &vm).unwrap();
+        assert_eq!(now.title, "My Bank - Browser");
+        assert!(current(&before, &vm).is_none(), "closed");
         guest.join().unwrap();
     }
 }

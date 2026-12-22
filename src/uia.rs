@@ -377,7 +377,7 @@ pub(crate) fn process_name(pid: u32) -> Result<String> {
 
 /// Reads the accessibility tree of a window. Call it from a thread that is not running a window
 /// message loop of Wayfinder's own (UI Automation may call back into the window's thread).
-pub fn snapshot(window: ForegroundWindow, max_elements: usize) -> Result<UiSnapshot> {
+pub fn snapshot(mut window: ForegroundWindow, max_elements: usize) -> Result<UiSnapshot> {
     let started = Instant::now();
     let raw = unsafe { read_tree(HWND(window.hwnd as *mut _)) }?;
     let total = raw.len();
@@ -387,6 +387,10 @@ pub fn snapshot(window: ForegroundWindow, max_elements: usize) -> Result<UiSnaps
         .cloned()
         .collect();
     let elements = select_elements(raw, &window.rect, &window.title, max_elements);
+    // The title once the controls were read: a browser may have gone to another page meanwhile.
+    if let Ok(now) = describe(HWND(window.hwnd as *mut _)) {
+        window.title = now.title;
+    }
     // Each text back to its element as listed (same kind and place; the name may be shortened).
     let (mut values, mut unread) = (Vec::new(), Vec::new());
     for text in texts {

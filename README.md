@@ -637,6 +637,7 @@ A task step sends the model the window's controls (2,500 to 4,000 tokens for a b
 
 ### Next
 
+- [ ] **Whisper on the GPU for AMD and Intel cards**: a Vulkan `whisper-server` built with each release, for the setup to download ([#83](https://github.com/CrisLottz/wayfinder/issues/83)).
 - [ ] **Online voices streamed**, so they start sooner than the 4 s they take today ([#46](https://github.com/CrisLottz/wayfinder/issues/46)).
 - [ ] **Lesson steps that cost fewer tokens** ([#48](https://github.com/CrisLottz/wayfinder/issues/48)).
 - [ ] **Like or save the playing song by voice**, without ever removing one already saved ([#77](https://github.com/CrisLottz/wayfinder/issues/77)).

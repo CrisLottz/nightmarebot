@@ -35,7 +35,7 @@ use crate::brain::{Brain, Language, Step};
 use crate::config::Pace;
 use crate::intent;
 use crate::overlay::{Mark, Overlay, Status};
-use crate::screen;
+use crate::screen::{self, Blocked, OffLimits};
 use crate::strings::Strings;
 use crate::teach::{MAX_ELEMENTS, MIN_ELEMENTS};
 use crate::uia::{ForegroundWindow, Rect, UiElement, UiSnapshot};
@@ -183,7 +183,7 @@ pub fn run(
     gate: &dyn Gate,
     overlay: Option<&Overlay>,
     say: &Strings,
-    blocked: &dyn Fn(&ForegroundWindow) -> Option<String>,
+    blocked: Blocked,
 ) -> Result<Report> {
     let started = Instant::now();
     let mut steps = Vec::new();
@@ -205,7 +205,7 @@ fn steps_until_the_end(
     gate: &dyn Gate,
     overlay: Option<&Overlay>,
     say: &Strings,
-    blocked: &dyn Fn(&ForegroundWindow) -> Option<String>,
+    blocked: Blocked,
     steps: &mut Vec<DoneStep>,
 ) -> Result<Ending> {
     let show = |status: Status, text: &str, anchor: Option<Rect>| {
@@ -319,8 +319,10 @@ fn steps_until_the_end(
                 return Ok(Ending::Cancelled);
             }
         }
-        let mut snapshot = match screen::snapshot(&window, MAX_ELEMENTS) {
+        let mut snapshot = match screen::read(&mut window, MAX_ELEMENTS, blocked) {
             Ok(snapshot) => snapshot,
+            // A tab went to a page that must not be read, by a step or by the user's own hand.
+            Err(e) if e.is::<OffLimits>() => return Ok(Ending::Stopped(e.to_string())),
             // The window went away while the task waited (a pause, a long step): it goes on in
             // the one in front, if any.
             Err(e) => {
@@ -336,7 +338,10 @@ fn steps_until_the_end(
                 );
                 window = front;
                 queue.clear();
-                screen::snapshot(&window, MAX_ELEMENTS)?
+                match screen::read(&mut window, MAX_ELEMENTS, blocked) {
+                    Err(e) if e.is::<OffLimits>() => return Ok(Ending::Stopped(e.to_string())),
+                    read => read?,
+                }
             }
         };
         if task.teach {
@@ -348,8 +353,9 @@ fn steps_until_the_end(
         // control ends the task.
         let bare = snapshot.elements.len() < MIN_ELEMENTS;
         let picture = if bare && !task.teach && queue.is_empty() && brain.reads_pictures() {
-            match screen::picture(&window, task.screenshot_max_side) {
+            match screen::read_picture(&mut window, task.screenshot_max_side, blocked) {
                 Ok(png) => Some(png),
+                Err(e) if e.is::<OffLimits>() => return Ok(Ending::Stopped(e.to_string())),
                 Err(e) => {
                     info!("no picture of the window to choose a step from: {e:#}");
                     None
@@ -804,7 +810,7 @@ fn steps_until_the_end(
                 return Ok(Ending::Done(step.reply.clone()));
             }
             if !switched {
-                wait_for_controls(&window, flags);
+                wait_for_controls(&mut window, flags, blocked);
             }
             continue;
         }
@@ -1599,7 +1605,7 @@ fn open_app(
     request: &str,
     from: &ForegroundWindow,
     flags: &Flags,
-    blocked: &dyn Fn(&ForegroundWindow) -> Option<String>,
+    blocked: Blocked,
     say: &Strings,
 ) -> Result<ForegroundWindow, String> {
     if let Some(vm) = &from.vm {
@@ -1685,7 +1691,7 @@ fn open_in_vm(
     from: &ForegroundWindow,
     vm: &crate::guest::Vm,
     flags: &Flags,
-    blocked: &dyn Fn(&ForegroundWindow) -> Option<String>,
+    blocked: Blocked,
     say: &Strings,
 ) -> Result<ForegroundWindow, String> {
     let name = crate::guest::open(vm, app).map_err(|e| format!("{e:#}"))?;
@@ -1780,11 +1786,16 @@ pub(crate) fn new_window_of(name: &str, before: &[isize]) -> Option<ForegroundWi
 
 /// Waits until a window that just came to the front shows its controls: at least a few, and the
 /// same number twice in a row, or `CONTROLS_WAIT` at most.
-fn wait_for_controls(window: &ForegroundWindow, flags: &Flags) {
+fn wait_for_controls(window: &mut ForegroundWindow, flags: &Flags, blocked: Blocked) {
     let since = Instant::now();
     let mut last = usize::MAX;
     while since.elapsed() < CONTROLS_WAIT && !flags.cancel.load(Ordering::Relaxed) {
-        let count = screen::snapshot(window, MAX_ELEMENTS).map_or(0, |s| s.elements.len());
+        let count = match screen::read(window, MAX_ELEMENTS, blocked) {
+            Ok(read) => read.elements.len(),
+            // The run stops on it when it comes to read the window.
+            Err(e) if e.is::<OffLimits>() => return,
+            Err(_) => 0,
+        };
         if count > MIN_ELEMENTS && count == last {
             if since.elapsed() > Duration::from_millis(400) {
                 info!("its controls showed in {} ms", since.elapsed().as_millis());
@@ -1868,10 +1879,7 @@ fn scroll_part(name: &str) -> Option<bool> {
 
 /// The other windows a task may switch to, front first: none from a window inside a VM, never a
 /// VM's window, and none that `blocked` keeps out (blocked windows, and private ones for Claude).
-fn other_windows(
-    window: &ForegroundWindow,
-    blocked: &dyn Fn(&ForegroundWindow) -> Option<String>,
-) -> Vec<ForegroundWindow> {
+fn other_windows(window: &ForegroundWindow, blocked: Blocked) -> Vec<ForegroundWindow> {
     if window.vm.is_some() {
         return Vec::new();
     }
@@ -1916,7 +1924,7 @@ fn pick_window<'a>(wanted: &str, others: &'a [ForegroundWindow]) -> Option<&'a F
 /// Goes to a window that is already open (see `act::bring_to_front`) and returns it as it is now.
 fn switch_to(
     to: &ForegroundWindow,
-    blocked: &dyn Fn(&ForegroundWindow) -> Option<String>,
+    blocked: Blocked,
     say: &Strings,
 ) -> Result<ForegroundWindow, String> {
     if let Some(why) = blocked(to) {

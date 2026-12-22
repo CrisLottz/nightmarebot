@@ -9,7 +9,7 @@ use anyhow::Result;
 use crate::uia::{self, ForegroundWindow, UiElement, UiSnapshot};
 use crate::{act, capture, guest};
 
-/// The window's controls.
+/// The window's controls, and in its `window` the title it had once they were read.
 pub fn snapshot(window: &ForegroundWindow, max: usize) -> Result<UiSnapshot> {
     match &window.vm {
         Some(vm) => guest::snapshot(window, vm, max),
@@ -22,6 +22,58 @@ pub fn picture(window: &ForegroundWindow, max_side: u32) -> Result<Vec<u8>> {
     match &window.vm {
         Some(vm) => guest::picture(window, vm, max_side),
         None => capture::capture_window(window)?.fit(max_side).to_png(),
+    }
+}
+
+/// Why a window must not be looked at, if it must not (`blocked_windows`, and the private windows
+/// when the model is in the cloud).
+pub type Blocked<'a> = &'a dyn Fn(&ForegroundWindow) -> Option<String>;
+
+/// The window came to be one that must not be looked at: why. What was read of it is dropped.
+#[derive(Debug)]
+pub struct OffLimits(pub String);
+
+impl std::fmt::Display for OffLimits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for OffLimits {}
+
+/// `snapshot`, unless the window is off limits. A browser keeps its window from one page to the
+/// next, so its title is read again, and checked, right before and right after; `window` is left
+/// as it is now.
+pub fn read(window: &mut ForegroundWindow, max: usize, blocked: Blocked) -> Result<UiSnapshot> {
+    check(window, blocked)?;
+    let read = snapshot(window, max)?;
+    window.title.clone_from(&read.window.title);
+    match blocked(window) {
+        Some(why) => Err(OffLimits(why).into()),
+        None => Ok(read),
+    }
+}
+
+/// `picture`, unless the window is off limits, checked as `read` does.
+pub fn read_picture(
+    window: &mut ForegroundWindow,
+    max_side: u32,
+    blocked: Blocked,
+) -> Result<Vec<u8>> {
+    check(window, blocked)?;
+    let png = picture(window, max_side)?;
+    check(window, blocked)?;
+    Ok(png)
+}
+
+/// Reads the window's title and place again; an error when it is off limits by now.
+pub fn check(window: &mut ForegroundWindow, blocked: Blocked) -> Result<()> {
+    if let Some(now) = current(window) {
+        *window = now;
+    }
+    match blocked(window) {
+        Some(why) => Err(OffLimits(why).into()),
+        None => Ok(()),
     }
 }
 
@@ -128,7 +180,7 @@ pub fn front(window: &ForegroundWindow) -> Option<ForegroundWindow> {
     }
 }
 
-/// The window as it is now (where it is), or `None` when it is gone.
+/// The window as it is now (where it is, and its title), or `None` when it is gone.
 pub fn current(window: &ForegroundWindow) -> Option<ForegroundWindow> {
     match &window.vm {
         Some(vm) => guest::current(window, vm),
@@ -136,9 +188,7 @@ pub fn current(window: &ForegroundWindow) -> Option<ForegroundWindow> {
             if !uia::is_window(window.hwnd) {
                 return None;
             }
-            let mut now = window.clone();
-            now.rect = uia::window_rect(window.hwnd).unwrap_or(window.rect);
-            Some(now)
+            Some(uia::window(window.hwnd).unwrap_or_else(|_| window.clone()))
         }
     }
 }
@@ -157,5 +207,50 @@ pub fn element_at(vm: Option<&guest::Vm>, x: i32, y: i32) -> Result<(String, Str
                 root,
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, HWND_MESSAGE, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE,
+    };
+    use windows::core::w;
+
+    #[test]
+    fn a_tab_that_goes_to_a_blocked_page_is_not_read() {
+        // A window that no screen shows, with the title of a page.
+        let tab = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("Weather - Browser"),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                100,
+                100,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let mut window = uia::window(tab.0 as isize).unwrap();
+        let blocked = |w: &ForegroundWindow| w.title.contains("Bank").then(|| "blocked".into());
+        assert!(check(&mut window, &blocked).is_ok());
+        // The same window goes to another page.
+        unsafe { SetWindowTextW(tab, w!("My Bank - Browser")) }.unwrap();
+        let why = |e: anyhow::Error| e.downcast_ref::<OffLimits>().map(|o| o.0.clone());
+        let before = window.clone();
+        let read = read(&mut window, 80, &blocked).err().unwrap();
+        assert_eq!(why(read).as_deref(), Some("blocked"));
+        assert_eq!(window.title, "My Bank - Browser");
+        let mut window = before;
+        let picture = read_picture(&mut window, 800, &blocked).err().unwrap();
+        assert_eq!(why(picture).as_deref(), Some("blocked"));
+        let _ = unsafe { DestroyWindow(tab) };
     }
 }

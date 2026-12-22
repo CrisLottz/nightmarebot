@@ -34,13 +34,14 @@ use crate::lessons::{self, How, Lessons};
 use crate::media;
 use crate::overlay::{Mark, Overlay, Status};
 use crate::preferences;
+use crate::screen::{self, OffLimits};
 use crate::servers::Servers;
 use crate::speech;
-use crate::strings;
+use crate::strings::{self, Strings};
 use crate::teach::{self, Question, Sight};
 use crate::uia::{ForegroundWindow, Rect, UiElement};
 use crate::wake;
-use crate::{capture, guest, screen, tts, uia};
+use crate::{capture, guest, tts, uia};
 
 /// How a task came to be done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,6 +262,25 @@ pub fn chosen_model(config: &Config) -> ModelChoice {
 /// local model that answers about private windows.
 fn local_for(config: &Config, model: &ModelChoice) -> ModelChoice {
     config.local_model(model).unwrap_or_else(|| model.clone())
+}
+
+/// Why a window must not be looked at now, if it must not: it is on `blocked_windows`, or it is a
+/// private one and the model that would see it is not on this PC.
+fn off_limits(
+    config: &Config,
+    journal: &Journal,
+    say: &Strings,
+    local: bool,
+    window: &ForegroundWindow,
+) -> Option<String> {
+    let names = window.names();
+    if names.iter().any(|(t, p)| config.is_blocked(t, p)) {
+        Some(say.blocked.to_string())
+    } else if !local && names.iter().any(|(t, p)| journal.is_private(t, p)) {
+        Some(say.private_on_cloud.to_string())
+    } else {
+        None
+    }
 }
 
 impl Assistant {
@@ -695,6 +715,11 @@ impl Assistant {
             return Ok(done);
         }
 
+        // The user talked for a while, and the window may show another page by now.
+        let window = screen::current(&window).unwrap_or(window);
+        if self.blocked(&window) {
+            return Ok(Outcome::Blocked);
+        }
         // "¿Puedes ver mis dos pantallas?" reads like a request ("puedes…") but asks about the
         // screen: it is answered from pictures of every monitor, not done as a task.
         if agent::do_prefix(&text).is_none() && intent::wants_screen(&text) {
@@ -939,7 +964,7 @@ impl Assistant {
         &mut self,
         request: &str,
         lang: Language,
-        window: ForegroundWindow,
+        mut window: ForegroundWindow,
         flags: &Flags,
     ) -> Result<Outcome> {
         let anchor = Some(window.rect);
@@ -947,12 +972,14 @@ impl Assistant {
         let thinking = format!("{}: {request}", say.thinking);
         self.show(Status::Thinking, &thinking, anchor);
         let started = Instant::now();
-        let snapshot = screen::snapshot(&window, teach::MAX_ELEMENTS)?;
+        let private = self.is_private(&window);
+        let (brain, local) = self.brain_for(private)?;
+        let (config, journal) = (&self.config, &self.journal);
+        let blocked = |w: &ForegroundWindow| off_limits(config, journal, say, local, w);
+        let snapshot = screen::read(&mut window, teach::MAX_ELEMENTS, &blocked)?;
         if snapshot.elements.len() < teach::MIN_ELEMENTS {
             return self.explain(request, lang, window, flags);
         }
-        let private = self.is_private(&window);
-        let (brain, local) = self.brain_for(private)?;
         let loading = format!("{}: {request}", say.loading);
         let Some(waited) =
             self.wait_for_local(brain.runs_here(), &loading, &thinking, anchor, flags)?
@@ -1123,7 +1150,7 @@ impl Assistant {
         &mut self,
         request: &str,
         lang: Language,
-        window: ForegroundWindow,
+        mut window: ForegroundWindow,
         flags: &Flags,
     ) -> Result<Outcome> {
         let anchor = Some(window.rect);
@@ -1133,10 +1160,14 @@ impl Assistant {
         let started = Instant::now();
         let private = self.is_private(&window);
         let (brain, local) = self.brain_for(private)?;
-        let snapshot = screen::snapshot(&window, WORDS_ELEMENTS)?;
+        let (config, journal) = (&self.config, &self.journal);
+        let blocked = |w: &ForegroundWindow| off_limits(config, journal, say, local, w);
+        let snapshot = screen::read(&mut window, WORDS_ELEMENTS, &blocked)?;
         // Some windows draw nothing a capture can see (they come out black), and a text-only
         // model reads none: the text alone then.
-        let png = match screen::picture(&window, self.config.screenshot_max_side) {
+        let side = config.screenshot_max_side;
+        let png = match screen::read_picture(&mut window, side, &blocked) {
+            Err(e) if e.is::<OffLimits>() => return Err(e),
             Ok(_) if !brain.reads_pictures() => None,
             Ok(png) => Some(png),
             Err(e) => {
@@ -1315,16 +1346,7 @@ impl Assistant {
         let config = &self.config;
         let journal = &self.journal;
         // Claude never sees a private window, even one the task opens or comes to.
-        let blocked = |w: &ForegroundWindow| {
-            let names = w.names();
-            if names.iter().any(|(t, p)| config.is_blocked(t, p)) {
-                Some(say.blocked.to_string())
-            } else if !local && names.iter().any(|(t, p)| journal.is_private(t, p)) {
-                Some(say.private_on_cloud.to_string())
-            } else {
-                None
-            }
-        };
+        let blocked = |w: &ForegroundWindow| off_limits(config, journal, say, local, w);
         let report = agent::run(
             &brain,
             &job,
@@ -1416,7 +1438,10 @@ impl Assistant {
             Some(f) => f.said.as_str(),
             None => request,
         };
+        let (config, journal) = (&self.config, &self.journal);
+        let blocked = |w: &ForegroundWindow| off_limits(config, journal, say, local, w);
         let mut question = Question::new(asked, lang);
+        question.blocked = &blocked;
         question.sight = self.sight;
         if let Some(f) = &fix {
             for e in &f.wrong {

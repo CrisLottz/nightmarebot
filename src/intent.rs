@@ -853,6 +853,13 @@ mod tests {
         );
         assert!(!is_go_on("Go to settings"));
         assert!(!is_stop("Para la música"));
+        // "Abre…" heard as "Para…": a request, not a stop, and more to a send, not a no.
+        assert!(!is_stop("Para la configuración de Bluetooth"));
+        assert!(!is_stop(
+            "Para el explorador de archivos y crea una carpeta"
+        ));
+        assert_eq!(yes_or_no("Para la configuración de Bluetooth"), None);
+        assert_eq!(of("Para la configuración de Bluetooth"), Intent::Do);
         assert!(wants_clear("Borra los dibujos"));
         assert!(wants_clear("Clear."));
         assert!(wants_clear("Ok, limpia la pantalla"));

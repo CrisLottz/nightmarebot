@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- Whisper's Spanish prompt no longer ends with the stop word "Para.", which made a request that began with "Abre…" come out as "Para…"; it now ends with a request that opens something, and tests pin that a request starting with "Para…" is neither a stop nor a no (#58, closes #49).
 - Steps planned ahead are dropped when a click, a key or a drag changed the window a lot, or brought up a new field before a step that types: a message meant for a chat that just opened no longer goes into the search box planned before (#57, closes #44).
 - **A settings window** instead of opening `config.toml` in a text editor: every setting, the preferences, templates and the defaults, in the caption's look. Saving changes only the values that changed and keeps the file's comments (#56, closes #53).
 - The first step of a task said without "do it" is planned during the 2 s that show the request, instead of after them: about 1 to 1.5 s sooner (#54, closes #50).

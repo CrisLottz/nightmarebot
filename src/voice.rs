@@ -99,6 +99,8 @@ pub struct Flags {
     /// "Do it": the name or the hotkey during a pause: what is said is a new request in place of
     /// the paused task, unless it is "go on".
     pub restart: AtomicBool,
+    /// The name cut short the request being thought about: the next one may correct it.
+    pub cut: AtomicBool,
 }
 
 impl Flags {
@@ -110,6 +112,7 @@ impl Flags {
         self.interject.store(false, Ordering::Relaxed);
         self.holding.store(false, Ordering::Relaxed);
         self.restart.store(false, Ordering::Relaxed);
+        self.cut.store(false, Ordering::Relaxed);
     }
 
     fn cancelled(&self) -> bool {
@@ -228,6 +231,9 @@ pub struct Assistant {
     pub vms: Option<Arc<guest::Hub>>,
     overlay: Option<Overlay>,
     last: Option<Last>,
+    /// What the request being handled was heard as: kept in the conversation if the name cuts
+    /// it short.
+    heard: Option<String>,
     /// The last few exchanges, so a follow-up is understood (in memory only).
     conversation: Conversation,
     /// Says the answers out loud, on a thread of its own.
@@ -269,6 +275,7 @@ impl Assistant {
             overlay,
             claude: None,
             last: None,
+            heard: None,
             conversation: Conversation::default(),
             speaker: tts::Speaker::new(),
         }
@@ -323,6 +330,7 @@ impl Assistant {
         mode: Mode,
     ) -> Result<Outcome> {
         tts::stop();
+        self.heard = None;
         let anchor = Some(window.rect);
         let started = Stamp::now();
         let host_private = self.is_private(&window);
@@ -336,10 +344,29 @@ impl Assistant {
                 (Err(e), host_private, String::new())
             }
         };
+        // Read before Idle: the request the name starts next resets the flags.
+        let cut = flags.cut.load(Ordering::Relaxed);
         phase(Phase::Idle);
         self.write_journal(&result, private, &process, started);
+        if cut && matches!(result, Ok(Outcome::Cancelled)) {
+            self.keep_cut(&process, private);
+        }
         self.remember(&result, &process, private);
         self.finish(result, flags, anchor)
+    }
+
+    /// The name cut short the request being thought about: it is kept in the conversation, so
+    /// what is said next can refer to it ("no, the other window"). A correction said then is about
+    /// it, not about the answer before it, unless it was itself a correction of that answer.
+    fn keep_cut(&mut self, app: &str, private: bool) {
+        let Some(request) = self.heard.take() else {
+            return;
+        };
+        info!("the request cut short is kept for the next one");
+        if !lessons::is_correction(&request) {
+            self.last = None;
+        }
+        self.conversation.add(app, &request, "", Kind::Cut, private);
     }
 
     /// Keeps an answered request in the conversation, for a follow-up.
@@ -613,6 +640,7 @@ impl Assistant {
             heard.took.as_millis(),
             heard.text
         );
+        self.heard = Some(heard.text.clone());
         if flags.cancelled() {
             return Ok(Outcome::Cancelled);
         }

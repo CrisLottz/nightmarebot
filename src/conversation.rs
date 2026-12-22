@@ -25,6 +25,9 @@ pub enum Kind {
     Pointed,
     Words,
     Did,
+    /// Not answered: the user called the name while it was being thought about, to say it again
+    /// or put it right ("Wayfinder, no, the other window").
+    Cut,
 }
 
 #[derive(Debug, Clone)]
@@ -74,6 +77,13 @@ impl Conversation {
                     Kind::Pointed => "you pointed and said",
                     Kind::Words => "you answered",
                     Kind::Did => "you did it and said",
+                    Kind::Cut => {
+                        return format!(
+                            "Earlier, in {}, the user said \"{}\", then called you again \
+                             before you answered: what they say now may correct or replace it.",
+                            t.app, t.request
+                        );
+                    }
                 };
                 format!(
                     "Earlier, in {}, the user said \"{}\"; {answered} \"{}\".",
@@ -240,6 +250,14 @@ mod tests {
         }
         assert_eq!(c.notes(false).len(), KEEP);
         assert!(!c.last_in_words());
+        // A request cut short by the name: kept for the next one, which may correct it.
+        c.add("Explorer", "abre la carpeta Fotos", "", Kind::Cut, false);
+        let notes = c.notes(true);
+        assert!(notes[KEEP - 1].contains("\"abre la carpeta Fotos\", then called you again"));
+        assert!(
+            !c.last_pointed() && !c.last_in_words(),
+            "nothing was answered"
+        );
         // Five idle minutes later, it is forgotten.
         let later = Instant::now() + IDLE;
         c.expire(later);

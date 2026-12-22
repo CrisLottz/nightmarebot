@@ -500,6 +500,7 @@ fn on_wake() {
             RELISTEN.store(true, Ordering::Relaxed);
             with_app(|app| {
                 app.wake.want_tap();
+                app.flags.cut.store(true, Ordering::Relaxed);
                 app.flags.cancel.store(true, Ordering::Relaxed);
             });
             true

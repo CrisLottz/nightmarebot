@@ -138,6 +138,26 @@ pub fn save(config_path: &Path, changes: Changes) -> Result<Saved> {
     Ok(saved)
 }
 
+/// Writes `new` over the settings file as `save` does: only the values that differ change, the
+/// rest of the file (comments, order) stays, and nothing is written unless it reads back as `new`.
+pub fn write_config(config_path: &Path, new: &Config) -> Result<()> {
+    let text = std::fs::read_to_string(config_path).unwrap_or_default();
+    let old = Config::parse(&text)?;
+    let new_text = merged(
+        &text,
+        &serde_json::to_value(&old)?,
+        &serde_json::to_value(new)?,
+    )?;
+    let reread = Config::parse(&new_text).context("the settings would not read back")?;
+    if serde_json::to_value(&reread)? != serde_json::to_value(new)? {
+        bail!("the settings would not read back as they were set");
+    }
+    if new_text != text {
+        write_whole(config_path, &new_text)?;
+    }
+    Ok(())
+}
+
 /// The values a file cannot catch by its kinds alone.
 fn check(config: &Config) -> Result<()> {
     parse_hotkey(&config.hotkey).with_context(|| format!("the hotkey \"{}\"", config.hotkey))?;

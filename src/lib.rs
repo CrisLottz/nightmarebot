@@ -33,6 +33,7 @@ pub mod screen;
 pub mod servers;
 pub mod settings;
 pub mod settings_window;
+pub mod setup;
 pub mod speech;
 pub mod strings;
 pub mod teach;

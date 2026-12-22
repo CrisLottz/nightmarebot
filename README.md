@@ -82,7 +82,7 @@ Call it by name ("Wayfinder…", or any name you give it) or with a hotkey. By d
 - **Inside a VM**: no switching to another of the VM's windows; a task goes on in the window it started in, the apps it opens, and their dialogs.
 - **Dragging between windows**: only within one window.
 - **Remembering past conversations**: only the last four exchanges, for five minutes. Preferences and lessons are what lasts.
-- **Other systems**: Windows 10 or 11 only, and the local models need a GPU with about 8 GB of VRAM.
+- **Other systems**: Windows 10 or 11 only, and the local screen model needs a GPU with about 5 GB of VRAM or more; with less, a [cloud model](#use-any-model) answers instead.
 
 ### How you talk to it
 
@@ -112,9 +112,9 @@ Call it by name ("Wayfinder…", or any name you give it) or with a hotkey. By d
 | Part | What you need |
 | --- | --- |
 | **System** | Windows 10 or 11 |
-| **GPU** | About 8 GB of VRAM for a local 4B model and Whisper together. Vulkan, so AMD and NVIDIA alike. With a Claude model picked, the local model stays unloaded and the GPU holds only Whisper, about 1.6 GB |
-| **Screen model** | `llama-server` from a [llama.cpp](https://github.com/ggml-org/llama.cpp) release (the `win-vulkan-x64` build) and a vision model in GGUF with its `mmproj` file: Holo3.1-4B by default, or [another one](#use-any-model). A Claude model needs an Anthropic API key instead |
-| **Speech** | `whisper-server` from [whisper.cpp](https://github.com/ggml-org/whisper.cpp) built with Vulkan, and a Whisper model (`ggml-large-v3-turbo.bin`) |
+| **GPU** | About 8 GB of VRAM for a local 4B model and Whisper together; from about 5 GB the [setup](#first-run) picks a smaller quantization or runs Whisper on the processor. Vulkan, so AMD and NVIDIA alike. With a cloud model picked, the local model stays unloaded and the GPU holds only Whisper, about 1.6 GB |
+| **Screen model** | `llama-server` from a [llama.cpp](https://github.com/ggml-org/llama.cpp) release (the `win-vulkan-x64` build) and a vision model in GGUF with its `mmproj` file: Holo3.1-4B by default, or [another one](#use-any-model). The setup downloads them. A Claude model needs an Anthropic API key instead |
+| **Speech** | `whisper-server` from [whisper.cpp](https://github.com/ggml-org/whisper.cpp) and a Whisper model (large-v3-turbo). The setup downloads them; a build of your own with Vulkan runs it on any GPU |
 | **Optional** | Python with `kokoro-onnx` for the Kokoro voice ([Spoken answers](#spoken-answers)); Hyper-V for [VMs](#windows-inside-a-vm) |
 
 ### Install
@@ -133,9 +133,25 @@ Get Wayfinder itself, either way:
 
 ### First run
 
-1. The first run writes `%APPDATA%\wayfinder\config.toml` from the example. Open the settings from the icon's menu and give the paths to the servers and models.
+1. The first run writes `%APPDATA%\wayfinder\config.toml` from the example and opens the settings window on **Setup**, which shows your graphics card, what Wayfinder needs for it and how much that is to download. One click downloads it, checks each file and writes its path into the settings. What you already have is not downloaded again, and paths you set by hand stay. The same from a terminal: `wayfinder-cli setup`, then `wayfinder-cli setup --yes`.
 2. List in `blocked_windows` the windows Wayfinder must never read (password managers, banking, a work PC you are not allowed to automate): it refuses to look at them.
 3. Bring a window to the front, press **Ctrl+Alt+Space** and ask. The models load on the first request, in about 20 s.
+
+### What the setup downloads
+
+Each file is one exact version from its makers, pinned in `src/setup.rs` with its size and SHA-256. A file that does not match is deleted, not used, and a download cut short goes on where it stopped. Programs go to `%LOCALAPPDATA%\wayfinder\tools\` and models to `%LOCALAPPDATA%\wayfinder\models\`.
+
+| Part | What | From |
+| --- | --- | --- |
+| Screen server | llama.cpp b13368, the Vulkan build (29 MB) | [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp/releases/tag/b13368) |
+| Screen model | Holo3.1-4B at Q6_K (3.7 GB) or Q4_K_M (2.9 GB), and its vision projector (350 MB) | [mradermacher/Holo-3.1-4B-GGUF](https://huggingface.co/mradermacher/Holo-3.1-4B-GGUF), Apache 2.0 |
+| Speech server | whisper.cpp b5907: the CUDA 12.4 build on NVIDIA (700 MB), the processor one elsewhere (9 MB) | [ggml-org/whisper.cpp](https://github.com/ggml-org/whisper.cpp/releases/tag/b5907) |
+| Speech model | Whisper large-v3-turbo (1.5 GB), or its Q5_0 quantization (550 MB) | [ggerganov/whisper.cpp](https://huggingface.co/ggerganov/whisper.cpp), MIT |
+
+How it chooses, from the card DXGI reports and its own memory:
+
+- **The screen model** is the largest quantization that fits with about 1.2 GB to spare for its context. With too little memory (or no card), nothing for it is ticked: a [cloud model](#use-any-model) is the better choice, and the local one can still be ticked.
+- **Whisper** runs on an NVIDIA card with CUDA, at full size when Q6_K still fits beside it and quantized when that makes room. On AMD and Intel it runs on the processor, quantized, because whisper.cpp publishes no Vulkan build for Windows; it is slower there than on a GPU.
 
 ### Updating and removing
 
@@ -596,6 +612,7 @@ A task step sends the model the window's controls (2,500 to 4,000 tokens for a b
 .\target\release\wayfinder-cli.exe lessons                                   # what it learned
 .\target\release\wayfinder-cli.exe wake listen                               # the wake word's scores, live
 .\target\release\wayfinder-cli.exe vm status                                 # the agent in each Hyper-V VM
+.\target\release\wayfinder-cli.exe setup                                     # what this PC needs; --yes downloads it
 .\target\release\wayfinder-cli.exe bench bench\windows-apps.toml --screenshot
 ```
 
@@ -616,10 +633,11 @@ A task step sends the model the window's controls (2,500 to 4,000 tokens for a b
 - [x] **Do it from a screenshot** in windows without accessible controls: canvases, games, remote desktops, with risky clicks left to you.
 - [x] **A settings window, an installer with its own icon, and release builds** with each version from 0.8.0.
 - [x] **Music by voice**: skip, pause, volume, shuffle and "what's playing?" at once through Windows' media controls, and "play X" straight into the player's search.
+- [x] **A first-run setup** that downloads llama.cpp, whisper.cpp and the models for your graphics card, checks them and sets their paths.
 
 ### Next
 
-- [ ] **A first-run setup** that downloads llama.cpp, whisper.cpp and a model, checks them and sets their paths, so nobody has to place files by hand ([#67](https://github.com/CrisLottz/wayfinder/issues/67)).
+- [ ] **Whisper on the GPU for AMD and Intel cards**: a Vulkan `whisper-server` built with each release, for the setup to download ([#83](https://github.com/CrisLottz/wayfinder/issues/83)).
 - [ ] **Online voices streamed**, so they start sooner than the 4 s they take today ([#46](https://github.com/CrisLottz/wayfinder/issues/46)).
 - [ ] **Lesson steps that cost fewer tokens** ([#48](https://github.com/CrisLottz/wayfinder/issues/48)).
 - [ ] **Like or save the playing song by voice**, without ever removing one already saved ([#77](https://github.com/CrisLottz/wayfinder/issues/77)).

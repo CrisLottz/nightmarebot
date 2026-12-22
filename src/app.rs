@@ -255,6 +255,11 @@ pub fn run(config_path: PathBuf) -> Result<()> {
         })
     });
     add_tray_icon();
+    // The first run, or a path gone: the settings window opens on what this PC needs.
+    if loaded.is_ok() && crate::setup::is_needed(&config) {
+        info!("something Wayfinder needs is missing: the setup opens");
+        open_settings(Some("setup"));
+    }
     if config.wake.enabled && !State::load().wake_off {
         start_wake(&config);
     }

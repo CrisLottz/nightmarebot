@@ -26,7 +26,8 @@ use anyhow::Result;
 use log::info;
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VIRTUAL_KEY, VK_CONTROL, VK_DELETE, VK_MENU, VK_RETURN, VK_SPACE,
+    VIRTUAL_KEY, VK_CONTROL, VK_DELETE, VK_DOWN, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN,
+    VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
 
 use crate::act::{self, Shortcut};
@@ -49,8 +50,10 @@ const STEPS_PER_CALL: usize = 4;
 /// A click, a key or a drag that changed this share of the window's controls (by kind and name,
 /// new or gone) makes the steps planned ahead for it stale: a chat, a page or a dialog opened.
 const VIEW_CHANGED: f32 = 0.5;
-/// The same step this many times in a row means it is stuck.
+/// The same step this many times in a row, with nothing changed in the window, means it is stuck.
 const SAME_STEP_LIMIT: usize = 4;
+/// The same for a step whose effect may not show in what is read of a window (`may_not_show`).
+const SAME_UNSEEN_LIMIT: usize = 12;
 /// Steps in a row that could not be used (a name not in the list, a control gone) before the
 /// task stops.
 const MISS_LIMIT: usize = 2;
@@ -233,6 +236,10 @@ fn steps_until_the_end(
     let mut retry_note: Option<String> = None;
     // Steps in a row that could not be used (a name not in the list, a control gone).
     let mut misses = 0;
+    // What the window showed when the last step was done, until it is read again, and how many
+    // steps in a row left it as it was.
+    let mut shown_before: Option<View> = None;
+    let mut idle = 0;
     if task.teach {
         notes.push(
             "The user asked to be taught: after you point at each control they click it \
@@ -376,6 +383,10 @@ fn steps_until_the_end(
                     "only opening, switching and keys can work in it"
                 }
             );
+        }
+        let view = View::of(&snapshot, picture.as_deref());
+        if let Some(before) = shown_before.take() {
+            idle = if view.same_as(&before) { idle + 1 } else { 0 };
         }
         // A step that changed the window can make the steps planned with it wrong even where
         // their controls are still there: a click opened a chat, and the message meant for it
@@ -548,11 +559,7 @@ fn steps_until_the_end(
             return Ok(Ending::Stopped(act::NO_PASSWORDS.into()));
         }
         let line = planned.line();
-        if steps.len() + 1 >= SAME_STEP_LIMIT
-            && steps[steps.len() + 1 - SAME_STEP_LIMIT..]
-                .iter()
-                .all(|s| s.line == line)
-        {
+        if is_stuck(&planned, steps, idle, window.vm.is_some()) {
             return Ok(Ending::Stopped(say.stuck.into()));
         }
 
@@ -811,6 +818,7 @@ fn steps_until_the_end(
         misses = 0;
         may_change_view = matches!(step.action.as_str(), "click" | "press" | "drag");
         steps.push(planned.into_done(by_user));
+        shown_before = Some(view);
         std::thread::sleep(task.pace.settle());
         // "Scroll down", "baja la lista": one page is the task. (A small model keeps scrolling.)
         if scrolled && is_just_a_scroll(task.request) {
@@ -889,6 +897,71 @@ fn wait_while_paused(
         std::thread::sleep(Duration::from_millis(50));
     }
     !flags.cancel.load(Ordering::Relaxed)
+}
+
+/// What a window shows, to tell whether a step changed anything: its title, its controls and
+/// where they are, the texts in its fields and, for a window with too few controls, its picture.
+struct View {
+    title: String,
+    controls: Vec<(&'static str, String, Rect)>,
+    texts: Vec<(usize, String)>,
+    picture: Option<Vec<u8>>,
+}
+
+impl View {
+    fn of(snapshot: &UiSnapshot, picture: Option<&[u8]>) -> Self {
+        View {
+            title: snapshot.window.title.clone(),
+            controls: snapshot
+                .elements
+                .iter()
+                .map(|e| (e.kind, e.name.clone(), e.rect))
+                .collect(),
+            texts: snapshot.values.clone(),
+            picture: picture.map(<[u8]>::to_vec),
+        }
+    }
+
+    fn same_as(&self, other: &View) -> bool {
+        // A picture is only taken when the step is chosen from it: with one missing, the rest
+        // tells.
+        let pictures = match (&self.picture, &other.picture) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        };
+        pictures
+            && self.title == other.title
+            && self.controls == other.controls
+            && self.texts == other.texts
+    }
+}
+
+/// Whether the next step only repeats the last ones without getting anywhere: "+" pressed five
+/// times moves the display each time, and a button that does nothing leaves all as it was.
+/// `idle` is how many of the last steps, in a row, changed nothing in the window.
+fn is_stuck(next: &Planned, steps: &[DoneStep], idle: usize, in_vm: bool) -> bool {
+    let line = next.line();
+    let same = steps.iter().rev().take_while(|s| s.line == line).count();
+    if may_not_show(next, in_vm) {
+        return same + 1 >= SAME_UNSEEN_LIMIT;
+    }
+    same.min(idle) + 1 >= SAME_STEP_LIMIT
+}
+
+/// Whether a step may do something that cannot be read: the keys that move the caret or the
+/// selection and, inside a VM, whose texts are not known, any key.
+fn may_not_show(step: &Planned, in_vm: bool) -> bool {
+    match step {
+        Planned::Press { shortcut, .. } => {
+            in_vm
+                || matches!(
+                    shortcut.key,
+                    VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT | VK_PRIOR | VK_NEXT | VK_TAB
+                )
+        }
+        Planned::Keys { .. } => in_vm,
+        _ => false,
+    }
 }
 
 /// Whether the user took over, or has something to say, before a step was done. The steps
@@ -3406,6 +3479,71 @@ mod tests {
             Some(&element(1, "edit", "To")),
             steps
         ));
+    }
+
+    #[test]
+    fn only_repeats_that_change_nothing_are_stuck() {
+        let list = [element(1, "button", "Plus"), element(2, "text", "0")];
+        let plan_of = |action: &str, name: Option<&str>, text: &str| {
+            let mut s = step(action, None, text);
+            s.name = name.map(str::to_string);
+            plan(&s, &list, &[]).unwrap()
+        };
+        let plus = || plan_of("click", Some("Plus"), "");
+        let done = |n: usize| (0..n).map(|_| plus().into_done(false)).collect::<Vec<_>>();
+        // The display changed each time: five times are five times.
+        assert!(!is_stuck(&plus(), &done(5), 0, false));
+        // Nothing changed: the fourth is one too many.
+        assert!(!is_stuck(&plus(), &done(2), 2, false));
+        assert!(is_stuck(&plus(), &done(3), 3, false));
+        // It worked at first, and then stopped working.
+        assert!(!is_stuck(&plus(), &done(5), 2, false));
+        assert!(is_stuck(&plus(), &done(6), 3, false));
+        // Another step in between starts the count again.
+        let mut mixed = done(3);
+        mixed.push(plan_of("press", None, "Tab").into_done(false));
+        assert!(!is_stuck(&plus(), &mixed, 4, false));
+        // Where the selection is cannot be read: Down gets further, and still has an end.
+        let down = || plan_of("press", None, "Down");
+        let downs = |n: usize| (0..n).map(|_| down().into_done(false)).collect::<Vec<_>>();
+        assert!(!is_stuck(&down(), &downs(6), 6, false));
+        assert!(is_stuck(&down(), &downs(11), 11, false));
+        // Inside a VM no text is known, so neither is what a key did to it.
+        let back = || plan_of("press", None, "Backspace");
+        let backs: Vec<DoneStep> = (0..5).map(|_| back().into_done(false)).collect();
+        assert!(is_stuck(&back(), &backs, 5, false));
+        assert!(!is_stuck(&back(), &backs, 5, true));
+    }
+
+    #[test]
+    fn a_view_tells_what_a_step_changed() {
+        let snapshot = UiSnapshot {
+            window: window("Calculator", "CalculatorApp.exe"),
+            elements: vec![
+                element(1, "text", "Display is 0"),
+                element(2, "edit", "Note"),
+            ],
+            values: vec![(2, "- eggs".into())],
+            unread: Vec::new(),
+            total: 2,
+            took_ms: 0,
+        };
+        let before = View::of(&snapshot, None);
+        assert!(View::of(&snapshot, None).same_as(&before));
+        let changed = |change: &dyn Fn(&mut UiSnapshot)| {
+            let mut now = snapshot.clone();
+            change(&mut now);
+            !View::of(&now, None).same_as(&before)
+        };
+        assert!(changed(&|s| s.elements[0].name = "Display is 1".into()));
+        assert!(changed(&|s| s.elements[0].rect.top = 5), "scrolled");
+        assert!(changed(&|s| s.values[0].1 = "- eggs\n- milk".into()));
+        assert!(changed(&|s| s.window.title = "Notes".into()));
+        // A canvas has no controls to compare: its picture tells.
+        let map = |png: &[u8]| View::of(&snapshot, Some(png));
+        assert!(map(&[1]).same_as(&map(&[1])));
+        assert!(!map(&[1]).same_as(&map(&[2])));
+        assert!(map(&[1]).same_as(&before));
     }
 
     #[test]

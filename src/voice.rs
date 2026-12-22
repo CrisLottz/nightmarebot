@@ -261,11 +261,18 @@ pub struct Assistant {
     endpoint: Option<Arc<Endpoint>>,
 }
 
-/// The model picked in the tray menu, or the first one.
+/// The model picked in the tray menu, or the one in its place (see `State::model_index`).
 pub fn chosen_model(config: &Config) -> ModelChoice {
     let choices = config.model_choices();
-    let index = State::load().model_index(&choices);
-    choices[index].clone()
+    let state = State::load();
+    let model = choices[state.model_index(&choices)].clone();
+    if !state.model.is_empty() && state.model != model.name {
+        warn!(
+            "the model picked, \"{}\", is not in the settings any more: \"{}\" answers",
+            state.model, model.name
+        );
+    }
+    model
 }
 
 /// What the local model server runs for `model`: the model itself, or, for a Claude model, the

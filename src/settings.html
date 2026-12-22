@@ -148,12 +148,12 @@ const T = {
     prefsForget: "Olvidar todas", prefsEmpty: "Aún no hay ninguna.", prefsAdd: "Por ejemplo: prefiero respuestas cortas",
     prefsConfirm: "¿Olvidar todas las preferencias? Se borran al guardar, y queda una copia del archivo.",
     tplName: "Nombre de la plantilla", tplSave: "Guardar como plantilla",
-    tplHelp: "Guarda los ajustes tal como se ven aquí, también los que aún no guardaste.",
+    tplHelp: "Guarda los ajustes tal como se ven aquí, también los que aún no guardaste. Al cargarla, lo que depende de este PC, protege tu privacidad o limita el gasto se queda como está (lo mismo que con Restaurar predeterminados, y cómo corren los servidores), y nunca elige un modelo de pago ni una voz en línea.",
     tplNone: "No hay plantillas.", tplLoad: "Cargar", tplDelete: "Borrar",
     tplLoaded: "Plantilla «{n}» cargada: revísala y pulsa Guardar.", tplSaved: "Plantilla «{n}» guardada.",
     tplDeleted: "Plantilla «{n}» borrada.", tplConfirm: "¿Borrar la plantilla «{n}»?",
     defaults: "Restaurar predeterminados",
-    defaultsHelp: "Vuelve cada ajuste a su valor de fábrica, menos lo que depende de este PC o protege tu privacidad: los programas, los modelos y sus rutas, los nombres a los que responde, las ventanas bloqueadas y privadas, el registro de sesiones y el modelo elegido. Nada se escribe hasta que pulses Guardar.",
+    defaultsHelp: "Vuelve cada ajuste a su valor de fábrica, menos lo que depende de este PC o protege tu privacidad: los programas, los modelos y sus rutas, los nombres a los que responde, las ventanas bloqueadas y privadas, el registro de sesiones, el límite de gasto y el modelo elegido. Nada se escribe hasta que pulses Guardar.",
     defaultsLoaded: "Predeterminados cargados: revísalos y pulsa Guardar.",
     keyStored: "Guardada en el Administrador de credenciales de Windows.", keyMissing: "No hay ninguna guardada.",
     handsFree: "Es el micrófono de unos audífonos Bluetooth: mientras está abierto, suenan en calidad de llamada. Para música en estéreo, apaga «Escuchar mi nombre mientras suena música».",
@@ -177,12 +177,12 @@ const T = {
     prefsForget: "Forget all", prefsEmpty: "None yet.", prefsAdd: "For example: I prefer short answers",
     prefsConfirm: "Forget every preference? They are removed when you save, and a copy of the file is kept.",
     tplName: "Template name", tplSave: "Save as template",
-    tplHelp: "Saves the settings as this window shows them, including those not saved yet.",
+    tplHelp: "Saves the settings as this window shows them, including those not saved yet. Loading it leaves alone what belongs to this PC, keeps you private or limits what you spend (the same as Restore defaults, and how the servers run), and never picks a paid model or an online voice.",
     tplNone: "No templates.", tplLoad: "Load", tplDelete: "Delete",
     tplLoaded: "Template \"{n}\" loaded: check it and press Save.", tplSaved: "Template \"{n}\" saved.",
     tplDeleted: "Template \"{n}\" deleted.", tplConfirm: "Delete the template \"{n}\"?",
     defaults: "Restore defaults",
-    defaultsHelp: "Sets every setting back to how it comes, except what belongs to this PC or keeps you private: the programs, the models and their paths, the names it answers to, the blocked and private windows, the session log and the chosen model. Nothing is written until you press Save.",
+    defaultsHelp: "Sets every setting back to how it comes, except what belongs to this PC or keeps you private: the programs, the models and their paths, the names it answers to, the blocked and private windows, the session log, the spending limit and the chosen model. Nothing is written until you press Save.",
     defaultsLoaded: "Defaults loaded: check them and press Save.",
     keyStored: "Stored in the Windows Credential Manager.", keyMissing: "None is stored.",
     handsFree: "This is a Bluetooth headset's microphone: while it is open, the headset plays in call quality. For stereo music, turn off \"Listen for my name while music plays\".",
@@ -590,10 +590,14 @@ function field(path, kind, opts) {
       return row(path, s);
     }
     case "model": {
-      const names = (cur.config.models || []).map((m) => m.name).filter(Boolean);
-      if (!names.length) return null;
-      const s = select(path, names.includes(value) ? value : names[0], names, set);
-      return row(path, s);
+      const s = el("select", { onchange: () => set(s.value) });
+      modelNames = () => {
+        const names = (cur.config.models || []).map((m) => m.name).filter(Boolean);
+        s.replaceChildren(...names.map((n) => el("option", { value: n }, n)));
+        s.value = answering();
+        return names.length > 0;
+      };
+      return modelNames() ? row(path, s) : null;
     }
     case "apikey":
       return row(path, el("div", { class: "help", style: "text-align:right" },
@@ -642,6 +646,18 @@ function list(items, set, mono) {
     el("div", { class: "add" }, input, el("button", { onclick: add }, t.add)));
 }
 
+// The model that answers, as Wayfinder picks it (State::model_index): the one chosen, the first
+// when none was, or the first that costs nothing when the one chosen is gone.
+function answering() {
+  const all = (cur.config.models || []).filter((m) => m.name);
+  const here = (url) => /^https?:\/\/(localhost|127\.[\d.]+|\[::1\])(:|\/|$)/i.test(url.trim());
+  const free = (m) => !m.claude && (!m.base_url || here(m.base_url));
+  const chosen = cur.state.model;
+  return ((chosen && (all.find((m) => m.name === chosen) || all.find(free))) || all[0] || {}).name;
+}
+// Shows the models' names again in the box to choose one, when it is on the page.
+let modelNames = () => {};
+
 // The models to choose from, one card each.
 function models() {
   const all = cur.config.models;
@@ -650,7 +666,16 @@ function models() {
     box.replaceChildren();
     all.forEach((m, i) => {
       const text = (key, wide) => {
-        const input = el("input", { type: "text", spellcheck: "false", class: key === "name" ? "" : "mono", oninput: () => { m[key] = input.value; changed(); } });
+        // The chosen model keeps being it under its new name.
+        let chosen = false;
+        const input = el("input", { type: "text", spellcheck: "false", class: key === "name" ? "" : "mono",
+          onfocus: () => { chosen = key === "name" && Boolean(m.name) && cur.state.model === m.name; },
+          oninput: () => {
+            m[key] = input.value;
+            if (chosen && input.value) cur.state.model = input.value;
+            changed();
+            modelNames();
+          } });
         input.value = m[key] ?? "";
         return el("div", { class: wide ? "full" : "" }, el("label", {}, t.m[key]), input);
       };
@@ -842,7 +867,7 @@ function templates() {
   for (const n of S.templates) {
     listed.append(el("div", { class: "tpl" }, el("span", {}, n),
       el("button", { class: "small", onclick: async () => {
-        try { fill(await api("template/load", { name: n }), t.tplLoaded.replace("{n}", n)); }
+        try { fill(await api("template/load", { name: n, config: cur.config, state: cur.state }), t.tplLoaded.replace("{n}", n)); }
         catch (e) { toast(e.message, true); }
       } }, t.tplLoad),
       el("button", { class: "small danger", onclick: async () => {
@@ -863,7 +888,10 @@ function templates() {
     el("h2", {}, t.defaults),
     el("div", { class: "group" },
       el("div", { class: "row wide" }, el("div", { class: "help" }, t.defaultsHelp),
-        el("div", {}, el("button", { onclick: () => fill(JSON.parse(JSON.stringify(S.defaults)), t.defaultsLoaded) }, t.defaults)))));
+        el("div", {}, el("button", { onclick: async () => {
+          try { fill(await api("defaults", { config: cur.config, state: cur.state }), t.defaultsLoaded); }
+          catch (e) { toast(e.message, true); }
+        } }, t.defaults)))));
   return wrap;
 }
 

@@ -640,12 +640,13 @@ pub struct Listener {
 
 impl Listener {
     /// Starts listening for `config.wake.words`. `on_wake` gets the index of the word heard;
-    /// `on_error` a reason when listening could not start or stopped.
+    /// `on_error` a reason, and whether listening ended for it (or it is tried again until it
+    /// works).
     pub fn start(
         config: &Config,
         shared: Arc<Shared>,
         on_wake: impl Fn(usize) + Send + 'static,
-        on_error: impl Fn(String) + Send + 'static,
+        on_error: impl Fn(String, bool) + Send + 'static,
     ) -> Result<(Self, Vec<String>)> {
         let words = config
             .wake
@@ -664,9 +665,10 @@ impl Listener {
             std::thread::Builder::new()
                 .name("wake".into())
                 .spawn(move || {
-                    if let Err(e) = listen(&microphone, words, &shared, &stop, &on_wake) {
+                    let waiting = |e: &anyhow::Error| on_error(format!("{e:#}"), false);
+                    if let Err(e) = listen(&microphone, words, &shared, &stop, &on_wake, &waiting) {
                         log::error!("wake word: {e:#}");
-                        on_error(format!("{e:#}"));
+                        on_error(format!("{e:#}"), true);
                     }
                     shared.set_listening(false);
                     shared.close_tap();
@@ -703,6 +705,45 @@ const MIC_SILENT: Duration = Duration::from_secs(3);
 const MIC_CHECK: Duration = Duration::from_secs(5);
 /// How often it checks whether media plays, when the menu says not to listen during it.
 const MEDIA_CHECK: Duration = Duration::from_secs(2);
+/// How often it tries again to download its models, when there was no network for it.
+const DOWNLOAD_AGAIN: Duration = Duration::from_secs(30);
+
+/// Whether `every` has gone by since `last`, which is then now.
+fn due(last: &mut Instant, every: Duration) -> bool {
+    let due = last.elapsed() >= every;
+    if due {
+        *last = Instant::now();
+    }
+    due
+}
+
+/// Tries until it works, `every` so often: a headset is connected and a network comes back long
+/// after Wayfinder starts. `waiting` is told why the first time it fails. `None` when the
+/// listener is stopped first.
+fn keep_trying<T>(
+    every: Duration,
+    stop: &AtomicBool,
+    waiting: &dyn Fn(&anyhow::Error),
+    mut attempt: impl FnMut() -> Result<T>,
+) -> Option<T> {
+    let mut told = false;
+    while !stop.load(Ordering::Relaxed) {
+        match attempt() {
+            Ok(done) => return Some(done),
+            Err(e) if !told => {
+                log::warn!("wake word: {e:#}; trying until it works");
+                waiting(&e);
+                told = true;
+            }
+            Err(_) => {}
+        }
+        let mut tried_at = Instant::now();
+        while !stop.load(Ordering::Relaxed) && !due(&mut tried_at, every) {
+            std::thread::sleep(every.min(Duration::from_millis(100)));
+        }
+    }
+    None
+}
 
 /// Whether the microphone should be let go now: media plays and the menu turned off listening
 /// for the name during it.
@@ -727,10 +768,9 @@ fn wait_out_media(
     let mut warned = false;
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(100));
-        if checked_at.elapsed() < MEDIA_CHECK || shared.busy() || release_for_media() {
+        if shared.busy() || !due(&mut checked_at, MEDIA_CHECK) || release_for_media() {
             continue;
         }
-        checked_at = Instant::now();
         match Recorder::start(microphone) {
             Ok(recorder) => {
                 // A Shift asked for while it was let go was answered by the request's own
@@ -761,12 +801,19 @@ fn listen(
     shared: &Shared,
     stop: &AtomicBool,
     on_wake: &dyn Fn(usize),
+    waiting: &dyn Fn(&anyhow::Error),
 ) -> Result<()> {
     let dir = folder()?;
-    ensure_feature_models(&dir)?;
+    let models = || ensure_feature_models(&dir);
+    if keep_trying(DOWNLOAD_AGAIN, stop, waiting, models).is_none() {
+        return Ok(());
+    }
     let models = Arc::new(FeatureModels::load(&dir)?);
     let mut detector = Detector::new(models, words);
-    let mut recorder = Recorder::start(microphone)?;
+    let open = || Recorder::start(microphone);
+    let Some(mut recorder) = keep_trying(MIC_CHECK, stop, waiting, open) else {
+        return Ok(());
+    };
     let mut rate = recorder.rate();
     let mut resampler = Resampler::new(rate);
     // Only to know the room's noise floor, so the request can tell speech from it at once.
@@ -982,6 +1029,41 @@ fn distance(a: &str, b: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_listener_waits_for_its_microphone_and_its_models() {
+        use std::cell::Cell;
+        let every = Duration::from_millis(5);
+        let stop = AtomicBool::new(false);
+        let (tries, told) = (Cell::new(0), Cell::new(0));
+        let waiting = |_: &anyhow::Error| told.set(told.get() + 1);
+        // The headset is connected later.
+        let microphone = keep_trying(every, &stop, &waiting, || {
+            tries.set(tries.get() + 1);
+            if tries.get() < 4 {
+                bail!("there is no microphone");
+            }
+            Ok("headset")
+        });
+        assert_eq!(microphone, Some("headset"));
+        assert_eq!((tries.get(), told.get()), (4, 1), "told once");
+        // Turned off in the menu while it waits.
+        let never = keep_trying(every, &stop, &waiting, || -> Result<()> {
+            stop.store(true, Ordering::Relaxed);
+            bail!("there is no network")
+        });
+        assert_eq!(never, None);
+    }
+
+    #[test]
+    fn media_is_asked_about_every_so_often_while_it_plays() {
+        let every = Duration::from_millis(200);
+        let mut last = Instant::now().checked_sub(every).unwrap();
+        assert!(due(&mut last, every));
+        assert!(!due(&mut last, every), "it was just asked");
+        std::thread::sleep(every);
+        assert!(due(&mut last, every));
+    }
 
     #[test]
     fn a_name_brings_what_was_said_before_it_was_known() {

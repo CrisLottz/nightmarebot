@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- The wake word starts working by itself when your headset connects, or the network comes back, after Wayfinder has started (#209, closes #147).
 - "Wayfinder, skip that song" in one breath keeps its first words, a quick "yes" after the tone is heard with the wake word off too, and with a Bluetooth headset the hotkey listens at once when the wake word is on (#208, closes #109).
 - When the voice you picked does not work (no internet for an online one, or Kokoro not set up on this PC), a voice that does speaks instead and the caption says so one time, instead of a late caption and silence (#207, closes #110).
 - With an online voice picked, anything about a window in your `private` list is now said by the local Kokoro voice, so its text never leaves your PC (#206, closes #107).

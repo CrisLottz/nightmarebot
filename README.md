@@ -1,3 +1,5 @@
+<img src="docs/brand/wayfinder_logo_512.png" alt="The Wayfinder logo: a striped pointer with an eye, inside a viewfinder" width="128" align="right">
+
 # Wayfinder
 
 A local voice agent for the Windows desktop. Call it by name ("Wayfinder…", or any name you give it) or with a hotkey, ask in English or Spanish, and it does the task for you in the window — or, when you ask, tells you what the window says or shows you on screen where things are.

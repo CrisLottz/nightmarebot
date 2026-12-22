@@ -24,3 +24,6 @@ tokio = { version = "1.54.2", features = ["rt-multi-thread"] }
 symphonia = { version = "0.5", default-features = false, features = ["mp3"] }
 wry = "0.58.2"
 toml_edit = "0.25.22"
+
+[build-dependencies]
+winresource = "0.1.34"

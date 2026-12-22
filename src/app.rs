@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use log::{error, info, warn};
 use windows::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT,
-    WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, LPARAM,
+    LRESULT, POINT, WPARAM,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
@@ -34,15 +34,14 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, HC_ACTION, HHOOK,
-    HICON, HMENU, KBDLLHOOKSTRUCT, KillTimer, LLKHF_INJECTED, LLMHF_INJECTED, MB_ICONINFORMATION,
-    MB_OK, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, MSLLHOOKSTRUCT,
-    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
-    SW_SHOWNORMAL, SetForegroundWindow, SetTimer, SetWindowsHookExW, TPM_BOTTOMALIGN,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, UnhookWindowsHookEx,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN,
-    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
+    HICON, HMENU, KBDLLHOOKSTRUCT, KillTimer, LLKHF_INJECTED, LLMHF_INJECTED, MF_CHECKED,
+    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, MSLLHOOKSTRUCT, PostMessageW,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SW_SHOWNORMAL, SetForegroundWindow,
+    SetTimer, SetWindowsHookExW, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
+    TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_CLOSE,
+    WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -194,16 +193,23 @@ fn phase() -> Phase {
 
 pub fn run(config_path: PathBuf) -> Result<()> {
     // One Wayfinder per user session.
-    let _instance = unsafe { CreateMutexW(None, true, w!("Local\\Wayfinder.Resident"))? };
+    let instance = unsafe { CreateMutexW(None, true, w!("Local\\Wayfinder.Resident"))? };
     let first = unsafe { GetLastError() } != ERROR_ALREADY_EXISTS;
+    if !first {
+        // Started again while it runs, as when its shortcut on the desktop or the taskbar is
+        // clicked: open the settings window, as clicking an app that is already open does. The
+        // mutex is let go first: held by the settings window, it would make the next start
+        // after Wayfinder quits think it still runs.
+        unsafe {
+            let _ = CloseHandle(instance);
+        }
+        info!("Wayfinder already runs: the settings window opens");
+        return crate::settings_window::run(config_path, None);
+    }
 
     let loaded = Config::load(&config_path);
     let config = loaded.as_ref().cloned().unwrap_or_default();
     let ui = strings::interface(&config.ui_language);
-    if !first {
-        message_box(ui.already_running);
-        return Ok(());
-    }
 
     let hwnd = create_window()?;
     MAIN.store(hwnd.0 as isize, Ordering::Relaxed);
@@ -1463,17 +1469,6 @@ fn balloon(title: &str, text: &str) {
     copy_wide(&mut data.szInfo, text);
     unsafe {
         let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
-    }
-}
-
-fn message_box(text: &str) {
-    unsafe {
-        MessageBoxW(
-            None,
-            &HSTRING::from(text),
-            w!("Wayfinder"),
-            MB_OK | MB_ICONINFORMATION,
-        );
     }
 }
 

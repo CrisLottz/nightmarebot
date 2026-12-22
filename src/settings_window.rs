@@ -140,7 +140,14 @@ impl HasWindowHandle for Parent {
 fn create(title: &str, glass: bool) -> Result<HWND> {
     unsafe {
         let instance = GetModuleHandleW(None)?;
-        let icon = crate::icon::make(ACCENT)?;
+        // The program's logo, as on the desktop and in the taskbar; the drawn ring without it.
+        let (icon, small) = match (crate::icon::program(true), crate::icon::program(false)) {
+            (Some(big), Some(small)) => (big, small),
+            _ => {
+                let drawn = crate::icon::make(ACCENT)?;
+                (drawn, drawn)
+            }
+        };
         let background = if glass {
             HBRUSH(GetStockObject(BLACK_BRUSH).0)
         } else {
@@ -152,7 +159,7 @@ fn create(title: &str, glass: bool) -> Result<HWND> {
             hInstance: instance.into(),
             lpszClassName: CLASS,
             hIcon: icon,
-            hIconSm: icon,
+            hIconSm: small,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             hbrBackground: background,
             ..Default::default()

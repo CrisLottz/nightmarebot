@@ -496,7 +496,7 @@ Add the careful tier with one more entry (`claude = "claude-sonnet-5-5"`, see `c
 
 ## How it learns
 
-Wayfinder gets better at the apps you use without retraining anything: it keeps short lessons on your computer, in `%LOCALAPPDATA%\wayfinder\lessons.json`, plain JSON you can read, edit or delete.
+Wayfinder gets better at the apps you use without retraining anything: it keeps short lessons on your computer, in `%LOCALAPPDATA%\wayfinder\lessons.json`, plain JSON you can read, edit or delete. What was typed is never in them, and nothing is learned in a [private](#claude-optional-and-paid) window. A file that cannot be read (an edit with a typo in it) is kept beside, as `lessons.damaged-1.json`, and learning starts over.
 
 - **You click what it pointed at.** After an answer it watches for your next click, for 30 s. A physical click on the ring confirms the answer. Clicks sent by programs never count.
 - **You correct it.** Say "no, …" right after an answer ("No, that's wrong, I meant the memory", "no, es el de arriba"). It asks again with what you said, without the element you rejected, and when you click the new answer that becomes the lesson. A correction replaces the wrong lesson.

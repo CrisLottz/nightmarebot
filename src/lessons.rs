@@ -12,12 +12,13 @@
 //! Lessons are used before asking the model: the same request again, in the same app, with the
 //! element still on screen, is answered from memory; a similar one gives the model a hint.
 //! Nothing is retrained: lessons are plain JSON in `%LOCALAPPDATA%\wayfinder\lessons.json`,
-//! which the user can read, edit or delete.
+//! which the user can read, edit or delete. They never hold what was typed, and nothing is
+//! learned in a private window (`agent::useful_path`, `voice`).
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::clock::Stamp;
@@ -79,6 +80,11 @@ pub enum Recall<'a> {
     Known(&'a Lesson, &'a UiElement),
 }
 
+/// The step of a path that typed on the keyboard: what was typed is left out.
+pub const TYPED_KEYS: &str = "type on the keyboard";
+/// How that step was saved before, with the text after it.
+const OLD_TYPED_KEYS: &str = "click keys \"";
+
 /// Requests at least this similar (shared meaningful words) are hinted.
 const HINT_SIMILARITY: f32 = 0.5;
 const MAX_HINTS: usize = 3;
@@ -94,23 +100,105 @@ impl Lessons {
         Ok(data_dir()?.join("lessons.json"))
     }
 
-    /// The saved lessons; none if the file is missing or unreadable.
+    /// The saved lessons; none if there is no file.
     pub fn load() -> Self {
-        let path = Self::path().ok();
-        let items = path
-            .as_ref()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default();
-        Self { path, items }
+        match Self::path() {
+            Ok(path) => Self::load_from(path),
+            Err(_) => Self::default(),
+        }
     }
 
-    pub fn save(&self) -> Result<()> {
-        if let Some(path) = &self.path {
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir)?;
+    /// The lessons in `path`. A file that cannot be read is put aside, since the next lesson
+    /// would be written over it; if not even that works, nothing is saved this time.
+    fn load_from(path: PathBuf) -> Self {
+        let read = match std::fs::read_to_string(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e.into()),
+            // Some editors start a file with a byte order mark, which is not JSON.
+            Ok(text) => serde_json::from_str(text.trim_start_matches('\u{feff}'))
+                .map_err(anyhow::Error::from),
+        };
+        let items = match read {
+            Ok(items) => items,
+            Err(e) => {
+                let aside = (1..)
+                    .map(|n| path.with_extension(format!("damaged-{n}.json")))
+                    .find(|p| !p.exists())
+                    .expect("some number is free");
+                let kept = std::fs::rename(&path, &aside);
+                match &kept {
+                    Ok(()) => log::warn!(
+                        "the lessons could not be read ({e:#}): kept as {}, and learning starts over",
+                        aside.display()
+                    ),
+                    Err(why) => log::warn!(
+                        "the lessons could not be read ({e:#}) or put aside ({why}): what is \
+                         learned now is not saved"
+                    ),
+                }
+                return Self {
+                    path: kept.is_ok().then_some(path),
+                    items: Vec::new(),
+                };
             }
-            std::fs::write(path, serde_json::to_string_pretty(&self.items)?)?;
+        };
+        let mut lessons = Self {
+            path: Some(path),
+            items,
+        };
+        if lessons.drop_typed_text()
+            && let Err(e) = lessons.save()
+        {
+            log::warn!("could not save the lessons without the text typed: {e:#}");
+        }
+        lessons
+    }
+
+    /// Takes out the text that older versions saved with a step that typed on the keyboard.
+    /// Whether there was any.
+    fn drop_typed_text(&mut self) -> bool {
+        let mut any = false;
+        for step in self.items.iter_mut().flat_map(|l| &mut l.path) {
+            if step.starts_with(OLD_TYPED_KEYS) {
+                *step = TYPED_KEYS.into();
+                any = true;
+            }
+        }
+        any
+    }
+
+    /// Writes through a file beside it, so a failure halfway leaves the old one.
+    pub fn save(&self) -> Result<()> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let part = path.with_extension("json.part");
+        std::fs::write(&part, serde_json::to_string_pretty(&self.items)?)
+            .with_context(|| format!("writing {}", part.display()))?;
+        std::fs::rename(&part, path).with_context(|| format!("replacing {}", path.display()))
+    }
+
+    /// Deletes the file at `path` and those put aside or left half written beside it.
+    pub fn forget(path: &Path) -> Result<()> {
+        let (Some(dir), Some(name)) = (path.parent(), path.file_stem()) else {
+            return Ok(());
+        };
+        let start = format!("{}.", name.to_string_lossy());
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Ok(());
+        };
+        for entry in entries.flatten() {
+            let file = entry.file_name().to_string_lossy().into_owned();
+            let ours = file.strip_prefix(&start).is_some_and(|rest| {
+                matches!(rest, "json" | "json.part") || rest.starts_with("damaged-")
+            });
+            if ours {
+                std::fs::remove_file(entry.path())
+                    .with_context(|| format!("deleting {}", entry.path().display()))?;
+            }
         }
         Ok(())
     }
@@ -554,6 +642,96 @@ mod tests {
         assert!(lessons.paths_for("paint.exe", task).is_empty());
         // A path is not an element to point at.
         assert_eq!(lessons.recall("calc.exe", task, &[]), Recall::Nothing);
+    }
+
+    /// A folder of its own for a test, deleted at the end.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("wayfinder-lessons-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Folder(dir)
+        }
+
+        fn files(&self) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(&self.0)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_damaged_file_is_kept_and_not_written_over() {
+        let folder = Folder::new("damaged");
+        let path = folder.0.join("lessons.json");
+        for (n, broken) in ["[{\"app\": \"calc.exe\",", "not JSON"].iter().enumerate() {
+            std::fs::write(&path, broken).unwrap();
+            let mut lessons = Lessons::load_from(path.clone());
+            assert!(lessons.items.is_empty());
+            lessons.learn_path("calc.exe", "add", vec!["press Tab".into()], now());
+            lessons.save().unwrap();
+            let kept = folder.0.join(format!("lessons.damaged-{}.json", n + 1));
+            assert_eq!(std::fs::read_to_string(kept).unwrap(), *broken);
+            assert_eq!(Lessons::load_from(path.clone()).items, lessons.items);
+        }
+        // A byte order mark is no damage.
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("\u{feff}{text}")).unwrap();
+        assert_eq!(Lessons::load_from(path.clone()).items.len(), 1);
+        assert_eq!(
+            folder.files(),
+            [
+                "lessons.damaged-1.json",
+                "lessons.damaged-2.json",
+                "lessons.json"
+            ]
+        );
+        // Forgetting takes them all, and nothing else.
+        std::fs::write(folder.0.join("journal.json"), "").unwrap();
+        Lessons::forget(&path).unwrap();
+        assert_eq!(folder.files(), ["journal.json"]);
+        assert!(Lessons::load_from(path).items.is_empty());
+    }
+
+    #[test]
+    fn text_typed_that_was_saved_before_is_dropped() {
+        let folder = Folder::new("typed");
+        let path = folder.0.join("lessons.json");
+        let mut old = Lessons {
+            path: Some(path.clone()),
+            items: Vec::new(),
+        };
+        let steps = [
+            "click edit \"Search\"",
+            "click keys \"my secret\"",
+            "press Enter",
+        ];
+        old.learn_path(
+            "notes.exe",
+            "find it",
+            steps.iter().map(|s| s.to_string()).collect(),
+            now(),
+        );
+        old.save().unwrap();
+        let lessons = Lessons::load_from(path.clone());
+        assert_eq!(
+            lessons.items[0].path,
+            ["click edit \"Search\"", TYPED_KEYS, "press Enter"]
+        );
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(!on_disk.contains("secret"), "{on_disk}");
     }
 
     #[test]

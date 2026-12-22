@@ -70,8 +70,9 @@ extra_args = []
 # mmproj = 'D:\Models\holo-3.1-4b\Holo-3.1-4B.mmproj-q8_0.gguf'
 #
 # A Claude model through the Anthropic API instead of a local file: paid by use (about US$0.0005
-# a question with Claude Haiku 5.5), and windows in `private` are never sent to it (the first
-# local model above answers those). Save your API key with `wayfinder-cli cloud key`.
+# a question with Claude Haiku 5.5), and windows in `private`, or a VM's without its agent, are
+# never sent to it (the first local model above answers those). Save your API key with
+# `wayfinder-cli cloud key`.
 # [[models]]
 # name = "Claude Haiku 5.5 (cloud)"
 # claude = "claude-haiku-5-5"
@@ -147,6 +148,7 @@ dir = ""
 file = "wayfinder_{yyyy}_{mm}.md"
 header = "# Wayfinder {yyyy}-{mm}\n"
 # Windows logged only as "work (details omitted)": substrings of the title or process name. They are
-# never shown to a cloud model, nor is anything about them said by an online voice.
+# never shown to a cloud model, nor is anything about them said by an online voice. A VM's window
+# without its agent is always one of them.
 private = []
 idle_minutes = 10

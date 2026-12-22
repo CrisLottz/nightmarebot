@@ -3,7 +3,8 @@
 //! The window paints itself into a bitmap (`PrintWindow` with full content), so the picture is
 //! of that window only, even when another window covers part of it: what is on top (a password
 //! manager, a chat) never reaches the model. Copying the screen instead (`BitBlt`) is the
-//! fallback for the rare window that paints nothing, and only while that window is in front.
+//! fallback for the rare window that paints nothing, only while that window is in front, and
+//! with what other windows cover of it painted black.
 //! Wayfinder's own overlay never shows up: its windows are excluded from capture.
 
 use anyhow::{Result, bail};
@@ -18,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowRect, PW_RENDERFULLCONTENT,
 };
 
-use crate::uia::{ForegroundWindow, Rect};
+use crate::uia::{self, ForegroundWindow, Rect, Shown};
 
 /// Captures what `window` shows inside its visible frame, as the window paints it.
 pub fn capture_window(window: &ForegroundWindow) -> Result<Image> {
@@ -36,9 +37,32 @@ pub fn capture_window(window: &ForegroundWindow) -> Result<Image> {
             if let Err(e) = other {
                 log::warn!("the window did not paint itself ({e:#}); copying the screen");
             }
-            capture(window.rect)
+            let covering = covering(window.hwnd, &uia::shown_windows(), &|w| {
+                uia::owners(w).iter().any(|o| o.hwnd == window.hwnd)
+            });
+            let image = monitor_without(window.rect, &covering)?;
+            if !covering.is_empty() && image.is_black() {
+                bail!("other windows cover the window, which does not paint itself");
+            }
+            Ok(image)
         }
     }
+}
+
+/// What to paint black in a copy of the screen meant to show only `target`: every window above
+/// it in `shown` (front first), except its own dialogs and menus (`owned`) and the overlays that
+/// everything shows through, which would black out the whole of it.
+fn covering(
+    target: isize,
+    shown: &[Shown],
+    owned: &dyn Fn(&ForegroundWindow) -> bool,
+) -> Vec<(Rect, bool)> {
+    shown
+        .iter()
+        .take_while(|w| w.window.hwnd != target)
+        .filter(|w| !w.see_through && !owned(&w.window))
+        .map(|w| (w.window.rect, true))
+        .collect()
 }
 
 /// The window paints its whole rectangle (borders included) into a bitmap; the visible frame
@@ -119,9 +143,9 @@ pub fn monitors() -> Vec<Rect> {
     found
 }
 
-/// What one monitor shows, with what `hidden` windows show of themselves painted black.
-/// `windows` are the open windows front first, each with whether it is to be hidden: a hidden
-/// window covered by another one hides nothing of it.
+/// What one monitor (or any part of the screen) shows, with what `hidden` windows show of
+/// themselves painted black. `windows` are the windows on screen front first, each with whether
+/// it is to be hidden: a hidden window covered by another one hides nothing of it.
 pub fn monitor_without(monitor: Rect, windows: &[(Rect, bool)]) -> Result<Image> {
     let mut image = capture(monitor)?;
     let mask = hidden_pixels(monitor, windows);
@@ -328,6 +352,41 @@ mod tests {
         // On another monitor it hides nothing here.
         let mask = hidden_pixels(monitor, &[(r(20, 0, 30, 10), true)]);
         assert!(mask.iter().all(|h| !h));
+    }
+
+    #[test]
+    fn a_copy_of_the_screen_leaves_out_what_covers_the_window() {
+        let r = |l, t, rr, b| Rect {
+            left: l,
+            top: t,
+            right: rr,
+            bottom: b,
+        };
+        let shown = |hwnd: isize, rect: Rect, see_through: bool| Shown {
+            window: ForegroundWindow {
+                hwnd,
+                title: String::new(),
+                process: "app.exe".into(),
+                app: "app.exe".into(),
+                rect,
+                vm: None,
+            },
+            covers: !see_through,
+            see_through,
+        };
+        let windows = [
+            shown(1, r(0, 0, 100, 100), true),    // an overlay over everything
+            shown(2, r(80, 80, 100, 100), false), // a notification, always on top
+            shown(3, r(20, 20, 40, 40), false),   // the window's own dialog
+            shown(4, r(0, 0, 100, 100), false),   // the window
+            shown(5, r(0, 0, 100, 100), false),   // behind it
+        ];
+        assert_eq!(
+            covering(4, &windows, &|w| w.hwnd == 3),
+            [(r(80, 80, 100, 100), true)]
+        );
+        let mask = hidden_pixels(r(0, 0, 100, 100), &covering(4, &windows, &|w| w.hwnd == 3));
+        assert!(mask[90 * 100 + 90] && !mask[0] && !mask[30 * 100 + 30]);
     }
 
     fn solid(width: u32, height: u32, color: [u8; 3]) -> Image {

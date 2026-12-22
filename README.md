@@ -270,10 +270,13 @@ Media requests skip the model: Wayfinder knows them by their words and uses Wind
 | "Set volume to 30%", "sube el volumen", "baja la música", "mute" | Windows' volume |
 | "Baja el volumen de Spotify", "silencia YouTube" | That app's own volume in the mixer |
 | "What's playing?", "¿qué canción es esta?" | The title and the artist, said out loud |
+| "Play Patience by Tame Impala", "pon Kanye West en Spotify", "play Radiohead on shuffle" | Opens the player's search for it; the model only plays the top result |
 
 - **Which app:** the one you name ("pausa YouTube Music"), else the one playing, else the one Windows saw last. With nothing open, "play music" opens the default player (`[media] default_app`, Spotify unless you change it) and plays.
 - **Quiet over the music:** the answer is a short caption, except for "what's playing?". A request with other words in it ("pausa la descarga", "play Patience by Tame Impala") is not a media request and goes to the model as before. So does a verb alone ("skip", "pausa") while nothing plays, since it may mean a button in the window.
 - Shuffle, repeat and seeking depend on the app: when it does not offer them to Windows, the model does it in the app.
+- **Playing something by name** opens the search of the player named, the one in front, or the default one: Spotify's own search link, or the search page of YouTube Music, YouTube or SoundCloud. The model is told the search is open, so it plays the best match instead of finding the search box, typing and running it. "Pon…" counts only with a player named, a word such as "la canción" or "algo de", or a player in front, since it also means "put".
+- **The players** Wayfinder knows by name, with their search links, are data in [`src/players.toml`](src/players.toml). Add your own, or change one, in `%APPDATA%\wayfinder\players.toml` with the same format.
 
 ## Settings
 
@@ -572,6 +575,7 @@ A task step sends the model the window's controls (2,500 to 4,000 tokens for a b
 - [x] **Spoken answers**: Windows' voices or Kokoro on your PC, or Microsoft's online voices when you pick one.
 - [x] **Claude, optional**: a quick and a careful tier, a monthly limit, and private windows kept local.
 - [x] **A settings window, an installer with its own icon, and release builds** with each version from 0.8.0.
+- [x] **Music by voice**: skip, pause, volume, shuffle and "what's playing?" at once through Windows' media controls, and "play X" straight into the player's search.
 
 ### Next
 
@@ -580,7 +584,8 @@ A task step sends the model the window's controls (2,500 to 4,000 tokens for a b
 - [ ] **Do it from a screenshot** in windows without accessible controls: canvases, games, remote desktops ([#68](https://github.com/CrisLottz/wayfinder/issues/68)).
 - [ ] **Opening apps and dragging inside a VM** ([#69](https://github.com/CrisLottz/wayfinder/issues/69)).
 - [ ] **Online voices streamed**, so they start sooner than the 4 s they take today ([#46](https://github.com/CrisLottz/wayfinder/issues/46)).
-- [ ] **Longer tasks that hold up**: a search-and-shuffle task in a music app that runs out of steps ([#45](https://github.com/CrisLottz/wayfinder/issues/45)), and lesson steps that cost fewer tokens ([#48](https://github.com/CrisLottz/wayfinder/issues/48)).
+- [ ] **Lesson steps that cost fewer tokens** ([#48](https://github.com/CrisLottz/wayfinder/issues/48)).
+- [ ] **Like or save the playing song by voice**, without ever removing one already saved ([#77](https://github.com/CrisLottz/wayfinder/issues/77)).
 
 Problems and ideas are tracked as [issues](https://github.com/CrisLottz/wayfinder/issues).
 

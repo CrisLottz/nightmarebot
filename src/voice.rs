@@ -1321,7 +1321,8 @@ impl Assistant {
             self.show_and_say(Status::Confirm, shown, spoken, anchor, lang)
         };
         // Before a send: the question out loud, shown when the voice begins; then a tone, and
-        // the microphone opens for the answer. Asked again once when nothing is heard.
+        // the microphone opens for the answer. Asked again once when nothing is heard. The name
+        // or Shift cuts the question short: the user answers already, so there is no tone.
         let ask = |question: &str, anchor: Option<Rect>| -> Option<String> {
             let url = whisper.as_ref()?;
             // The short question again is made now, so it is said at once if it is needed.
@@ -1340,7 +1341,11 @@ impl Assistant {
                 if flags.cancelled() {
                     return None;
                 }
-                self.turn_to_answer(anchor, say);
+                if flags.interject.swap(false, Ordering::Relaxed) {
+                    self.show(Status::Listening, say.say_yes_or_no, anchor);
+                } else {
+                    self.turn_to_answer(anchor, say);
+                }
                 if let Some(answer) = self.interjection(flags, url) {
                     // The name said before the answer ("Wayfinder, sí") asked to talk: this was it.
                     flags.interject.store(false, Ordering::Relaxed);
@@ -2040,6 +2045,8 @@ impl Assistant {
     /// said, or `None` when nothing was said or it could not be heard. The microphone is open
     /// only for this.
     fn interjection(&self, flags: &Flags, whisper: &str) -> Option<String> {
+        // Nothing is said over the user.
+        tts::stop();
         // The name listener kept the sound from the moment Shift went down; without it (names
         // off) the microphone opens now.
         let tap = TapGuard::take(self.wake.as_ref());

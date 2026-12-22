@@ -691,7 +691,8 @@ impl Assistant {
         mode: Mode,
     ) -> Result<Outcome> {
         // Taken first: the listener keeps the sound after the name only a few seconds for it.
-        let tap = TapGuard::take(self.wake.as_ref());
+        // Without a name (the hotkey), its sound from now on, when it holds the microphone.
+        let tap = TapGuard::from_now(self.wake.as_ref());
         if self.blocked(&window) {
             return Ok(Outcome::Blocked);
         }
@@ -702,13 +703,15 @@ impl Assistant {
         self.start_servers()?;
 
         let started = Instant::now();
-        let Some(audio) = self.listen(flags, &tap)? else {
+        let Some(Said { audio, named }) = self.listen(flags, &tap, None)? else {
             return Ok(if flags.cancelled() {
                 Outcome::Cancelled
             } else {
                 Outcome::NothingHeard
             });
         };
+        // Back to the listener: the name can cut this request short, or talk to its task.
+        drop(tap);
         info!(
             "recorded {:.1} s of speech in {:.1} s",
             audio.len() as f32 / audio::RATE as f32,
@@ -728,7 +731,7 @@ impl Assistant {
             lang,
         )?;
         // "Wayfinder, where is…": the name is how it was called, not part of the request.
-        heard.text = wake::strip_name(&heard.text, &self.config.wake.words).to_string();
+        heard.text = self.without_name(&heard.text, named).to_string();
         let kept = speech::without_repeats(&heard.text);
         if kept != heard.text {
             info!("Whisper repeated itself: the repeated end was cut");
@@ -1350,7 +1353,7 @@ impl Assistant {
             .is_ready()
             .then(|| self.servers.whisper.base_url());
         let hear = || match &whisper {
-            Some(url) => self.interjection(flags, url),
+            Some(url) => self.interjection(flags, url, None),
             None => {
                 info!("Shift during the task, but speech recognition is not loaded");
                 drop(TapGuard::take(self.wake.as_ref()));
@@ -1383,12 +1386,13 @@ impl Assistant {
                 if flags.cancelled() {
                     return None;
                 }
-                if flags.interject.swap(false, Ordering::Relaxed) {
+                let opened = if flags.interject.swap(false, Ordering::Relaxed) {
                     self.show(Status::Listening, say.say_yes_or_no, anchor);
+                    None
                 } else {
-                    self.turn_to_answer(anchor, say);
-                }
-                if let Some(answer) = self.interjection(flags, url) {
+                    self.turn_to_answer(flags, anchor, say)
+                };
+                if let Some(answer) = self.interjection(flags, url, opened) {
                     // The name said before the answer ("Wayfinder, sí") asked to talk: this was it.
                     flags.interject.store(false, Ordering::Relaxed);
                     flags.restart.store(false, Ordering::Relaxed);
@@ -2026,43 +2030,87 @@ impl Assistant {
             .prepare(text, lang, &settings, voice, self.kokoro());
     }
 
-    /// The moment the user may answer: a short tone, and the caption says so. The listener keeps
-    /// the sound from here on, so a quick answer is not lost.
-    fn turn_to_answer(&self, anchor: Option<Rect>, say: &strings::Strings) {
-        if self.speaks() {
-            tts::play_and_wait(&tts::turn_tone());
-        }
-        if let Some(wake) = &self.wake {
+    /// The moment the user may answer: a short tone, and the caption says so. The microphone is
+    /// open before the tone, so a quick answer is not lost: the listener's, which keeps the sound
+    /// from here on, or, when it has none (the wake word is off), one opened here.
+    fn turn_to_answer(
+        &self,
+        flags: &Flags,
+        anchor: Option<Rect>,
+        say: &strings::Strings,
+    ) -> Option<Opened> {
+        let listener = self.wake.as_ref().filter(|w| w.listening());
+        let mut opened = None;
+        if let Some(wake) = listener {
+            if self.speaks() {
+                tts::play_and_wait(&tts::turn_tone());
+            }
             wake.want_tap();
+        } else {
+            match self.open_microphone(flags, self.speaks()) {
+                Ok(o) => opened = Some(o),
+                Err(e) => warn!("could not open the microphone for the answer: {e:#}"),
+            }
         }
         self.show(Status::Listening, say.say_yes_or_no, anchor);
-        if let Some(wake) = &self.wake {
+        if let Some(wake) = listener {
             wake.wait_for_tap(TAP_OPENS);
         }
+        opened
+    }
+
+    /// Opens the microphone and then plays the turn tone, if `tone`: what is said from the end
+    /// of the tone on is heard, by a detector that already knows the room. A Bluetooth headset's
+    /// always gets the tone: it takes about a second to switch to its hands-free mode, and what
+    /// is said meanwhile is lost.
+    fn open_microphone(&self, flags: &Flags, tone: bool) -> Result<Opened> {
+        let mut recorder = Recorder::start(&self.config.microphone)?;
+        let hands_free = audio::is_hands_free(&self.config.microphone);
+        if hands_free {
+            wait_for_sound(&mut recorder, flags);
+        }
+        if tone || hands_free {
+            tts::play_and_wait(&tts::turn_tone());
+        }
+        let mut room = Vad::new(recorder.rate(), END_SILENCE);
+        room.feed(&recorder.drain());
+        Ok(Opened {
+            recorder,
+            floor_db: room.floor_db(),
+        })
     }
 
     /// Records until the request is over. `None`: cancelled, or nothing was said. After a heard
-    /// name the sound comes from the wake-word listener's stream, so nothing said right after
-    /// the name is lost; otherwise the microphone is opened for this request only.
-    fn listen(&self, flags: &Flags, tap: &TapGuard) -> Result<Option<Vec<f32>>> {
+    /// name, or whenever the wake-word listener holds the microphone, the sound comes from its
+    /// stream, so nothing said is lost while another one opens; otherwise from `opened`, or a
+    /// microphone opened for this request only.
+    fn listen(
+        &self,
+        flags: &Flags,
+        tap: &TapGuard,
+        opened: Option<Opened>,
+    ) -> Result<Option<Said>> {
         enum Source<'a> {
             Mic(Box<Recorder>),
             Wake(&'a wake::Shared),
         }
-        let (mut source, rate, floor) = match &tap.0 {
-            Some(t) => (Source::Wake(&t.shared), t.info.rate, t.info.floor_db),
-            None => {
-                let recorder = Recorder::start(&self.config.microphone)?;
+        let (mut source, rate, floor) = match (&tap.0, opened) {
+            (Some(t), _) => (Source::Wake(&t.shared), t.info.rate, t.info.floor_db),
+            (None, opened) => {
+                let Opened { recorder, floor_db } = match opened {
+                    Some(opened) => opened,
+                    None if audio::is_hands_free(&self.config.microphone) => {
+                        self.open_microphone(flags, true)?
+                    }
+                    None => Opened {
+                        recorder: Recorder::start(&self.config.microphone)?,
+                        floor_db: None,
+                    },
+                };
                 let rate = recorder.rate();
-                (Source::Mic(Box::new(recorder)), rate, None)
+                (Source::Mic(Box::new(recorder)), rate, floor_db)
             }
         };
-        if let Source::Mic(recorder) = &mut source
-            && audio::is_hands_free(&self.config.microphone)
-        {
-            ready_tone(recorder, flags);
-        }
-        let woken = tap.0.is_some();
         let mut vad = Vad::new(rate, END_SILENCE).with_floor(floor);
         let mut recorded = Vec::with_capacity(rate as usize * 8);
         let max = Duration::from_secs(self.config.max_listen_seconds.max(2));
@@ -2102,32 +2150,47 @@ impl Assistant {
             None if stopped_by_hand => 0,
             None => return Ok(None),
         };
-        // After a name, all of it: the request may have begun the moment the name ended.
-        let from = if woken {
+        let before = tap.0.as_ref().map_or(&[][..], |t| t.info.before.as_slice());
+        let kept = in_one_breath(before, start, rate);
+        let named = !kept.is_empty();
+        let from = if named {
             0
         } else {
             start
                 .saturating_sub((rate as f32 * LEAD_IN_SECONDS) as usize)
                 .min(recorded.len())
         };
-        Ok(Some(audio::to_16k(&recorded[from..], rate)))
+        let audio = audio::to_16k(&[kept, &recorded[from..]].concat(), rate);
+        Ok(Some(Said { audio, named }))
+    }
+
+    /// What was said without the name it was called by. `named`: the recording holds the name.
+    fn without_name<'a>(&self, text: &'a str, named: bool) -> &'a str {
+        if named {
+            wake::strip_called(text, &self.config.wake.words)
+        } else {
+            wake::strip_name(text, &self.config.wake.words)
+        }
     }
 
     /// Shift tapped during a task: records until the user stops talking and returns what they
     /// said, or `None` when nothing was said or it could not be heard. The microphone is open
-    /// only for this.
-    fn interjection(&self, flags: &Flags, whisper: &str) -> Option<String> {
+    /// only for this: `opened`, when it was opened ahead.
+    fn interjection(&self, flags: &Flags, whisper: &str, opened: Option<Opened>) -> Option<String> {
         // Nothing is said over the user.
         tts::stop();
         // The name listener kept the sound from the moment Shift went down; without it (names
         // off) the microphone opens now.
-        let tap = TapGuard::take(self.wake.as_ref());
-        let listened = self.listen(flags, &tap);
+        let tap = match &opened {
+            Some(_) => TapGuard(None),
+            None => TapGuard::take(self.wake.as_ref()),
+        };
+        let listened = self.listen(flags, &tap, opened);
         drop(tap);
         flags.stop_listening.store(false, Ordering::Relaxed);
         flags.holding.store(false, Ordering::Relaxed);
-        let audio = match listened {
-            Ok(Some(audio)) => audio,
+        let Said { audio, named } = match listened {
+            Ok(Some(said)) => said,
             Ok(None) => return None,
             Err(e) => {
                 warn!("could not listen during the task: {e:#}");
@@ -2145,7 +2208,7 @@ impl Assistant {
         };
         let text = speech::without_repeats(&heard.text);
         // Called by name during a pause: the name is how, not what.
-        let text = wake::strip_name(&text, &self.config.wake.words).to_string();
+        let text = self.without_name(&text, named).to_string();
         (!speech::is_noise(&text, heard.silent)).then_some(text)
     }
 
@@ -2162,12 +2225,35 @@ impl Assistant {
     }
 }
 
-/// The sound after a heard name, when a name started this request. Given back to the listener
-/// when the request ends, however it ends.
+/// What was recorded of a request, at 16 kHz.
+struct Said {
+    audio: Vec<f32>,
+    /// It begins with the name the request was called by.
+    named: bool,
+}
+
+/// A microphone opened before the user is told to speak, and the room's noise level in it.
+struct Opened {
+    recorder: Recorder,
+    floor_db: Option<f32>,
+}
+
+/// The sound with the name (`before`) when the request goes on from it in one breath: by the time
+/// the name was known the request had begun, `start` samples or less after. After a pause nothing
+/// was lost, and the name is left out.
+fn in_one_breath(before: &[f32], start: usize, rate: u32) -> &[f32] {
+    const BREATH: f32 = 0.4;
+    if start as f32 <= rate as f32 * BREATH {
+        before
+    } else {
+        &[]
+    }
+}
+
 /// A Bluetooth headset's microphone just opened: the headset takes about a second to switch to
 /// its hands-free mode, and what is said meanwhile is lost. Waits for the microphone's first
-/// sound (and that second at least), drops what came before, then plays the turn tone: speak now.
-fn ready_tone(recorder: &mut Recorder, flags: &Flags) {
+/// sound (and that second at least), and drops what came before.
+fn wait_for_sound(recorder: &mut Recorder, flags: &Flags) {
     const SWITCH: Duration = Duration::from_millis(1000);
     const LIMIT: Duration = Duration::from_secs(4);
     let started = Instant::now();
@@ -2179,10 +2265,10 @@ fn ready_tone(recorder: &mut Recorder, flags: &Flags) {
             break;
         }
     }
-    tts::play_and_wait(&tts::turn_tone());
-    recorder.drain();
 }
 
+/// The wake-word listener's sound, when a request reads it from there. Given back to the listener
+/// when the request has it all, or ends.
 struct TapGuard(Option<Tapped>);
 
 struct Tapped {
@@ -2191,18 +2277,24 @@ struct Tapped {
 }
 
 impl TapGuard {
-    /// The sound kept for this request, if any. A tap just asked for is waited for a moment; one
-    /// that cannot be used is closed, so the listener goes back to hearing the name.
+    /// The sound kept for this request, if any (see `Shared::asked_tap`).
     fn take(shared: Option<&Arc<wake::Shared>>) -> Self {
-        Self(shared.and_then(|s| {
-            s.wait_for_tap(TAP_OPENS);
-            let info = s.take_tap();
-            if info.is_none() {
-                s.close_tap();
-            }
-            info.map(|info| Tapped {
-                shared: s.clone(),
-                info,
+        Self::of(shared, |s| s.asked_tap(TAP_OPENS))
+    }
+
+    /// The same, and the sound from now on when there is none (see `Shared::tap_from_now`).
+    fn from_now(shared: Option<&Arc<wake::Shared>>) -> Self {
+        Self::of(shared, |s| s.tap_from_now(TAP_OPENS))
+    }
+
+    fn of(
+        shared: Option<&Arc<wake::Shared>>,
+        info: impl FnOnce(&wake::Shared) -> Option<wake::TapInfo>,
+    ) -> Self {
+        Self(shared.and_then(|shared| {
+            Some(Tapped {
+                info: info(shared)?,
+                shared: shared.clone(),
             })
         }))
     }
@@ -2273,6 +2365,18 @@ fn window_labels(window: &ForegroundWindow) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_name_goes_with_a_request_said_in_one_breath() {
+        let name = [0.1; 10];
+        // "Wayfinder, skip that song": the request had begun when the name was known.
+        assert_eq!(in_one_breath(&name, 0, 16_000), name);
+        assert_eq!(in_one_breath(&name, 4_800, 16_000), name);
+        // "Wayfinder." A pause. "Skip that song."
+        assert!(in_one_breath(&name, 16_000, 16_000).is_empty());
+        // Shift, or the hotkey: there was no name.
+        assert!(in_one_breath(&[], 0, 16_000).is_empty());
+    }
 
     fn window(title: &str, app: &str) -> ForegroundWindow {
         ForegroundWindow {

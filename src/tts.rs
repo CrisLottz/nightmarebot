@@ -29,7 +29,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use log::{info, warn};
 use windows::Media::SpeechSynthesis::SpeechSynthesizer;
 use windows::Storage::Streams::DataReader;
@@ -39,11 +39,19 @@ use windows::core::{HSTRING, PCWSTR};
 
 use crate::brain::Language;
 use crate::config::{self, VoiceConfig};
+use crate::servers::Running;
 
 /// The Kokoro server's script, written next to the data on first use.
 pub const KOKORO_SCRIPT: &str = include_str!("../tts/kokoro_server.py");
-/// How long the first reply may wait for the Kokoro model to load.
-const KOKORO_LOAD: Duration = Duration::from_secs(30);
+/// How long the Kokoro model may take to load, from the start of its server: past that, another
+/// voice says what cannot wait.
+const KOKORO_LOAD: Duration = Duration::from_secs(15);
+/// How long the Kokoro server may take to make a part of a reply: a sentence with a local voice,
+/// and all of it with an online one (about 4 s).
+const LOCAL_LIMIT: Duration = Duration::from_secs(20);
+const ONLINE_LIMIT: Duration = Duration::from_secs(10);
+/// A voice that failed is not tried again for this long, so each reply does not wait for it.
+const VOICE_REST: Duration = Duration::from_secs(5 * 60);
 
 /// Where the Kokoro server's script is kept; written (again) when it differs from this build's.
 pub fn kokoro_script() -> Result<PathBuf> {
@@ -103,26 +111,30 @@ fn take_ready(voice: &str, text: &str) -> Option<Vec<u8>> {
 #[derive(Clone)]
 pub struct OnStart(Arc<Mutex<Option<Then>>>);
 
-type Then = Box<dyn FnOnce() + Send>;
+type Then = Box<dyn FnOnce(Option<Fallback>) + Send>;
 
 impl OnStart {
-    pub fn new(then: impl FnOnce() + Send + 'static, limit: Duration) -> Self {
+    /// `then` gets what to tell the user about the voice, when it is not the one picked.
+    pub fn new(then: impl FnOnce(Option<Fallback>) + Send + 'static, limit: Duration) -> Self {
         let me = Self(Arc::new(Mutex::new(Some(Box::new(then)))));
         let late = me.clone();
         let _ = std::thread::Builder::new()
             .name("caption".into())
             .spawn(move || {
                 std::thread::sleep(limit);
-                late.run();
+                late.run(None);
             });
         me
     }
 
-    fn run(&self) {
+    /// Whether it was done now, and not before.
+    fn run(&self, fallback: Option<Fallback>) -> bool {
         let then = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(then) = then {
-            then();
-        }
+        let Some(then) = then else {
+            return false;
+        };
+        then(fallback);
+        true
     }
 
     fn cancel(&self) {
@@ -425,24 +437,63 @@ pub fn kokoro_default(lang: Language) -> &'static str {
     }
 }
 
-/// The sentence from the Kokoro server, as WAV. Waits for the server to load the first time.
+/// The Kokoro server, when it was started: where it is, and its process.
+#[derive(Clone)]
+pub struct Kokoro {
+    pub url: String,
+    pub running: Running,
+}
+
+/// The Kokoro model takes longer to load than a reply can wait: nothing is wrong with the voice.
+#[derive(Debug)]
+struct StillLoading;
+
+impl std::fmt::Display for StillLoading {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the Kokoro voice is still loading")
+    }
+}
+
+impl std::error::Error for StillLoading {}
+
+/// The sentence from the Kokoro server, as WAV. Waits for the server to load the first time, as
+/// long as it runs: with something missing (its Python, its models) it ends at once.
 pub fn kokoro_wav(
-    base_url: &str,
+    server: &Kokoro,
     text: &str,
     lang: Language,
     voice: &str,
     speed: f32,
 ) -> Result<Vec<u8>> {
-    let agent: ureq::Agent = crate::servers::local_agent().build().into();
-    let since = Instant::now();
+    let base_url = &server.url;
+    let asking = |limit: Duration| -> ureq::Agent {
+        crate::servers::local_agent()
+            .timeout_connect(Some(Duration::from_secs(1)))
+            .timeout_global(Some(limit))
+            .http_status_as_error(false)
+            .build()
+            .into()
+    };
+    // It answers one request at a time, and only once loaded: a busy one is waited for.
+    let health = asking(ONLINE_LIMIT);
     loop {
-        match agent.get(format!("{base_url}/health")).call() {
-            Ok(_) => break,
-            Err(_) if since.elapsed() < KOKORO_LOAD => {
+        if !server.running.still() {
+            bail!("the Kokoro voice's server ended; see its log");
+        }
+        if matches!(health.get(format!("{base_url}/health")).call(), Ok(r) if r.status() == 200) {
+            break;
+        }
+        match server.running.loading_since {
+            Some(since) if since.elapsed() < KOKORO_LOAD => {
                 std::thread::sleep(Duration::from_millis(200))
             }
-            Err(e) => bail!("the Kokoro voice did not start: {e}"),
+            Some(_) => return Err(StillLoading.into()),
+            None => bail!("the Kokoro voice's server does not answer"),
         }
+    }
+    // What is said goes to that server and to no other program.
+    if !server.running.has_its_port() {
+        bail!("another program has the port of the Kokoro voice's server");
     }
     let voice = if voice.is_empty() {
         kokoro_default(lang)
@@ -458,10 +509,19 @@ pub fn kokoro_wav(
         },
         "speed": speed.clamp(0.5, 2.0),
     });
-    let mut reply = agent
+    let limit = if is_online(voice) {
+        ONLINE_LIMIT
+    } else {
+        LOCAL_LIMIT
+    };
+    let mut reply = asking(limit)
         .post(format!("{base_url}/speak"))
         .send_json(&body)
         .context("the Kokoro voice")?;
+    if reply.status() != 200 {
+        let why = reply.body_mut().read_to_string().unwrap_or_default();
+        bail!("the Kokoro voice's server says: {why}");
+    }
     let mp3 = reply
         .headers()
         .get("content-type")
@@ -554,6 +614,104 @@ fn pcm_wav(pcm: &[i16], rate: u32, channels: u16) -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Which voice says it
+
+/// A voice a reply can be said with.
+#[derive(Debug, Clone, PartialEq)]
+enum Way {
+    /// One of the Kokoro server's: a local one, or an online one.
+    Kokoro(String),
+    /// One of Windows', by part of its name; empty, the first for the language.
+    Windows(String),
+}
+
+impl Way {
+    fn parts(&self, text: &str) -> Vec<String> {
+        match self {
+            Way::Kokoro(voice) => parts_for(text, voice),
+            // Windows' voices take a few milliseconds for any length: one part is enough.
+            Way::Windows(_) => vec![text.to_string()],
+        }
+    }
+}
+
+/// What the user is told, once, about a voice that did not work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fallback {
+    /// The online voice did not answer: the local Kokoro voice speaks.
+    Local,
+    /// Windows' voice speaks.
+    Windows,
+    /// No voice can say it.
+    Silent,
+}
+
+/// The voices to say a reply with, the one picked first and then those that take its place:
+/// a local Kokoro voice for an online one, and Windows' for both. `server`: the Kokoro server
+/// runs. `resting`: whether a voice failed a moment ago.
+fn ways(
+    settings: &VoiceConfig,
+    voice: &str,
+    lang: Language,
+    server: bool,
+    resting: impl Fn(&str) -> bool,
+) -> Vec<Way> {
+    if !settings.engine.eq_ignore_ascii_case("kokoro") {
+        return vec![Way::Windows(voice.to_string())];
+    }
+    let mut ways = Vec::new();
+    if server {
+        let local = kokoro_default(lang);
+        let mut voices = vec![voice];
+        if voice != local {
+            voices.push(local);
+        }
+        ways.extend(
+            voices
+                .into_iter()
+                .filter(|v| !resting(v))
+                .map(|v| Way::Kokoro(v.to_string())),
+        );
+    }
+    ways.push(Way::Windows(String::new()));
+    ways
+}
+
+/// What to tell the user when `used` said a reply and `voice` was picked.
+fn fallback(settings: &VoiceConfig, voice: &str, used: Option<&Way>) -> Option<Fallback> {
+    match used {
+        None => Some(Fallback::Silent),
+        Some(Way::Kokoro(used)) => (used != voice).then_some(Fallback::Local),
+        Some(Way::Windows(_)) => settings
+            .engine
+            .eq_ignore_ascii_case("kokoro")
+            .then_some(Fallback::Windows),
+    }
+}
+
+/// Voices that failed, and when.
+static FAILED: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+
+/// A voice failed: it is not tried again for a while. Not one whose server is still loading, or
+/// ended (it is started again with the next request).
+fn set_aside(voice: &str, server: &Kokoro, why: &anyhow::Error) {
+    if why.is::<StillLoading>() || !server.running.still() {
+        return;
+    }
+    let mut failed = FAILED.lock().unwrap_or_else(|e| e.into_inner());
+    failed.retain(|(v, _)| v != voice);
+    failed.push((voice.to_string(), Instant::now()));
+}
+
+fn is_resting(voice: &str) -> bool {
+    FAILED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|(v, at)| v == voice && at.elapsed() < VOICE_REST)
+}
+
+// ---------------------------------------------------------------------------------------------
 // The speaking thread
 
 enum Say {
@@ -563,7 +721,7 @@ enum Say {
         settings: VoiceConfig,
         /// The voice to say it with (see `voice_for`).
         voice: String,
-        kokoro_url: String,
+        kokoro: Option<Kokoro>,
         /// `STOPS` when it was asked for: a `stop` since then cancels it.
         stops: u64,
         /// Its number among the replies asked for (`ASKED`).
@@ -600,13 +758,14 @@ impl Speaker {
         lang: Language,
         settings: &VoiceConfig,
         voice: String,
-        kokoro_url: String,
+        kokoro: Option<Kokoro>,
     ) {
         let text = speakable(text);
-        if text.is_empty() || !settings.engine.eq_ignore_ascii_case("kokoro") {
+        let way = ways(settings, &voice, lang, kokoro.is_some(), is_resting).remove(0);
+        let (Way::Kokoro(voice), Some(kokoro), false) = (way, kokoro, text.is_empty()) else {
             return; // Windows' voices take a few milliseconds anyway
-        }
-        let settings = settings.clone();
+        };
+        let speed = settings.speed;
         let Some(first) = parts_for(&text, &voice).into_iter().next() else {
             return;
         };
@@ -618,7 +777,7 @@ impl Speaker {
         let _ = std::thread::Builder::new()
             .name("voice ahead".into())
             .spawn(move || {
-                let made = kokoro_wav(&kokoro_url, &first, lang, &voice, settings.speed);
+                let made = kokoro_wav(&kokoro, &first, lang, &voice, speed);
                 {
                     let mut ready = READY.lock().unwrap_or_else(|e| e.into_inner());
                     match made {
@@ -628,7 +787,10 @@ impl Speaker {
                             }
                             ready.push((voice, first, wav));
                         }
-                        Err(e) => warn!("could not make a reply ahead of time: {e:#}"),
+                        Err(e) => {
+                            warn!("could not make a reply ahead of time: {e:#}");
+                            set_aside(&voice, &kokoro, &e);
+                        }
                     }
                 }
                 let mut making = MAKING.lock().unwrap_or_else(|e| e.into_inner());
@@ -638,20 +800,21 @@ impl Speaker {
             });
     }
 
-    /// Says `text` once it is made, unless a newer reply comes first.
+    /// Says `text` once it is made, unless a newer reply comes first. `kokoro`: its server, when
+    /// it runs.
     pub fn say(
         &self,
         text: &str,
         lang: Language,
         settings: &VoiceConfig,
         voice: String,
-        kokoro_url: String,
+        kokoro: Option<Kokoro>,
         on_start: Option<OnStart>,
     ) {
         let text = speakable(text);
         if text.is_empty() {
             if let Some(on_start) = on_start {
-                on_start.run();
+                on_start.run(None);
             }
             return;
         }
@@ -660,7 +823,7 @@ impl Speaker {
             lang,
             settings: settings.clone(),
             voice,
-            kokoro_url,
+            kokoro,
             stops: STOPS.load(Ordering::SeqCst),
             id: ASKED.fetch_add(1, Ordering::SeqCst) + 1,
             on_start,
@@ -672,7 +835,8 @@ fn speak_replies(rx: Receiver<Say>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
-    let mut warned = false;
+    // What the user was already told about each voice picked.
+    let mut told: Vec<(String, Fallback)> = Vec::new();
     let mut pending: Option<Say> = None;
     loop {
         let mut next = match pending.take() {
@@ -695,7 +859,7 @@ fn speak_replies(rx: Receiver<Say>) {
             lang,
             settings,
             voice,
-            kokoro_url,
+            kokoro,
             stops,
             id,
             on_start,
@@ -709,47 +873,78 @@ fn speak_replies(rx: Receiver<Say>) {
             FINISHED.fetch_max(id, Ordering::SeqCst);
             continue;
         }
-        let kokoro = settings.engine.eq_ignore_ascii_case("kokoro");
-        let make = |part: &str| {
-            if let Some(wav) = take_ready(voice, part) {
-                return Ok(Some(wav));
-            }
-            if kokoro {
-                kokoro_wav(&kokoro_url, part, lang, voice, settings.speed).map(Some)
-            } else {
-                windows_wav(part, lang, voice, settings.speed)
-            }
-        };
-        // Windows' voices take a few milliseconds for any length: one part is enough.
-        let parts = if kokoro {
-            parts_for(&text, voice)
-        } else {
-            vec![text.clone()]
+        let make = |way: &Way, part: &str| match (way, &kokoro) {
+            (Way::Kokoro(voice), Some(server)) => match take_ready(voice, part) {
+                Some(wav) => Ok(Some(wav)),
+                // Making it ahead of time just failed.
+                None if is_resting(voice) => Err(anyhow!("it failed a moment ago")),
+                None => kokoro_wav(server, part, lang, voice, settings.speed).map(Some),
+            },
+            (Way::Kokoro(_), None) => Ok(None),
+            (Way::Windows(voice), _) => windows_wav(part, lang, voice, settings.speed),
         };
         let started = Instant::now();
-        let mut made = parts.first().map(|part| make(part));
+        // The first voice that makes the first part says the reply.
+        let mut found = None;
+        let mut loading = false;
+        for way in ways(&settings, voice, lang, kokoro.is_some(), is_resting) {
+            if loading && matches!(way, Way::Kokoro(_)) {
+                continue;
+            }
+            let parts = way.parts(&text);
+            let Some(first) = parts.first() else { break };
+            match make(&way, first) {
+                Ok(Some(wav)) => {
+                    found = Some((way, parts, wav));
+                    break;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    warn!("could not say the reply with {way:?}: {e:#}");
+                    loading |= e.is::<StillLoading>();
+                    if let (Way::Kokoro(voice), Some(server)) = (&way, &kokoro) {
+                        set_aside(voice, server, &e);
+                    }
+                }
+            }
+            if stopped() {
+                break;
+            }
+        }
+        if stopped() {
+            if let Some(on_start) = &on_start {
+                on_start.cancel();
+            }
+            FINISHED.fetch_max(id, Ordering::SeqCst);
+            continue;
+        }
+        // Told once for each voice picked, with the caption of the reply.
+        let news = fallback(&settings, voice, found.as_ref().map(|(way, ..)| way))
+            .filter(|&news| !loading && !told.contains(&(voice.to_string(), news)));
+        if let Some(news) = news {
+            warn!("the voice picked does not work: {news:?}");
+        }
+        let mut show = |on_start: &Option<OnStart>| {
+            if on_start.as_ref().is_some_and(|o| o.run(news))
+                && let Some(news) = news
+            {
+                told.push((voice.to_string(), news));
+            }
+        };
+        let Some((way, parts, first)) = found else {
+            show(&on_start);
+            FINISHED.fetch_max(id, Ordering::SeqCst);
+            continue;
+        };
+        let mut made = Some(Ok(Some(first)));
         let mut index = 0;
         while let Some(result) = made.take() {
             let wav = match result {
                 Ok(Some(wav)) => wav,
-                Ok(None) => {
-                    if let Some(on_start) = &on_start {
-                        on_start.run();
-                    }
-                    if !warned {
-                        warn!(
-                            "Windows has no {lang:?} voice to say the reply with: add one in \
-                             Settings → Time & language → Speech, or use the Kokoro voice"
-                        );
-                        warned = true;
-                    }
-                    break;
-                }
+                Ok(None) => break,
+                // The caption shows all of it.
                 Err(e) => {
-                    warn!("could not say the reply: {e:#}");
-                    if let Some(on_start) = &on_start {
-                        on_start.run();
-                    }
+                    warn!("could not say the rest of the reply: {e:#}");
                     break;
                 }
             };
@@ -765,17 +960,13 @@ fn speak_replies(rx: Receiver<Say>) {
                     started.elapsed().as_millis(),
                     parts.len()
                 );
-            }
-            if index == 0
-                && let Some(on_start) = &on_start
-            {
-                on_start.run();
+                show(&on_start);
             }
             index += 1;
             let Some(part) = parts.get(index) else {
                 break;
             };
-            made = Some(make(part));
+            made = Some(make(&way, part));
             // Wait for this part to end; a stop or a newer reply cuts the rest.
             loop {
                 if stopped() {
@@ -1002,6 +1193,123 @@ mod tests {
         );
     }
 
+    #[test]
+    fn another_voice_takes_the_place_of_one_that_does_not_work() {
+        let kokoro = VoiceConfig {
+            engine: "kokoro".into(),
+            ..VoiceConfig::default()
+        };
+        let online = "edge:es-MX-DaliaNeural";
+        let es = Language::Spanish;
+        let local = |v: &str| Way::Kokoro(v.to_string());
+        let windows = Way::Windows(String::new());
+        let working = |_: &str| false;
+        assert_eq!(
+            ways(&kokoro, online, es, true, working),
+            [local(online), local("ef_dora"), windows.clone()]
+        );
+        assert_eq!(
+            ways(&kokoro, "ef_dora", es, true, working),
+            [local("ef_dora"), windows.clone()]
+        );
+        // The online one failed a moment ago (the PC is offline): not tried for a while.
+        assert_eq!(
+            ways(&kokoro, online, es, true, |v| v == online),
+            [local("ef_dora"), windows.clone()]
+        );
+        // Kokoro is not set up on this PC: nothing is waited for.
+        assert_eq!(
+            ways(&kokoro, online, es, false, working),
+            std::slice::from_ref(&windows)
+        );
+        // Windows' voice, by the name in the settings: Kokoro is not asked for.
+        let named = VoiceConfig::default();
+        assert_eq!(
+            ways(&named, "Sabina", es, true, working),
+            [Way::Windows("Sabina".into())]
+        );
+
+        // What the user is told about it.
+        assert_eq!(fallback(&kokoro, online, Some(&local(online))), None);
+        assert_eq!(
+            fallback(&kokoro, online, Some(&local("ef_dora"))),
+            Some(Fallback::Local)
+        );
+        assert_eq!(
+            fallback(&kokoro, online, Some(&windows)),
+            Some(Fallback::Windows)
+        );
+        assert_eq!(fallback(&kokoro, online, None), Some(Fallback::Silent));
+        assert_eq!(
+            fallback(&named, "Sabina", Some(&Way::Windows("Sabina".into()))),
+            None
+        );
+    }
+
+    /// The answer of a Kokoro server at `url` to a sentence.
+    fn say_with(url: &str, running: impl FnOnce(u16) -> Running) -> Result<Vec<u8>> {
+        let port = url.rsplit(':').next().unwrap().parse().unwrap();
+        let server = Kokoro {
+            url: url.into(),
+            running: running(port),
+        };
+        kokoro_wav(&server, "Hola", Language::Spanish, "ef_dora", 1.0)
+    }
+
+    /// A server that ended (no Python packages, no models) is not waited for.
+    #[test]
+    fn a_kokoro_server_that_ended_is_not_waited_for() {
+        let started = Instant::now();
+        let made = say_with("http://127.0.0.1:9", |port| {
+            let mut child = std::process::Command::new("cmd")
+                .args(["/C", "exit", "1"])
+                .spawn()
+                .unwrap();
+            let running = Running::started(&child, port, Some(Instant::now())).unwrap();
+            child.wait().unwrap();
+            running
+        });
+        assert!(!made.unwrap_err().is::<StillLoading>());
+        // Nor is one started elsewhere that is gone.
+        let made = say_with("http://127.0.0.1:9", |port| Running::adopted(4, port, None));
+        assert!(!made.unwrap_err().is::<StillLoading>());
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// One that takes too long to load is told apart: its voice is not set aside for it.
+    #[test]
+    fn a_kokoro_server_still_loading_is_told_apart() {
+        let url = crate::stub::serve(|_, out| crate::stub::json(out, 503, "{}"));
+        let long_ago = Instant::now().checked_sub(KOKORO_LOAD);
+        let made = say_with(&url, |port| {
+            Running::adopted(std::process::id(), port, long_ago)
+        });
+        assert!(made.unwrap_err().is::<StillLoading>());
+    }
+
+    /// A program that took the port while the server was starting is not told what is said.
+    #[test]
+    fn another_program_on_kokoros_port_is_not_told_what_is_said() {
+        let told = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = told.clone();
+        let url = crate::stub::serve(move |asked, out| {
+            seen.fetch_or(asked.head.starts_with("post"), Ordering::SeqCst);
+            crate::stub::json(out, 200, "{}");
+        });
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let made = say_with(&url, |port| {
+            Running::started(&child, port, Some(Instant::now())).unwrap()
+        });
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(made.is_err());
+        assert!(!told.load(Ordering::SeqCst));
+    }
+
     /// The user takes the turn while a question is being made or said: nobody waits for its end,
     /// and what was being made of it is not said after.
     #[test]
@@ -1087,15 +1395,15 @@ mod tests {
         let hook = |limit| {
             let runs = runs.clone();
             OnStart::new(
-                move || {
+                move |_| {
                     runs.fetch_add(1, Ordering::SeqCst);
                 },
                 limit,
             )
         };
         let on_time = hook(Duration::from_millis(40));
-        on_time.run();
-        on_time.run();
+        assert!(on_time.run(Some(Fallback::Local)));
+        assert!(!on_time.run(None), "it is done once");
         let cut = hook(Duration::from_millis(40));
         cut.cancel();
         let _late = hook(Duration::from_millis(20));

@@ -9,18 +9,19 @@
 //! is, for as long as it is there, and anything else is an error.
 
 use std::fs::File;
+use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use log::{info, warn};
 use ureq::config::ConfigBuilder;
 use ureq::typestate::AgentScope;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, NO_ERROR};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, NO_ERROR, WAIT_TIMEOUT};
 use windows::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, TCP_TABLE_OWNER_PID_LISTENER,
 };
@@ -33,6 +34,7 @@ use windows::Win32::System::JobObjects::{
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
     SetInformationJobObject,
 };
+use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::core::PCWSTR;
 
 use crate::config::{Config, FlashAttention, ModelChoice, data_dir};
@@ -40,6 +42,61 @@ use crate::uia;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const READY_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// A running server, for another thread to know whether to go on waiting for it.
+#[derive(Debug, Clone)]
+pub struct Running {
+    pid: u32,
+    port: u16,
+    /// `None` for a server this Wayfinder did not start, which runs while it has the port.
+    process: Option<Arc<OwnedHandle>>,
+    /// When it was started, until it is known to have loaded.
+    pub loading_since: Option<Instant>,
+}
+
+impl Running {
+    /// A server this Wayfinder started. Fails when it has just ended.
+    pub fn started(
+        child: &Child,
+        port: u16,
+        loading_since: Option<Instant>,
+    ) -> std::io::Result<Self> {
+        Ok(Self {
+            pid: child.id(),
+            port,
+            process: Some(Arc::new(child.as_handle().try_clone_to_owned()?)),
+            loading_since,
+        })
+    }
+
+    /// One that was already on the port, of process `pid`.
+    pub fn adopted(pid: u32, port: u16, loading_since: Option<Instant>) -> Self {
+        Self {
+            pid,
+            port,
+            process: None,
+            loading_since,
+        }
+    }
+
+    /// Whether it has not ended.
+    pub fn still(&self) -> bool {
+        match &self.process {
+            Some(process) => {
+                let waited = unsafe { WaitForSingleObject(HANDLE(process.as_raw_handle()), 0) };
+                waited == WAIT_TIMEOUT
+            }
+            None => listener(self.port) == Some(self.pid),
+        }
+    }
+
+    /// Whether what answers on its port is this server (or the child a virtual environment's
+    /// Python starts), and not a program that took the port while it was starting. One that is not
+    /// in the table (it listens on IPv6 and answers here too) is not this one.
+    pub fn has_its_port(&self) -> bool {
+        listener(self.port).is_some_and(|pid| pid == self.pid || parent(pid) == Some(self.pid))
+    }
+}
 
 /// One server: how to start it and, while it runs, its process.
 pub struct Server {
@@ -184,6 +241,17 @@ impl Server {
             Some(child) => matches!(child.try_wait(), Ok(None)),
             None => false,
         }
+    }
+
+    /// The running server, to follow from another thread; `None` when it was not started or it
+    /// ended.
+    pub fn running(&self) -> Option<Running> {
+        let running = match (self.adopted, &self.child) {
+            (Some(pid), _) => Running::adopted(pid, self.port, self.loading_since),
+            (None, Some(child)) => Running::started(child, self.port, self.loading_since).ok()?,
+            (None, None) => return None,
+        };
+        running.still().then_some(running)
     }
 
     /// Running and answering requests.
@@ -536,7 +604,6 @@ fn job() -> Result<HANDLE> {
 }
 
 fn assign(job: HANDLE, child: &Child) -> Result<()> {
-    use std::os::windows::io::AsRawHandle;
     let process = HANDLE(child.as_raw_handle());
     unsafe { AssignProcessToJobObject(job, process)? };
     Ok(())
@@ -606,7 +673,12 @@ mod tests {
         let english = crate::brain::Language::English;
         let heard = crate::speech::transcribe(&url, &[], &[], english).unwrap();
         assert_eq!(heard.text, "hello there");
-        assert!(crate::tts::kokoro_wav(&url, "hello", english, "", 1.0).is_ok());
+        let port = url.rsplit(':').next().unwrap().parse().unwrap();
+        let kokoro = crate::tts::Kokoro {
+            url: url.clone(),
+            running: Running::adopted(std::process::id(), port, None),
+        };
+        assert!(crate::tts::kokoro_wav(&kokoro, "hello", english, "", 1.0).is_ok());
         let window = crate::uia::ForegroundWindow {
             hwnd: 1,
             title: "Notes".into(),

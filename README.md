@@ -570,7 +570,7 @@ All of them are click-through, always-on-top layered windows that never take the
 | Claude (optional) | A Claude model through the Anthropic API, picked in the Model menu; never for private windows | Anthropic's servers, paid per question |
 | Speech | Whisper large-v3-turbo in [whisper.cpp](https://github.com/ggml-org/whisper.cpp) `whisper-server`, in the language picked in the menu, with a short prompt of everyday requests in that language; its encoder looks at 15 s of audio instead of 30, which halves the time per request (0.6 s for a short question) | GPU, about 1.6 GB of VRAM |
 
-The model servers are started on first use as hidden child processes inside a Windows job object, so they can never outlive Wayfinder, and they are stopped after 30 idle minutes (configurable) to give the memory back.
+The model servers are started on first use as hidden child processes inside a Windows job object, so they can never outlive Wayfinder, and they are stopped after 30 idle minutes (configurable) to give the memory back. A server already on the port is used as it is when it runs the program in the settings; any other program there is an error, and is sent nothing.
 
 ## How well it points
 

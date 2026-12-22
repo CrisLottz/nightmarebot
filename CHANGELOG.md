@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- Wayfinder uses a local server it did not start only when the program on that port is the one in your settings, and notices when it closes; anything else on the port is an error that names it, and gets no screenshots or audio (#173, closes #118).
 - "Read me this word for word" works with long texts: there is room for the whole answer, one that is still cut short is shown up to where it got, and what the window says no longer ends up in an error or in the log (#172, closes #117).
 - The daily digest no longer replaces the month's note when it cannot read it (a sync program holds it, or it has a byte that is not UTF-8): it adds to what is there, or waits and tries again (#171, closes #116).
 - The first-run setup recovers from whatever cut it short: a complete download that kept its temporary name, a connection that stalls, a zip unpacked halfway or a model whose file is gone no longer leave it stuck, and Cancel stops at once (#170, closes #150).

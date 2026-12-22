@@ -71,7 +71,10 @@ pub const PROTOCOL: u32 = 2;
 const MAX_MESSAGE: usize = 32 << 20;
 /// A guest that takes longer than this to answer is gone (paused, saved, shut down).
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long the guest waits for an app it opened to show a window, within `ANSWER_TIMEOUT`; the
+/// The same for opening an app: the first time, the agent asks Windows for the Start menu's list,
+/// which can take many seconds in a VM that has just started, and then waits for the window.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(40);
+/// How long the guest waits for an app it opened to show a window, within `OPEN_TIMEOUT`; the
 /// host then waits for it in front.
 const OPEN_WAIT: Duration = Duration::from_secs(6);
 /// How long the guest lets a window it brought to the front settle before the mouse acts on it.
@@ -134,7 +137,13 @@ pub enum Request {
     /// The control under a point of the guest's screen.
     At { x: i32, y: i32 },
     /// Start the app called `app` in the Start menu (`apps::find`).
-    Open { app: String },
+    /// `new`: another window of it, even when it is open. Left out when false, and unknown to an
+    /// agent from before it, which always starts the app.
+    Open {
+        app: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        new: bool,
+    },
     /// Type `text` on the keyboard into a window, which must be the guest's front window.
     Keys { window: i64, text: String },
     /// Scroll a page down or up in a control (`kind`, `name`, `rect`) or the window's main area.
@@ -150,6 +159,14 @@ pub enum Request {
 }
 
 impl Request {
+    /// How long the guest may take to answer before it is taken for gone.
+    fn time_to_answer(&self) -> Duration {
+        match self {
+            Request::Open { .. } => OPEN_TIMEOUT,
+            _ => ANSWER_TIMEOUT,
+        }
+    }
+
     /// What is asked, for the log: the action, the kind of control and lengths, never what is
     /// typed nor a name (see `logged`).
     fn for_log(&self) -> String {
@@ -171,7 +188,7 @@ impl Request {
             Request::Press { key, .. } => format!("pressing a key ({})", logged::length(key)),
             Request::Where { .. } => "where a window is".into(),
             Request::At { .. } => "the control under a point".into(),
-            Request::Open { app } => format!("opening an app ({})", logged::length(app)),
+            Request::Open { app, .. } => format!("opening an app ({})", logged::length(app)),
             Request::Keys { text, .. } => format!("typing {}", logged::length(text)),
             Request::Scroll { down, .. } => {
                 format!("scrolling {}", if *down { "down" } else { "up" })
@@ -426,6 +443,7 @@ impl Link {
             bail!("the VM's agent disconnected");
         }
         let mut socket = self.socket.lock().unwrap_or_else(|e| e.into_inner());
+        socket.set_timeout(request.time_to_answer());
         let answer = socket.send(request).and_then(|_| socket.receive::<Reply>());
         match answer {
             Ok(Reply::Failed { why }) => bail!("{why}"),
@@ -1086,10 +1104,12 @@ pub fn press(window: &ForegroundWindow, vm: &Vm, key: &str) -> Result<()> {
     Ok(())
 }
 
-/// Starts an app inside the VM by its Start-menu name; says which.
-pub fn open(vm: &Vm, app: &str) -> Result<String> {
+/// Opens an app inside the VM by its Start-menu name, or brings forward the window it has there
+/// unless a `new` one is asked for; says which.
+pub fn open(vm: &Vm, app: &str, new: bool) -> Result<String> {
     let Reply::Done { used } = vm.link.ask(&Request::Open {
         app: app.to_string(),
+        new,
     })?
     else {
         bail!("the VM's agent answered something else");
@@ -1353,28 +1373,52 @@ pub fn handle(request: Request) -> Result<Reply> {
                 root: root as i64,
             }
         }
-        Request::Open { app } => {
-            let found = if crate::apps::is_settings(&app) {
-                crate::apps::App::settings(crate::apps::settings_page(&app))
+        Request::Open { app, new } => {
+            let settings = crate::apps::is_settings(&app);
+            let page = settings.then(|| crate::apps::settings_page(&app)).flatten();
+            let found = if settings {
+                crate::apps::App::settings(page)
             } else {
                 crate::apps::find(&app)?
                     .with_context(|| format!("there is no app called \"{app}\" in the VM"))?
             };
-            let before: Vec<isize> = uia::open_windows(64).iter().map(|w| w.hwnd).collect();
+            let open = uia::open_windows(64);
+            let had = crate::agent::open_window_of(&found.name, &open);
+            // Already open: that window is brought forward, as on the host.
+            if let Some(had) = had
+                && !new
+                && page.is_none()
+            {
+                let in_front = act::bring_to_front(had.hwnd);
+                info!(
+                    "\"{}\" is already open; brought to the front: {in_front}",
+                    found.name
+                );
+                return Ok(Reply::Done { used: found.name });
+            }
+            let before: Vec<isize> = open.iter().map(|w| w.hwnd).collect();
             found.start()?;
             // The agent runs in the background, and Windows keeps an app it starts behind the
             // window in front: its new window is brought forward, as on the host.
+            // An app with a single window shows what was asked for in the one it had: Settings
+            // does with a page, others are given the time to open another first.
+            let had = had.map(|w| w.hwnd);
             let since = Instant::now();
-            while since.elapsed() < OPEN_WAIT {
+            let shown = loop {
                 if let Some(new) = crate::agent::new_window_of(&found.name, &before) {
-                    let in_front = act::bring_to_front(new.hwnd);
-                    info!(
-                        "opened \"{}\"; brought to the front: {in_front}",
-                        found.name
-                    );
-                    break;
+                    break Some(new.hwnd);
+                }
+                if since.elapsed() >= OPEN_WAIT || (page.is_some() && had.is_some()) {
+                    break had;
                 }
                 std::thread::sleep(Duration::from_millis(150));
+            };
+            if let Some(window) = shown {
+                let in_front = act::bring_to_front(window);
+                info!(
+                    "opened \"{}\"; brought to the front: {in_front}",
+                    found.name
+                );
             }
             Reply::Done { used: found.name }
         }
@@ -1503,8 +1547,16 @@ mod tests {
             (
                 Request::Open {
                     app: "Notepad".into(),
+                    new: false,
                 },
                 r#"{"ask":"open","app":"Notepad"}"#,
+            ),
+            (
+                Request::Open {
+                    app: "Notepad".into(),
+                    new: true,
+                },
+                r#"{"ask":"open","app":"Notepad","new":true}"#,
             ),
             (
                 Request::Keys {
@@ -1552,6 +1604,7 @@ mod tests {
     fn the_guest_opens_types_clicks_and_drags_live() {
         let Reply::Done { used } = handle(Request::Open {
             app: "Calculator".into(),
+            new: false,
         })
         .unwrap() else {
             panic!("no done")
@@ -1615,7 +1668,8 @@ mod tests {
         let why = |request| format!("{:#}", handle(request).unwrap_err());
         assert!(
             why(Request::Open {
-                app: "no app has this name zqx".into()
+                app: "no app has this name zqx".into(),
+                new: false,
             })
             .contains("no app called")
         );
@@ -1627,6 +1681,20 @@ mod tests {
             })
             .contains("front")
         );
+    }
+
+    #[test]
+    fn opening_an_app_may_take_longer_than_a_question() {
+        let open = Request::Open {
+            app: "Notepad".into(),
+            new: false,
+        };
+        // The Start menu's list, slow the first time, and then the wait for the window.
+        assert!(open.time_to_answer() > OPEN_WAIT + ANSWER_TIMEOUT);
+        assert_eq!(Request::Front.time_to_answer(), ANSWER_TIMEOUT);
+        // A message from a host that does not know `new`.
+        let old: Request = serde_json::from_str(r#"{"ask":"open","app":"Notepad"}"#).unwrap();
+        assert!(matches!(old, Request::Open { new: false, .. }));
     }
 
     #[test]
@@ -1751,7 +1819,10 @@ mod tests {
                 "pressing a key (12 characters)",
             ),
             (
-                Request::Open { app: secret.into() },
+                Request::Open {
+                    app: secret.into(),
+                    new: false,
+                },
                 "opening an app (12 characters)",
             ),
         ] {

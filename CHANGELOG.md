@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- Opening an app that is already open in a VM now brings its window forward instead of failing, and the first app opened in a VM has more time before the connection is given up (#217, closes #129).
 - Locking the PC now drops the request that was running and stops listening for the name; unlocking it listens again (#216, closes #128).
 - A VM that disconnects no longer risks closing another connection of Wayfinder's (#215, closes #127).
 - While it thinks, the hotkey now starts a new request as the name does, Esc drops the request at once even if the model or a window does not answer, and a second Esc reaches the app in front (#214, closes #126).

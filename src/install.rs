@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use log::info;
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -43,8 +43,7 @@ pub fn install() -> Result<PathBuf> {
     let dir = app_dir()?;
     let exe = dir.join("wayfinder.exe");
     if !same_folder(from, &dir) {
-        crate::app::quit_running();
-        wait_until_closed()?;
+        crate::app::quit_and_wait(LET_GO)?;
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
         for name in PROGRAMS {
             let source = from.join(name);
@@ -92,17 +91,6 @@ pub fn uninstall() -> Result<()> {
 
 fn running() -> bool {
     unsafe { FindWindowW(w!("WayfinderTray"), None) }.is_ok_and(|h| !h.is_invalid())
-}
-
-fn wait_until_closed() -> Result<()> {
-    let since = Instant::now();
-    while running() {
-        if since.elapsed() > LET_GO {
-            bail!("Wayfinder did not close within {} s", LET_GO.as_secs());
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    Ok(())
 }
 
 /// Copies a program, trying again while Windows still holds the file of one that just closed.

@@ -95,10 +95,11 @@ pub fn drag(window: &ForegroundWindow, from: &UiElement, to: &UiElement) -> Resu
 }
 
 /// Clicks a spot of the window with the real mouse (a step chosen from a screenshot): the window
-/// is brought to the front first, and nothing may cover the spot. Not inside a VM yet.
+/// is brought to the front first, and nothing may cover the spot. Inside a VM, with the VM's own
+/// mouse.
 pub fn click_at(window: &ForegroundWindow, x: i32, y: i32) -> Result<()> {
-    if window.vm.is_some() {
-        anyhow::bail!("clicking a spot of a screenshot inside a VM is not done yet");
+    if let Some(vm) = &window.vm {
+        return guest::click_at(window, vm, x, y);
     }
     if !act::bring_to_front(window.hwnd) {
         anyhow::bail!("the window did not come to the front to click in it");

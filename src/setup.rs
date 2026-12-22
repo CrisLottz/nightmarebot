@@ -300,7 +300,7 @@ pub fn plan(config: &Config, gpus: &[Gpu]) -> Plan {
     let (screen_model, speech_server, speech_model) =
         best.unwrap_or((&HOLO_Q4, speech[0].0, speech[0].1));
     let set = |p: &Path| (!p.as_os_str().is_empty() && p.exists()).then(|| p.to_path_buf());
-    let local = config.model_choices().into_iter().find(runs_here);
+    let local = config.model_choices().into_iter().find(|m| m.runs_here());
     let have_model = local.as_ref().and_then(|m| set(&m.model));
     let have_mmproj = local.as_ref().and_then(|m| set(&m.mmproj));
     let item = |download: &'static Download, have: Option<PathBuf>, wanted: bool| Item {
@@ -321,17 +321,12 @@ pub fn plan(config: &Config, gpus: &[Gpu]) -> Plan {
     }
 }
 
-/// Whether a model runs in Wayfinder's own `llama-server`, from files on this PC.
-fn runs_here(model: &ModelChoice) -> bool {
-    !model.is_claude()
-}
-
 /// Whether the settings lack something Wayfinder needs to start: the speech server or model,
 /// or, with a local model chosen, its server or files.
 pub fn is_needed(config: &Config) -> bool {
     let missing = |p: &Path| p.as_os_str().is_empty() || !p.exists();
-    let local = config.model_choices().into_iter().find(runs_here);
-    let cloud = config.model_choices().iter().any(|m| !runs_here(m));
+    let local = config.model_choices().into_iter().find(|m| m.runs_here());
+    let cloud = config.model_choices().iter().any(|m| !m.runs_here());
     missing(&config.whisper.server)
         || missing(&config.whisper.model)
         || match local {
@@ -565,7 +560,7 @@ pub fn with_paths(config: &Config, got: &[(Part, PathBuf)]) -> Config {
                 config.llama.mmproj = p;
             }
         } else {
-            let local = config.models.iter().position(runs_here);
+            let local = config.models.iter().position(|m| m.runs_here());
             match (local, model) {
                 // A new model: its own entry, with the projector.
                 (_, Some(m)) if !config.models.iter().any(|e| e.model == m) => {
@@ -707,8 +702,19 @@ mod tests {
         });
         assert!(is_needed(&cloud));
         cloud.whisper.server = here.clone();
-        cloud.whisper.model = here;
+        cloud.whisper.model = here.clone();
         assert!(!is_needed(&cloud));
+        // A model behind an endpoint, even one on this PC: no llama.cpp files are needed.
+        let mut endpoint = Config::default();
+        endpoint.models.push(ModelChoice {
+            name: "Ollama".into(),
+            base_url: "http://localhost:11434/v1".into(),
+            api_model: "qwen3-vl".into(),
+            ..ModelChoice::default()
+        });
+        endpoint.whisper.server = here.clone();
+        endpoint.whisper.model = here;
+        assert!(!is_needed(&endpoint));
     }
 
     #[test]
@@ -751,7 +757,7 @@ mod tests {
         assert_eq!(listed.models.len(), 2);
         assert_eq!(listed.models[1].model, PathBuf::from(r"M\holo.gguf"));
         assert_eq!(listed.models[1].mmproj, PathBuf::from(r"M\mmproj.gguf"));
-        assert!(runs_here(&listed.models[1]));
+        assert!(listed.models[1].runs_here());
         // Run twice, nothing doubles.
         assert_eq!(with_paths(&listed, &got).models.len(), 2);
     }

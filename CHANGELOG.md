@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- "Open Ana's chat", "Abre la carpeta Descargas" or "Open my last email" no longer end as done when only the app has opened (#159, closes #99).
 - "Move to trash", "Sign", "Acepto", "Realizar pedido", "Finalizar tarea" and others like them now wait for your own click, as do buttons with no name and the keys that do the same (Alt+S, Ctrl+F4, Space on a risky button) (#158, closes #95).
 - Buttons, links and list rows with long names can be used: they are looked up by their whole name, and the whole name is checked for words such as "delete" (#157, closes #100).
 - A browser tab that goes to a blocked or private page is no longer read: the title is checked again before and after every look at a window, inside a VM too (#156, closes #94).

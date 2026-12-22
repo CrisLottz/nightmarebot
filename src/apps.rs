@@ -243,6 +243,35 @@ pub fn settings_page(text: &str) -> Option<&'static str> {
         .map(|(_, uri)| *uri)
 }
 
+/// Whether `text` names Settings, or the page of it `settings_page` finds in it, and nothing
+/// more: "configuración de Bluetooth", but not "configuración de mi correo".
+pub fn is_settings_place(text: &str) -> bool {
+    const AROUND: &[&str] = &[
+        "de", "del", "los", "las", "of", "for", "windows", "page", "pagina",
+    ];
+    let page = settings_page(text);
+    let page_words: Vec<&str> = SETTINGS_PAGES
+        .iter()
+        .filter(|(_, uri)| Some(*uri) == page)
+        .flat_map(|(names, _)| names.iter())
+        .flat_map(|name| name.split_whitespace())
+        .collect();
+    plain(text)
+        .split_whitespace()
+        .all(|w| is_settings(w) || AROUND.contains(&w) || page_words.contains(&w))
+}
+
+/// The names of the app `name` is one of the everyday names of ("bloc de notas" → "notepad" too),
+/// or just `name`.
+pub fn names_of(name: &str) -> Vec<String> {
+    let wanted = plain(name);
+    EVERYDAY
+        .iter()
+        .find(|(names, _)| names.iter().any(|n| *n == wanted))
+        .map(|(names, _)| names.iter().map(|n| n.to_string()).collect())
+        .unwrap_or_else(|| vec![wanted])
+}
+
 /// The Start menu's list, kept a few minutes: asking PowerShell for it takes about a second.
 static START_APPS: Mutex<Option<(Instant, Vec<StartApp>)>> = Mutex::new(None);
 const START_APPS_KEPT: Duration = Duration::from_secs(600);

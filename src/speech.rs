@@ -103,7 +103,7 @@ pub fn transcribe(
     body.extend_from_slice(wav);
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let agent: ureq::Agent = crate::servers::local_agent()
         .timeout_global(Some(Duration::from_secs(60)))
         .build()
         .into();

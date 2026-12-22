@@ -56,7 +56,7 @@ Call it by name ("Wayfinder…", or any name you give it) or with a hotkey. By d
 
 - [At a glance](#at-a-glance): what it does, what it does not do yet, and how you talk to it
 - [Getting started](#getting-started) and [Use any model](#use-any-model)
-- **Using it:** [Using it](#using-it) · [Answers in words](#answers-in-words) · [Follow-ups](#follow-ups) · [Preferences](#preferences) · [Music](#music) · [Settings](#settings) · [Do it](#do-it) · [The wake word](#the-wake-word) · [Windows inside a VM](#windows-inside-a-vm) · [Spoken answers](#spoken-answers) · [What it draws](#what-it-draws)
+- **Using it:** [Using it](#using-it) · [Answers in words](#answers-in-words) · [Follow-ups](#follow-ups) · [Preferences](#preferences) · [Music](#music) · [Settings](#settings) · [Do it](#do-it) · [Windows without controls](#windows-without-controls) · [The wake word](#the-wake-word) · [Windows inside a VM](#windows-inside-a-vm) · [Spoken answers](#spoken-answers) · [What it draws](#what-it-draws)
 - **How it works:** [How it finds things](#how-it-finds-things) · [Claude, optional and paid](#claude-optional-and-paid) · [How it learns](#how-it-learns) · [Session log](#session-log) · [What runs](#what-runs) · [How well it points](#how-well-it-points) · [How fast a step is](#how-fast-a-step-is)
 - [Command line](#command-line) · [Roadmap](#roadmap) · [Versions](#versions) · [Development](#development) · [License](#license)
 
@@ -64,7 +64,7 @@ Call it by name ("Wayfinder…", or any name you give it) or with a hotkey. By d
 
 ### What it does
 
-- **Does tasks in a window**, one step at a time: clicks, typing, shortcuts, scrolling, dragging, opening an app from the Start menu and switching to a window you have open. "Abre el bloc de notas y escribe hola", "where is the history?" and "switch to scientific mode" are all done for you. See [Do it](#do-it).
+- **Does tasks in a window**, one step at a time: clicks, typing, shortcuts, scrolling, dragging, opening an app from the Start menu and switching to a window you have open; in a game or a canvas, from a screenshot. "Abre el bloc de notas y escribe hola", "where is the history?" and "switch to scientific mode" are all done for you. See [Do it](#do-it).
 - **Answers about what a window shows**: what an error means, a sum, a summary, a translation. It can also answer about another window you name, or about everything you have open. See [Answers in words](#answers-in-words).
 - **Teaches when you ask** ("explain to me how…", "enséñame…"): a lesson, step by step and across windows. It opens the app the lesson needs, then points at each control, says what to do, and waits for your click before reading the window again and pointing at the next; "show me around" gives a numbered tour of the window. See [What it draws](#what-it-draws).
 - **Plays your music like a phone assistant**: "skip that song", "eskipea esa canción", "pausa la música", "set volume to 30%", "what's playing?" are done at once, in about 20 ms and without the model, in Spotify, YouTube Music or whatever app is playing. See [Music](#music).
@@ -76,7 +76,7 @@ Call it by name ("Wayfinder…", or any name you give it) or with a hotkey. By d
 
 - **Hear you while it works or talks, when you call it.** Say its name, or tap Shift, at any moment: during a task what you say is added to it and it keeps its thread; while it answers, the answer is cut short and it listens. Talking over it without the name does nothing.
 - **Risky steps by itself.** Deleting, paying, closing without saving, confirming: it points and waits for your click, every time. Sending is read back to you and waits for your "sí". From the terminal those tasks stop there.
-- **Tasks in windows without accessible controls**: canvases, games, remote desktops, some old apps. There it can point and answer from a screenshot, but not act yet ([#68](https://github.com/CrisLottz/wayfinder/issues/68)).
+- **Precise clicks in windows without accessible controls**: in canvases, games, remote desktops and some old apps it acts from a screenshot, and a 4B model's spot can miss a small target (see [Windows without controls](#windows-without-controls)).
 - **Anything outside the windows**: no files, commands, web searches or messages of its own; it acts only through what a window offers, like you would. It never presses the Windows key and never types into a password field.
 - **Long tasks**: at most 12 calls to the model (`max_steps`); the steps it plans together in one call (typing 12 × 8 in Calculator) count once. When a click or a key changes the window a lot (a chat, a page or a dialog opens), or brings up a new field before a step that types, the steps planned with it are dropped and the model looks again. With the local 4B model a task of more than a few steps often goes wrong; Claude is much steadier.
 - **Inside a VM**: no opening apps and no dragging; scrolling only with Page Down / Page Up ([#69](https://github.com/CrisLottz/wayfinder/issues/69)).
@@ -168,7 +168,7 @@ Wayfinder is not tied to one model. List as many as you like under `[[models]]` 
 | --- | --- | --- |
 | **Local** | Any vision-language model that llama.cpp can run: a GGUF file and its `mmproj`. Holo3.1-4B, trained to use computers, is the default; a general model, Qwen3.5-4B, pointed as well from the accessibility list ([How well it points](#how-well-it-points)) | Free, on your GPU; nothing leaves your PC |
 | **Claude** | Any Claude model through the Anthropic API: Claude Haiku 5.5 for speed, Claude Sonnet 5.5 or Claude Opus 5.5 for long tasks and crowded windows | Paid per question, with a monthly limit; [private windows](#claude-optional-and-paid) never go to it |
-| **Other providers** | Not yet: OpenAI, Gemini, OpenRouter, Ollama and LM Studio endpoints are planned ([#66](https://github.com/CrisLottz/wayfinder/issues/66)) | |
+| **Any OpenAI-compatible endpoint** | In the cloud: OpenAI, Gemini's OpenAI endpoint, OpenRouter, Groq and the like. On your PC: Ollama, LM Studio, vLLM, a `llama-server` you start yourself ([Other providers](#other-providers)) | Cloud: paid per question, counted toward the same monthly limit when you give its price; private windows never go to it. On your PC (`localhost`): free and private |
 
 ```toml
 [[models]]                        # local: any vision model llama.cpp runs
@@ -179,10 +179,15 @@ mmproj = 'D:\Models\holo-3.1-4b\Holo-3.1-4B.mmproj-q8_0.gguf'
 [[models]]                        # Claude, through the Anthropic API
 name = "Claude Haiku 5.5 (cloud)"
 claude = "claude-haiku-5-5"
+
+[[models]]                        # any OpenAI-compatible endpoint: Ollama here
+name = "Qwen3-VL 8B (Ollama)"
+base_url = "http://localhost:11434/v1"
+api_model = "qwen3-vl:8b"
 ```
 
 - **Why a vision model.** Wayfinder reads a window's controls as text first, but answers in words and the screenshot path send a picture, so a local model is always started with its `mmproj`.
-- **Every answer parses.** Answers are forced into a JSON schema (llama.cpp's grammar, Claude's structured outputs), so even a small general model cannot return something Wayfinder cannot use. How *well* it does the job still depends on the model: `wayfinder-cli bench` measures yours on your own windows.
+- **Every answer parses.** Answers are forced into a JSON schema (llama.cpp's grammar, Claude's structured outputs, `response_format: json_schema` on an endpoint), so even a small general model cannot return something Wayfinder cannot use. An endpoint that does not take a schema is told it in words, and the JSON is read out of what it writes. How *well* it does the job still depends on the model: `wayfinder-cli bench` measures yours on your own windows.
 - **Bigger models.** One that does not fit in the GPU next to Whisper can keep part of its layers in RAM with `extra_args = ["-ngl", "24"]` in its entry: slower, but it runs. See [How fast a step is](#how-fast-a-step-is).
 - **A Claude model Wayfinder does not know** works too: give its price per million tokens with `input_price` and `output_price`, so the monthly limit can count it.
 
@@ -325,6 +330,14 @@ Wayfinder can carry a task out in the window, one step at a time: it reads the w
 
 Controls are used through UI Automation (Invoke, Select, Toggle, Expand, SetValue), so it needs no mouse and works on a window that is not in front. A real click is sent only for a control that offers none of those, and only if nothing covers it.
 
+### Windows without controls
+
+A canvas, a game, a remote desktop or an old app may show fewer than three controls to UI Automation. There each step is chosen from a screenshot of the window instead, one step at a time: the model gives a spot in the picture and says what is there, the ring shows the spot with those words, and a real click is sent there, with the window brought to the front and only if nothing covers the spot. Keys, shortcuts, opening an app and switching windows work as anywhere else.
+
+- **What it says it clicks decides whether it waits.** The words come from the model, not from the app, so more of them count as risky than for a listed control: anything that deletes, recycles, modifies or edits, runs, sends, confirms, finishes or saves ("Delete", "Papelera", "Editar", "Ejecutar", "Enviar", "OK", "Terminar partida", "Guardar"…), in English or Spanish. Those wait for your own click anywhere in the window, since the model's spot is rarely the control's center; a send is read back first. Anything else ("Play", "Siguiente", "Inventory", "Map") is clicked at once, once the step has said what it clicks. A step that does not say what is at its spot is not clicked.
+- **How well it hits.** On a test window of painted boxes, Holo3.1-4B hit 3 of 3 boxes once it was asked for the center of what it clicks. Small targets in a crowded picture are where a 4B model misses; Claude is far more precise.
+- **Not inside a VM yet**, as for dragging ([#69](https://github.com/CrisLottz/wayfinder/issues/69)). A window that comes out black in a capture (some players and protected video) has nothing to choose from: there only keys, opening and switching work.
+
 ```text
 > wayfinder-cli do "calculate 12 times 7" --window Calculator
   1. click button "One"
@@ -360,6 +373,8 @@ When a task finishes, the steps that worked are kept as a lesson, without the wr
 With `enabled = true` under `[wake]` in the settings, say "Wayfinder" and then your request, in one breath or after a pause: "Wayfinder, ¿dónde veo el historial?". What you say after the name goes to the request exactly as if you had pressed the hotkey; "Wayfinder, hazlo…" does the task.
 
 **Only the name is listened for.** While the wake word is on, the microphone stays open (the Windows indicator stays on) and its sound goes to one place: a small network that knows one word. It keeps the last two seconds in memory to score them every 80 ms. Nothing is written, sent or transcribed until it hears the name. The icon's menu turns it off for as long as you like.
+
+**Bluetooth headphones.** A Bluetooth headset can only send its microphone in its hands-free mode, which plays everything in call quality: mono and muffled. While the wake word holds the microphone open, so does your music. **Listen for my name while music plays**, in the icon's menu and the settings, is on by default. Turn it off and Wayfinder lets the microphone go whenever something plays (Windows' media sessions say so), so the headset goes back to stereo; it listens for its name again as soon as nothing plays. Meanwhile the hotkey calls it: the headset takes about a second to switch, so a short tone tells you when to speak. The settings window warns you when the microphone it uses is a hands-free one. A separate microphone (USB, wired, the laptop's) avoids all of this.
 
 **What runs:** openWakeWord's two shared feature models — a melspectrogram and Google's speech embedding, 2.4 MB, downloaded on first use and checked against their SHA-256 — run inside Wayfinder through [tract](https://github.com/sonos/tract), in pure Rust. They feed a network of about 100,000 weights per name. All of it takes about 4 ms of one core every 80 ms.
 
@@ -443,6 +458,27 @@ monthly_limit_usd = 4.5
 - **Private windows never go to Claude.** A window in `private` is answered by the first local model in the list, which loads only then; with no local model, Wayfinder says so and does nothing.
 - **What it costs**: Wayfinder adds up each answer from the token counts the API returns, in `%LOCALAPPDATA%\wayfinder\claude_spend.json`, and stops asking Claude for the month at `monthly_limit_usd`. With Claude Haiku 5.5 (US$0.10 / US$0.50 per million tokens in and out) a question is about US$0.0005: a few dollars a month of daily use. A prepaid balance with auto-reload turned off is the limit that cannot be passed. `wayfinder-cli cloud status` shows the month so far; `wayfinder-cli cloud test` asks one short question.
 - **How**: the official [Anthropic Rust SDK](https://platform.claude.com/docs/en/cli-sdks-libraries/sdks/rust), the same prompts as the local model, and structured outputs for the JSON answer. The schema is the same on every step of a task, so the API compiles it once. Each model is asked not to think in the way it accepts: Claude Haiku 5.5 with thinking off, Claude Sonnet 5.5 with thinking only between tool calls (it refuses "off"), and Claude Opus 5.5, which cannot turn it off, at low effort.
+
+### Other providers
+
+Any model behind an OpenAI-compatible endpoint (`/v1/chat/completions`) is one more entry in the **Model** menu: give its address up to `/v1` and its name there.
+
+```toml
+[[models]]
+name = "My cloud model"
+base_url = "https://openrouter.ai/api/v1"   # or https://api.openai.com/v1, Gemini's, Groq's…
+api_model = "<the provider's name for it>"
+# input_price = …                           # US$ per million tokens, from the provider's page
+# output_price = …
+# vision = false                            # a model that does not read pictures
+# extra_body = { reasoning_effort = "minimal" }  # anything else the provider takes
+```
+
+- **The key** stays in the Windows Credential Manager, one per endpoint: `wayfinder-cli cloud key "My cloud model"`, then paste it (it is not shown). `WAYFINDER_API_KEY` works too. An endpoint on your PC needs none.
+- **Private windows**: an endpoint on another computer is treated like Claude, and never sees them; one on `localhost` answers them too, since nothing leaves your PC.
+- **What it costs**: with `input_price` and `output_price`, each answer is added up from the token counts the endpoint returns and counts toward `[claude] monthly_limit_usd`, the one limit for every paid model. Without them, Wayfinder cannot count what it spends: set your provider's own limit.
+- **What it must do**: read pictures, unless `vision = false`: then answers in words come from the window's text alone, and a window with no controls to read (the screenshot path) gets a clear "this model does not read pictures" instead. A reasoning model should be told not to think, or it can spend its whole answer thinking: with `extra_body`, such as `{ chat_template_kwargs = { enable_thinking = false } }` for llama.cpp and vLLM, or `{ reasoning_effort = "minimal" }` for OpenAI's reasoning models. Wayfinder says so when it happens.
+- **Providers differ**: one that refuses `temperature: 0`, `max_tokens` (OpenAI's reasoning models want `max_completion_tokens`) or `response_format` is asked again without it, and it is not sent again while Wayfinder runs. `wayfinder-cli cloud test --model "My cloud model"` asks one short question; `cloud status` lists each endpoint, its key and its price.
 
 ### Choosing a tier
 
@@ -591,14 +627,14 @@ A task step sends the model the window's controls (2,500 to 4,000 tokens for a b
 - [x] **Hyper-V guests**: a small agent inside the VM, reached over a Hyper-V socket.
 - [x] **Spoken answers**: Windows' voices or Kokoro on your PC, or Microsoft's online voices when you pick one.
 - [x] **Claude, optional**: a quick and a careful tier, a monthly limit, and private windows kept local.
+- [x] **Models from any provider**: OpenAI-compatible endpoints in the cloud or on your PC (Ollama, LM Studio), in the Model menu like Claude.
+- [x] **Do it from a screenshot** in windows without accessible controls: canvases, games, remote desktops, with risky clicks left to you.
 - [x] **A settings window, an installer with its own icon, and release builds** with each version from 0.8.0.
 - [x] **Music by voice**: skip, pause, volume, shuffle and "what's playing?" at once through Windows' media controls, and "play X" straight into the player's search.
 - [x] **A first-run setup** that downloads llama.cpp, whisper.cpp and the models for your graphics card, checks them and sets their paths.
 
 ### Next
 
-- [ ] **Models from any provider**: OpenAI-compatible endpoints such as OpenAI, Gemini, OpenRouter, Ollama and LM Studio, picked in the Model menu like Claude ([#66](https://github.com/CrisLottz/wayfinder/issues/66)).
-- [ ] **Do it from a screenshot** in windows without accessible controls: canvases, games, remote desktops ([#68](https://github.com/CrisLottz/wayfinder/issues/68)).
 - [ ] **Opening apps and dragging inside a VM** ([#69](https://github.com/CrisLottz/wayfinder/issues/69)).
 - [ ] **Online voices streamed**, so they start sooner than the 4 s they take today ([#46](https://github.com/CrisLottz/wayfinder/issues/46)).
 - [ ] **Lesson steps that cost fewer tokens** ([#48](https://github.com/CrisLottz/wayfinder/issues/48)).

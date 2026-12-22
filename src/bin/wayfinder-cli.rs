@@ -16,7 +16,7 @@ use wayfinder::servers::{Server, Servers};
 use wayfinder::teach::{self, Sight};
 use wayfinder::uia::{self, Rect};
 use wayfinder::voice::{self, Assistant, Flags, Mode, Outcome, Phase};
-use wayfinder::{audio, capture, claude, guest, tts, wake};
+use wayfinder::{audio, capture, claude, endpoint, guest, tts, wake};
 
 const USAGE: &str = "\
 wayfinder-cli — Wayfinder from a terminal (the resident app is wayfinder.exe)
@@ -54,9 +54,11 @@ Usage:
   wayfinder-cli vm register             let this PC's VMs reach Wayfinder (once, as administrator)
   wayfinder-cli cloud key               save the Anthropic API key in the Credential Manager: paste
                                         it when asked (it is not shown), or copy it first
-  wayfinder-cli cloud status            the key, the Claude models and what they cost this month
-  wayfinder-cli cloud test              one short question to the Claude model, to check the key
-  wayfinder-cli cloud forget            delete the saved key
+  wayfinder-cli cloud key \"<model>\"   save the key of that model's OpenAI-compatible endpoint
+  wayfinder-cli cloud status            the keys, the cloud models and what they cost this month
+  wayfinder-cli cloud test              one short question to a cloud model (--model picks one),
+                                        to check its key and endpoint
+  wayfinder-cli cloud forget [<model>]  delete the saved key (Anthropic's, or that endpoint's)
 
 Options:
   --delay S        seconds to wait first, so you can bring the window you want to the front (default 3)
@@ -285,6 +287,30 @@ fn run(raw: Vec<String>) -> Result<()> {
         "cloud" => {
             let config = Config::load(&config_path)?;
             match args.positional.first().map(String::as_str) {
+                Some("key") if args.positional.len() > 1 => {
+                    let model = endpoint_model(&config, &args.positional[1])?;
+                    eprint!(
+                        "Paste the API key for {} (it is not shown) and press Enter: ",
+                        endpoint::host(&model.base_url)
+                    );
+                    let key = claude::read_hidden_line()?;
+                    endpoint::store_key(&model.base_url, &key)?;
+                    println!(
+                        "Saved in the Windows Credential Manager as \"{}\" (only your Windows user \
+                         can read it).",
+                        endpoint::credential(&model.base_url)
+                    );
+                    Ok(())
+                }
+                Some("forget") if args.positional.len() > 1 => {
+                    let model = endpoint_model(&config, &args.positional[1])?;
+                    if endpoint::forget_key(&model.base_url) {
+                        println!("The saved key was deleted.");
+                    } else {
+                        println!("There was no saved key.");
+                    }
+                    Ok(())
+                }
                 Some("key") => {
                     let (key, from_clipboard) = match claude::take_key_from_clipboard() {
                         Some(key) => (key, true),
@@ -627,6 +653,27 @@ fn cmd_cloud_status(config: &Config) -> Result<()> {
             None => println!("{} ({}): price unknown, it will not run", m.name, m.claude),
         }
     }
+    for m in config.model_choices().iter().filter(|m| m.is_endpoint()) {
+        let key = if endpoint::stored_key(&m.base_url).is_some() {
+            "key saved"
+        } else if endpoint::is_loopback(&m.base_url) {
+            "on this PC, no key needed"
+        } else {
+            "no key: wayfinder-cli cloud key \"<model>\""
+        };
+        let cost = match m.prices() {
+            Some(p) if !m.is_remote() => format!("free here (prices ignored: US${} in)", p.input),
+            Some(p) => format!("US${} in, US${} out per million tokens", p.input, p.output),
+            None if m.is_remote() => "price not set: not counted toward the limit".to_string(),
+            None => "free, on this PC".to_string(),
+        };
+        println!(
+            "{} ({} at {}): {key}; {cost}",
+            m.name,
+            m.api_model,
+            endpoint::host(&m.base_url)
+        );
+    }
     let spend = claude::Spend::load();
     println!(
         "{}: US${:.5} of US${:.2} ({} answers, {} tokens in, {} out)",
@@ -640,26 +687,46 @@ fn cmd_cloud_status(config: &Config) -> Result<()> {
     Ok(())
 }
 
+/// The `[[models]]` entry with an OpenAI-compatible endpoint whose name contains `name`.
+fn endpoint_model(config: &Config, name: &str) -> Result<config::ModelChoice> {
+    config
+        .model_choices()
+        .into_iter()
+        .filter(|m| m.is_endpoint())
+        .find(|m| m.name.to_lowercase().contains(&name.to_lowercase()))
+        .with_context(|| {
+            format!("no model with an endpoint (base_url) in the settings is called {name:?}")
+        })
+}
+
 /// One short question, to check the key and see what an answer takes.
 fn cmd_cloud_test(config: &Config, name: Option<&str>) -> Result<()> {
     let model = config
         .model_choices()
         .into_iter()
-        .filter(|m| m.is_claude())
+        .filter(|m| m.is_claude() || m.is_endpoint())
         .find(|m| name.is_none_or(|n| m.name.to_lowercase().contains(&n.to_lowercase())))
-        .context("no Claude model in the settings (a [[models]] entry with claude = \"…\")")?;
-    let client = claude::Claude::new(
-        &model.claude,
-        model.prices(),
-        config.claude.monthly_limit_usd,
-    )?;
+        .context(
+            "no cloud model in the settings (a [[models]] entry with claude = \"…\" or base_url)",
+        )?;
+    const SYSTEM: &str = "You check that a connection works. Answer only with the JSON asked for.";
+    const SCHEMA: &str =
+        r#"{"type":"object","properties":{"reply":{"type":"string"}},"required":["reply"]}"#;
+    let question = [
+        serde_json::json!({ "type": "text", "text": "Say hello in Spanish, in five words or fewer." }),
+    ];
     let started = Instant::now();
-    let answer = client.ask(
-        "You check that a connection works. Answer only with the JSON asked for.",
-        &[serde_json::json!({ "type": "text", "text": "Say hello in Spanish, in five words or fewer." })],
-        r#"{"type":"object","properties":{"reply":{"type":"string"}},"required":["reply"]}"#,
-        false,
-    )?;
+    let answer = if model.is_endpoint() {
+        endpoint::Endpoint::new(&model, config.claude.monthly_limit_usd)?
+            .ask(SYSTEM, &question, SCHEMA, 100)?
+    } else {
+        claude::Claude::new(
+            &model.claude,
+            model.prices(),
+            config.claude.monthly_limit_usd,
+        )?
+        .ask(SYSTEM, &question, SCHEMA, false)?
+    };
     println!(
         "{} answered in {} ms: {answer}",
         model.name,

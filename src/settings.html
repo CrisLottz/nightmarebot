@@ -51,6 +51,7 @@ h2 { font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacin
 .row.wide { grid-template-columns: 1fr; gap: 10px; }
 .row label { font-weight: 500; }
 .help { color: var(--dim); font-size: 12.5px; margin-top: 3px; line-height: 1.4; }
+.help.warn { color: var(--accent); }
 .ctl { display: flex; justify-content: flex-end; gap: 8px; align-items: center; min-width: 0; }
 .row.wide .ctl { justify-content: stretch; flex-direction: column; align-items: stretch; }
 input[type=text], input[type=number], select, textarea {
@@ -155,6 +156,7 @@ const T = {
     defaultsHelp: "Vuelve cada ajuste a su valor de fábrica, menos lo que depende de este PC o protege tu privacidad: los programas, los modelos y sus rutas, los nombres a los que responde, las ventanas bloqueadas y privadas, el registro de sesiones y el modelo elegido. Nada se escribe hasta que pulses Guardar.",
     defaultsLoaded: "Predeterminados cargados: revísalos y pulsa Guardar.",
     keyStored: "Guardada en el Administrador de credenciales de Windows.", keyMissing: "No hay ninguna guardada.",
+    handsFree: "Es el micrófono de unos audífonos Bluetooth: mientras está abierto, suenan en calidad de llamada. Para música en estéreo, apaga «Escuchar mi nombre mientras suena música».",
     keyHow: "Se guarda o se cambia con", modelsAdd: "Añadir modelo", unnamed: "Sin nombre", online: "en línea",
     notSaved: "No se guardó", colorDefault: "Predeterminado", loadError: "No se pudieron leer los ajustes", fix: "Arréglalo en config.toml y vuelve a abrir esta ventana.",
     discarded: "Cambios descartados.",
@@ -165,7 +167,7 @@ const T = {
     setupFailed: "No se completó", setupWritten: "Listo: config.toml ya apunta a lo descargado.",
     setupCancelled: "Cancelado. Lo descargado se queda: al volver a empezar, sigue donde se quedó.",
     dl: { "whisper-cpu": "whisper.cpp b5907 (procesador)", "holo-mmproj": "Proyector de visión de Holo3.1-4B" },
-    m: { name: "Nombre", model: "Modelo (GGUF)", mmproj: "Proyector de visión (mmproj)", claude: "Modelo de Claude (en vez de los archivos)", extra_args: "Argumentos extra de llama-server", input_price: "Precio de entrada (US$ por millón)", output_price: "Precio de salida (US$ por millón)" },
+    m: { name: "Nombre", model: "Modelo (GGUF)", mmproj: "Proyector de visión (mmproj)", claude: "Modelo de Claude (en vez de los archivos)", base_url: "Endpoint compatible con OpenAI (en vez de los archivos), hasta /v1", api_model: "Nombre del modelo en el endpoint", vision: "Lee imágenes", extra_args: "Argumentos extra de llama-server", input_price: "Precio de entrada (US$ por millón)", output_price: "Precio de salida (US$ por millón)" },
   },
   en: {
     sub: "Settings", save: "Save", discard: "Discard changes", openConfig: "Open config.toml",
@@ -183,6 +185,7 @@ const T = {
     defaultsHelp: "Sets every setting back to how it comes, except what belongs to this PC or keeps you private: the programs, the models and their paths, the names it answers to, the blocked and private windows, the session log and the chosen model. Nothing is written until you press Save.",
     defaultsLoaded: "Defaults loaded: check them and press Save.",
     keyStored: "Stored in the Windows Credential Manager.", keyMissing: "None is stored.",
+    handsFree: "This is a Bluetooth headset's microphone: while it is open, the headset plays in call quality. For stereo music, turn off \"Listen for my name while music plays\".",
     keyHow: "Store or change it with", modelsAdd: "Add a model", unnamed: "Unnamed", online: "online",
     notSaved: "Not saved", colorDefault: "Default", loadError: "The settings could not be read", fix: "Fix it in config.toml and open this window again.",
     discarded: "Changes discarded.",
@@ -193,7 +196,7 @@ const T = {
     setupFailed: "Not finished", setupWritten: "Done: config.toml now points at what was downloaded.",
     setupCancelled: "Cancelled. What was downloaded stays: start again and it goes on where it stopped.",
     dl: {},
-    m: { name: "Name", model: "Model (GGUF)", mmproj: "Vision projector (mmproj)", claude: "Claude model (instead of the files)", extra_args: "Extra llama-server arguments", input_price: "Input price (US$ per million)", output_price: "Output price (US$ per million)" },
+    m: { name: "Name", model: "Model (GGUF)", mmproj: "Vision projector (mmproj)", claude: "Claude model (instead of the files)", base_url: "OpenAI-compatible endpoint (instead of the files), up to /v1", api_model: "The model's name at the endpoint", vision: "Reads pictures", extra_args: "Extra llama-server arguments", input_price: "Input price (US$ per million)", output_price: "Output price (US$ per million)" },
   },
 };
 
@@ -213,6 +216,7 @@ const SECTIONS = [
   ["voice", [
     ["wake", "pair", { setting: "config.wake.enabled", off: "state.wake_off" }],
     ["config.wake.words", "list"],
+    ["state.wake_media_off", "toggle", { invert: true }],
     ["config.microphone", "mic"],
     ["config.max_listen_seconds", "int", { min: 3, max: 300 }],
     ["config.whisper.vocabulary", "list"],
@@ -296,6 +300,7 @@ const L = {
   "config.idle_unload_minutes": ["Liberar la memoria tras (minutos)", "Sin pedidos durante este tiempo, apaga los modelos locales. 0: siempre cargados.", "Free the memory after (minutes)", "With no request for this long, the local models stop. 0 keeps them loaded."],
   "config.ui_language": ["Idioma si no eliges uno", "Automático: el de Windows.", "Language when none is chosen", "Automatic: Windows' own."],
   "wake": ["Responder a su nombre", "El micrófono queda abierto, pero solo un modelo pequeño lo oye hasta que dices el nombre.", "Answer to its name", "The microphone stays open, but only a small model hears it until you say the name."],
+  "state.wake_media_off": ["Escuchar mi nombre mientras suena música", "Con unos audífonos Bluetooth, el micrófono abierto pone el sonido en calidad de llamada. Apagado, mientras suena música lo suelta (usa el atajo) y vuelve a escuchar cuando para.", "Listen for my name while music plays", "With Bluetooth headphones, an open microphone turns their sound to call quality. When off, it lets the microphone go while music plays (use the hotkey) and listens again when it stops."],
   "config.wake.words": ["Nombres", "«wayfinder» viene incluido; otro necesita su modelo entrenado.", "Names", "\"wayfinder\" is built in; another needs its trained model."],
   "config.microphone": ["Micrófono", "", "Microphone", ""],
   "config.max_listen_seconds": ["Lo más largo que escucha (segundos)", "", "Longest it listens (seconds)", ""],
@@ -552,7 +557,10 @@ function field(path, kind, opts) {
     case "mic": {
       const mics = [""].concat(S.microphones);
       if (value && !mics.includes(value)) mics.push(value);
-      return row(path, select(path, value, mics, set));
+      const r = row(path, select(path, value, mics, set));
+      // A Bluetooth headset's microphone: open, it turns the headset's sound to call quality.
+      if (S.handsFree) r.firstChild.append(el("div", { class: "help warn" }, t.handsFree));
+      return r;
     }
     case "voice": {
       const voices = S.voices.filter((v) => v.lang === opts.lang);
@@ -636,18 +644,26 @@ function models() {
         input.value = m[key] ?? "";
         return el("div", {}, el("label", {}, t.m[key]), input);
       };
+      // Its files, a Claude model or an endpoint: the fields of the other two are hidden.
       const claude = Boolean(m.claude);
+      const endpoint = !claude && Boolean(m.base_url);
+      const files = !claude && !endpoint;
+      const vision = el("div", {}, el("label", {}, t.m.vision),
+        toggle(m.vision !== false, (on) => { m.vision = on; changed(); }));
       box.append(el("div", { class: "card" },
         el("div", { class: "head" }, el("b", {}, m.name || t.unnamed),
           el("button", { class: "small danger", onclick: () => { all.splice(i, 1); changed(); render(); } }, t.remove)),
         text("name", true),
-        claude ? null : text("model", true),
-        claude ? null : text("mmproj", true),
-        text("claude", true),
-        claude ? price("input_price") : null,
-        claude ? price("output_price") : null,
-        claude ? null : el("div", { class: "full" }, el("label", {}, t.m.extra_args),
-          list(m.extra_args || (m.extra_args = []), (v) => { m.extra_args = v; changed(); }, true))));
+        files ? text("model", true) : null,
+        files ? text("mmproj", true) : null,
+        endpoint ? null : text("claude", true),
+        claude ? null : text("base_url", true),
+        endpoint ? text("api_model") : null,
+        endpoint ? vision : null,
+        files ? null : price("input_price"),
+        files ? null : price("output_price"),
+        files ? el("div", { class: "full" }, el("label", {}, t.m.extra_args),
+          list(m.extra_args || (m.extra_args = []), (v) => { m.extra_args = v; changed(); }, true)) : null));
     });
     box.append(el("div", {}, el("button", { onclick: () => {
       all.push({ name: "", model: "", mmproj: "", extra_args: [], claude: "", input_price: null, output_price: null });

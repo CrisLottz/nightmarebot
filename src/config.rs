@@ -215,8 +215,22 @@ pub struct ModelChoice {
     /// answers those).
     pub claude: String,
     /// What the Claude model costs, in US$ per million tokens, when Wayfinder does not know it.
+    /// For an endpoint (below), what it costs: its answers then count toward the monthly limit.
     pub input_price: Option<f64>,
     pub output_price: Option<f64>,
+    /// An OpenAI-compatible endpoint instead of the files above (see `endpoint`): its address up
+    /// to `/v1`, such as `https://openrouter.ai/api/v1` or Ollama's `http://localhost:11434/v1`.
+    pub base_url: String,
+    /// The endpoint's name for the model (`openai/gpt-5-mini`, `qwen3-vl:8b`).
+    pub api_model: String,
+    /// The endpoint's model reads pictures. Without, answers in words come from the controls'
+    /// text alone, and a window with no controls to read cannot be pointed at.
+    pub vision: bool,
+    /// What else the endpoint is sent with every question, as it takes it: a reasoning model's
+    /// thinking turned off (`chat_template_kwargs = { enable_thinking = false }` for llama.cpp
+    /// and vLLM, `reasoning_effort = "minimal"` for OpenAI's reasoning models), or anything else
+    /// the provider documents.
+    pub extra_body: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for ModelChoice {
@@ -229,6 +243,10 @@ impl Default for ModelChoice {
             claude: String::new(),
             input_price: None,
             output_price: None,
+            base_url: String::new(),
+            api_model: String::new(),
+            vision: true,
+            extra_body: serde_json::Map::new(),
         }
     }
 }
@@ -237,6 +255,21 @@ impl ModelChoice {
     /// Whether this choice is a Claude model through the API rather than a local file.
     pub fn is_claude(&self) -> bool {
         !self.claude.trim().is_empty()
+    }
+
+    /// Whether this choice is a model behind an OpenAI-compatible endpoint.
+    pub fn is_endpoint(&self) -> bool {
+        !self.is_claude() && !self.base_url.trim().is_empty()
+    }
+
+    /// Whether this choice runs in Wayfinder's own `llama-server`, from its files.
+    pub fn runs_here(&self) -> bool {
+        !self.is_claude() && !self.is_endpoint()
+    }
+
+    /// Whether its answers leave this PC: Claude, or an endpoint on another computer.
+    pub fn is_remote(&self) -> bool {
+        self.is_claude() || (self.is_endpoint() && !crate::endpoint::is_loopback(&self.base_url))
     }
 
     /// The prices set in the settings, when both are.
@@ -405,10 +438,10 @@ impl Config {
     /// The local model for `chosen`: itself, or, when it is a Claude model, the first local one
     /// in the list (it answers about private windows). `None` when there is no local model.
     pub fn local_model(&self, chosen: &ModelChoice) -> Option<ModelChoice> {
-        if !chosen.is_claude() {
+        if chosen.runs_here() {
             return Some(chosen.clone());
         }
-        self.model_choices().into_iter().find(|m| !m.is_claude())
+        self.model_choices().into_iter().find(|m| m.runs_here())
     }
 
     /// Every path the model servers need for `model`, checked before starting them.
@@ -417,8 +450,8 @@ impl Config {
             ("whisper.server", &self.whisper.server),
             ("whisper.model", &self.whisper.model),
         ];
-        // A Claude model needs no local files of its own.
-        if !model.is_claude() {
+        // A Claude model or an endpoint needs no local files of its own.
+        if model.runs_here() {
             required.extend([
                 ("llama.server", &self.llama.server),
                 ("model", &model.model),
@@ -463,6 +496,10 @@ pub struct State {
     /// "Do what I ask" was turned off in the menu: a command is then only carried out when it
     /// starts with "hazlo" / "do it" or comes by the "do it" hotkey.
     pub obey_off: bool,
+    /// "Listen for my name while music plays" was turned off in the menu: while media plays, the
+    /// microphone is let go (a Bluetooth headset then keeps its stereo sound) and the hotkey
+    /// calls Wayfinder. When nothing plays, the name is listened for as usual.
+    pub wake_media_off: bool,
     /// The language picked in the menu, `es` or `en`, for everything: the menu and captions, what
     /// Whisper listens for, the replies and their voice. Empty until one is picked: the interface
     /// language (`ui_language`, or Windows').

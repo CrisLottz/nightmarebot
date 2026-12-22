@@ -96,7 +96,6 @@ pub struct Strings {
     pub finish_unchecked: &'static str,
     pub about_to: &'static str,
     pub esc_cancels: &'static str,
-    pub open_in_vm: &'static str,
     pub app_not_found: &'static str,
     pub app_not_front: &'static str,
     /// A window a task switched to did not come to the front; `{window}` is its app.
@@ -219,7 +218,6 @@ pub static EN: Strings = Strings {
     finish_unchecked: "Finish without checking the result (faster)",
     about_to: "I'll do it",
     esc_cancels: "Esc cancels",
-    open_in_vm: "I cannot open apps inside a VM yet.",
     app_not_found: "There is no app called “{app}” in the Start menu.",
     app_not_front: "{app} opened but did not come to the front.",
     window_not_front: "The {window} window did not come to the front.",
@@ -339,7 +337,6 @@ pub static ES: Strings = Strings {
     finish_unchecked: "Terminar sin comprobar el resultado (más rápido)",
     about_to: "Lo hago",
     esc_cancels: "Esc cancela",
-    open_in_vm: "Todavía no puedo abrir apps dentro de una VM.",
     app_not_found: "No hay ninguna app llamada «{app}» en el menú Inicio.",
     app_not_front: "{app} se abrió pero no pasó al frente.",
     window_not_front: "La ventana de {window} no pasó al frente.",

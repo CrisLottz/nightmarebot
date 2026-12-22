@@ -12,7 +12,9 @@
 //!   its own VMs (`HV_GUID_CHILDREN`), and only answers them: a guest cannot ask the host for
 //!   anything.
 //! - **The guest only answers**: read the front window, read a window's controls, take a picture
-//!   of a window, use a control, press a key, say where a window is, say what is under a point.
+//!   of a window, use a control, press a key, type keys, scroll, drag one control onto another,
+//!   click a spot, open an app by its Start-menu name, say where a window is, say what is under
+//!   a point.
 //!   It never types into a password field (see `act`); the safety gate stays on the host, which
 //!   sees the user's physical input on the VM's window.
 //! - **Coordinates.** The guest speaks in its own screen pixels; the host maps them onto the part
@@ -61,12 +63,18 @@ pub const SERVICE_NAME: &str = "Wayfinder guest agent";
 /// Where the host lists the services its VMs may connect to (one subkey per service).
 pub const SERVICES_KEY: &str =
     r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Virtualization\GuestCommunicationServices";
-/// Bumped when a message changes in a way the other side would misread.
-pub const PROTOCOL: u32 = 1;
+/// Bumped when a message changes in a way the other side would misread. 2: open, keys, scroll,
+/// drag and click.
+pub const PROTOCOL: u32 = 2;
 /// Pictures are the largest messages; this is far above any of them.
 const MAX_MESSAGE: usize = 32 << 20;
 /// A guest that takes longer than this to answer is gone (paused, saved, shut down).
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the guest waits for an app it opened to show a window, within `ANSWER_TIMEOUT`; the
+/// host then waits for it in front.
+const OPEN_WAIT: Duration = Duration::from_secs(6);
+/// How long the guest lets a window it brought to the front settle before the mouse acts on it.
+const SETTLE_FRONT: Duration = Duration::from_millis(150);
 /// The process of the VM's window on the host.
 pub const VM_WINDOW_PROCESS: &str = "vmconnect.exe";
 
@@ -121,6 +129,20 @@ pub enum Request {
     Where { window: i64 },
     /// The control under a point of the guest's screen.
     At { x: i32, y: i32 },
+    /// Start the app called `app` in the Start menu (`apps::find`).
+    Open { app: String },
+    /// Type `text` on the keyboard into a window, which must be the guest's front window.
+    Keys { window: i64, text: String },
+    /// Scroll a page down or up in a control (`kind`, `name`, `rect`) or the window's main area.
+    Scroll {
+        window: i64,
+        control: Option<(String, String, Rect)>,
+        down: bool,
+    },
+    /// Drag from the center of one rectangle onto the center of another, in a window.
+    Drag { window: i64, from: Rect, to: Rect },
+    /// A real left click at a point of a window.
+    Click { window: i64, x: i32, y: i32 },
 }
 
 /// What the guest answers.
@@ -769,6 +791,17 @@ fn seen(window: GuestWindow, vm: Vm) -> ForegroundWindow {
     }
 }
 
+/// The window in front inside the VM now, whichever it is (over loopback too, unlike `front`):
+/// what an app opened there brought up.
+pub fn front_now(vm: &Vm) -> Result<ForegroundWindow> {
+    let Reply::Front { window, screen } = vm.link.ask(&Request::Front)? else {
+        bail!("the VM's agent answered something else");
+    };
+    let mut vm = vm.clone();
+    vm.map = Mapping::fit(screen, display_area(vm.host, screen));
+    Ok(seen(window, vm))
+}
+
 /// The guest's front window now, through the same VM window (the map is measured again).
 pub fn front_again(vm: &Vm) -> Result<ForegroundWindow> {
     let host = uia::window(vm.host)?;
@@ -847,6 +880,65 @@ pub fn press(window: &ForegroundWindow, vm: &Vm, key: &str) -> Result<()> {
     vm.link.ask(&Request::Press {
         window: window.hwnd as i64,
         key: key.to_string(),
+    })?;
+    Ok(())
+}
+
+/// Starts an app inside the VM by its Start-menu name; says which.
+pub fn open(vm: &Vm, app: &str) -> Result<String> {
+    let Reply::Done { used } = vm.link.ask(&Request::Open {
+        app: app.to_string(),
+    })?
+    else {
+        bail!("the VM's agent answered something else");
+    };
+    Ok(used)
+}
+
+/// Types `text` on the keyboard into a window of the VM, which must be in front there.
+pub fn keys(window: &ForegroundWindow, vm: &Vm, text: &str) -> Result<()> {
+    vm.link.ask(&Request::Keys {
+        window: window.hwnd as i64,
+        text: text.to_string(),
+    })?;
+    Ok(())
+}
+
+/// Scrolls a page in a control of the VM's window, or its main area; says how.
+pub fn scroll(
+    window: &ForegroundWindow,
+    vm: &Vm,
+    element: Option<&UiElement>,
+    down: bool,
+) -> Result<String> {
+    let Reply::Done { used } = vm.link.ask(&Request::Scroll {
+        window: window.hwnd as i64,
+        control: element.map(|e| (e.kind.to_string(), e.name.clone(), vm.map.to_guest(e.rect))),
+        down,
+    })?
+    else {
+        bail!("the VM's agent answered something else");
+    };
+    Ok(used)
+}
+
+/// Drags one control of the VM's window onto another, with the VM's own mouse.
+pub fn drag(window: &ForegroundWindow, vm: &Vm, from: &UiElement, to: &UiElement) -> Result<()> {
+    vm.link.ask(&Request::Drag {
+        window: window.hwnd as i64,
+        from: vm.map.to_guest(from.rect),
+        to: vm.map.to_guest(to.rect),
+    })?;
+    Ok(())
+}
+
+/// Clicks a point of this PC's screen that shows the VM's window, with the VM's own mouse.
+pub fn click_at(window: &ForegroundWindow, vm: &Vm, x: i32, y: i32) -> Result<()> {
+    let (x, y) = vm.map.point_to_guest(x, y);
+    vm.link.ask(&Request::Click {
+        window: window.hwnd as i64,
+        x,
+        y,
     })?;
     Ok(())
 }
@@ -1051,6 +1143,86 @@ pub fn handle(request: Request) -> Result<Reply> {
                 root: root as i64,
             }
         }
+        Request::Open { app } => {
+            let found = if crate::apps::is_settings(&app) {
+                crate::apps::App::settings(crate::apps::settings_page(&app))
+            } else {
+                crate::apps::find(&app)?
+                    .with_context(|| format!("there is no app called \"{app}\" in the VM"))?
+            };
+            let before: Vec<isize> = uia::open_windows(64).iter().map(|w| w.hwnd).collect();
+            found.start()?;
+            // The agent runs in the background, and Windows keeps an app it starts behind the
+            // window in front: its new window is brought forward, as on the host.
+            let since = Instant::now();
+            while since.elapsed() < OPEN_WAIT {
+                if let Some(new) = crate::agent::new_window_of(&found.name, &before) {
+                    let in_front = act::bring_to_front(new.hwnd);
+                    info!(
+                        "opened \"{}\"; brought to the front: {in_front}",
+                        found.name
+                    );
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            Reply::Done { used: found.name }
+        }
+        Request::Keys { window, text } => {
+            if uia::foreground_window().map(|w| w.hwnd).ok() != Some(window as isize) {
+                bail!("bring the window to the front so I can type in it");
+            }
+            act::type_keys(&text)?;
+            Reply::Done {
+                used: "Keys".into(),
+            }
+        }
+        Request::Scroll {
+            window,
+            control,
+            down,
+        } => {
+            let hwnd = window as isize;
+            let control = match control {
+                Some((kind, name, rect)) => Some(act::find(
+                    hwnd,
+                    &UiElement {
+                        id: 0,
+                        name,
+                        kind: uia::kind_name(uia::control_type_id(&kind)),
+                        rect,
+                    },
+                )?),
+                None => None,
+            };
+            Reply::Done {
+                used: act::scroll(hwnd, control.as_ref(), down)?.to_string(),
+            }
+        }
+        Request::Drag { window, from, to } => {
+            let hwnd = window as isize;
+            if !act::bring_to_front(hwnd) {
+                bail!("the window did not come to the front to drag in it");
+            }
+            // A window that just came up (an app being opened) may still be drawing over it.
+            std::thread::sleep(SETTLE_FRONT);
+            act::drag(hwnd, from.center(), to.center())?;
+            Reply::Done {
+                used: "Drag".into(),
+            }
+        }
+        Request::Click { window, x, y } => {
+            let hwnd = window as isize;
+            if !act::bring_to_front(hwnd) {
+                bail!("the window did not come to the front to click in it");
+            }
+            // A window that just came up (an app being opened) may still be drawing over it.
+            std::thread::sleep(SETTLE_FRONT);
+            act::click_at(hwnd, x, y)?;
+            Reply::Done {
+                used: "Click".into(),
+            }
+        }
     })
 }
 
@@ -1103,6 +1275,138 @@ mod tests {
         assert!(matches!(back, Request::Use { window: 42, .. }));
         let reply: Reply = serde_json::from_str(r#"{"reply":"failed","why":"no"}"#).unwrap();
         assert!(matches!(reply, Reply::Failed { .. }));
+    }
+
+    #[test]
+    fn the_new_steps_keep_their_shape() {
+        let shapes = [
+            (
+                Request::Open {
+                    app: "Notepad".into(),
+                },
+                r#"{"ask":"open","app":"Notepad"}"#,
+            ),
+            (
+                Request::Keys {
+                    window: 7,
+                    text: "12*8=".into(),
+                },
+                r#"{"ask":"keys","window":7,"text":"12*8="}"#,
+            ),
+            (
+                Request::Scroll {
+                    window: 7,
+                    control: Some(("list".into(), "Files".into(), rect(0, 0, 10, 10))),
+                    down: true,
+                },
+                r#"{"ask":"scroll","window":7,"control":["list","Files",{"left":0,"top":0,"right":10,"bottom":10}],"down":true}"#,
+            ),
+            (
+                Request::Drag {
+                    window: 7,
+                    from: rect(0, 0, 10, 10),
+                    to: rect(20, 20, 30, 30),
+                },
+                r#"{"ask":"drag","window":7,"from":{"left":0,"top":0,"right":10,"bottom":10},"to":{"left":20,"top":20,"right":30,"bottom":30}}"#,
+            ),
+            (
+                Request::Click {
+                    window: 7,
+                    x: 5,
+                    y: 6,
+                },
+                r#"{"ask":"click","window":7,"x":5,"y":6}"#,
+            ),
+        ];
+        for (request, json) in shapes {
+            assert_eq!(serde_json::to_string(&request).unwrap(), json);
+            let back: Request = serde_json::from_str(json).unwrap();
+            assert_eq!(serde_json::to_string(&back).unwrap(), json);
+        }
+    }
+
+    /// By hand, with a window titled "Spot test" open (boxes that log the clicks they get), and
+    /// Calculator closed: what the guest does for the new steps, on this PC.
+    #[test]
+    #[ignore = "opens Calculator and clicks: run by hand"]
+    fn the_guest_opens_types_clicks_and_drags_live() {
+        let Reply::Done { used } = handle(Request::Open {
+            app: "Calculator".into(),
+        })
+        .unwrap() else {
+            panic!("no done")
+        };
+        println!("opened {used}");
+        let since = Instant::now();
+        let calculator = loop {
+            if let Ok(w) = uia::foreground_window()
+                && w.title.contains("Calculator")
+            {
+                break w;
+            }
+            assert!(
+                since.elapsed() < Duration::from_secs(15),
+                "Calculator did not come up"
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        };
+        std::thread::sleep(Duration::from_millis(800));
+        handle(Request::Keys {
+            window: calculator.hwnd as i64,
+            text: "12*8=".into(),
+        })
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let shown = uia::snapshot(uia::window(calculator.hwnd).unwrap(), 80).unwrap();
+        let display: Vec<&str> = shown
+            .elements
+            .iter()
+            .map(|e| e.name.as_str())
+            .filter(|n| n.contains("96"))
+            .collect();
+        println!("Calculator shows: {display:?}");
+        assert!(!display.is_empty());
+        let spot = uia::find_window("Spot test").unwrap();
+        let r = spot.rect;
+        // The boxes: Blue at (40..220, 80..180), Green at (270..450, 80..180), in the window.
+        handle(Request::Click {
+            window: spot.hwnd as i64,
+            x: r.left + 130,
+            y: r.top + 130,
+        })
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        handle(Request::Drag {
+            window: spot.hwnd as i64,
+            from: rect(r.left + 100, r.top + 100, r.left + 160, r.top + 160),
+            to: rect(r.left + 330, r.top + 100, r.left + 390, r.top + 160),
+        })
+        .unwrap();
+        handle(Request::Scroll {
+            window: spot.hwnd as i64,
+            control: None,
+            down: true,
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn the_guest_refuses_what_it_cannot_do() {
+        let why = |request| format!("{:#}", handle(request).unwrap_err());
+        assert!(
+            why(Request::Open {
+                app: "no app has this name zqx".into()
+            })
+            .contains("no app called")
+        );
+        // Keys only go to the window in front, and no window has handle 1.
+        assert!(
+            why(Request::Keys {
+                window: 1,
+                text: "x".into()
+            })
+            .contains("front")
+        );
     }
 
     #[test]

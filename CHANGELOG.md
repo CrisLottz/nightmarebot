@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- With the wake word on, Wayfinder no longer keeps more and more sound in memory while the room is quiet (about 340 MB per hour), and it knows how noisy the room is now rather than long ago (#198, closes #146).
 - Requests that use the words of Whisper's own prompt, such as "open the calculator", "write a list" or a name from your vocabulary, are no longer thrown away as if nothing had been said (#197, closes #98).
 - A release is published only after its tests pass, a version already published is never replaced, and its notes and README.txt say that Setup downloads the programs and models (#176, closes #121).
 - Loading a settings template leaves alone the blocked and private windows, the spending limit, the models and the paths, and never picks a paid model or an online voice; renaming the chosen model keeps it chosen (#175, closes #120).

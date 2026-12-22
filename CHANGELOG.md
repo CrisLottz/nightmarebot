@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- Adding a line to a long note no longer erases the rest: new text goes at the end, and a field is only replaced when the model was shown everything it holds, inside a VM too (#154, closes #92).
 - Moving the mouse or pressing a key pauses a task every time, not only the first, and a step you interrupt is planned again instead of skipped (#153, closes #91).
 - Enter in a message box is always read back before it sends, also in chats whose name has "search" or "find" in it ("Message #job-search") (#152, closes #90).
 - A message is sent only when the answer is a plain yes ("sí", "ok", "envíalo", "yes, send it"): "Don't send it", "Not sure" or "Yes, but change the date" no longer send it (#151, closes #89).

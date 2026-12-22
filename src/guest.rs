@@ -825,18 +825,25 @@ pub fn snapshot(window: &ForegroundWindow, vm: &Vm, max: usize) -> Result<UiSnap
     let mut seen_window = window.clone();
     seen_window.title = w.title;
     seen_window.rect = vm.map.to_host(w.rect);
+    let elements: Vec<UiElement> = elements
+        .into_iter()
+        .map(|e| UiElement {
+            id: e.id,
+            name: e.name,
+            kind: uia::kind_name(uia::control_type_id(&e.kind)),
+            rect: vm.map.to_host(e.rect),
+        })
+        .collect();
     Ok(UiSnapshot {
         values: Vec::new(),
-        window: seen_window,
-        elements: elements
-            .into_iter()
-            .map(|e| UiElement {
-                id: e.id,
-                name: e.name,
-                kind: uia::kind_name(uia::control_type_id(&e.kind)),
-                rect: vm.map.to_host(e.rect),
-            })
+        // The agent does not say what its text fields hold.
+        unread: elements
+            .iter()
+            .filter(|e| matches!(e.kind, "edit" | "document"))
+            .map(|e| e.id)
             .collect(),
+        window: seen_window,
+        elements,
         total,
         took_ms: u128::from(took_ms),
     })
@@ -874,6 +881,36 @@ pub fn use_element(
         bail!("the VM's agent answered something else");
     };
     Ok(used)
+}
+
+/// Writes `text` at the end of what a field of the VM's window holds, the way a person would: a
+/// click in it, Ctrl+End, and the text typed. A line break goes as Shift+Enter, and only into a
+/// document: in another field Enter may send or submit what is there.
+pub fn add_text(
+    window: &ForegroundWindow,
+    vm: &Vm,
+    element: &UiElement,
+    text: &str,
+) -> Result<String> {
+    let line_break = (element.kind == "document").then_some(act::SOFT_BREAK);
+    if line_break.is_none() && act::has_line_break(text) {
+        return Err(act::one_line(element.kind, &element.name));
+    }
+    let (x, y) = element.rect.center();
+    click_at(window, vm, x, y)?;
+    std::thread::sleep(act::FOCUS_SETTLE);
+    press(window, vm, act::TEXT_END)?;
+    for (i, line) in act::lines(text).enumerate() {
+        if let Some(key) = line_break
+            && i > 0
+        {
+            press(window, vm, key)?;
+        }
+        if !line.is_empty() {
+            keys(window, vm, line)?;
+        }
+    }
+    Ok("Typed at the end, in the VM".into())
 }
 
 pub fn press(window: &ForegroundWindow, vm: &Vm, key: &str) -> Result<()> {

@@ -1,5 +1,6 @@
 //! The tray icon, drawn at runtime so it needs no image file: a ring with a dot, the same mark
-//! the overlay draws on screen. Its colour says what Wayfinder is doing.
+//! the overlay draws on screen. Its colour says what Wayfinder is doing. Windows use the
+//! program's own icon, the logo `build.rs` puts into it.
 
 use anyhow::{Context, Result};
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
@@ -7,8 +8,13 @@ use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
     DeleteObject, GetDC, ReleaseDC,
 };
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
-use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINFO, SM_CXSMICON};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateIconIndirect, HICON, ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, SM_CXICON,
+    SM_CXSMICON,
+};
+use windows::core::PCWSTR;
 
 pub const IDLE: [u8; 4] = [255, 61, 127, 255];
 pub const LISTENING: [u8; 4] = [255, 77, 77, 255];
@@ -19,6 +25,27 @@ pub const DOING: [u8; 4] = [64, 200, 170, 255];
 pub fn small_icon_size() -> u32 {
     let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()) };
     if size > 0 { size as u32 } else { 16 }
+}
+
+/// The program's own icon (id 1, put into it by `build.rs`) at the size Windows uses for a
+/// window (`big`) or for its title bar and taskbar button; `None` in a build without it.
+pub fn program(big: bool) -> Option<HICON> {
+    unsafe {
+        let instance = GetModuleHandleW(None).ok()?;
+        let metric = if big { SM_CXICON } else { SM_CXSMICON };
+        let size = GetSystemMetricsForDpi(metric, GetDpiForSystem());
+        let id = PCWSTR(std::ptr::without_provenance(1)); // MAKEINTRESOURCEW(1)
+        let handle = LoadImageW(
+            Some(instance.into()),
+            id,
+            IMAGE_ICON,
+            size,
+            size,
+            LR_DEFAULTCOLOR,
+        )
+        .ok()?;
+        Some(HICON(handle.0))
+    }
 }
 
 /// The icon's pixels: straight (not premultiplied) RGBA, row by row.

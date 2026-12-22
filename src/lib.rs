@@ -21,6 +21,7 @@ pub mod conversation;
 pub mod glass;
 pub mod guest;
 pub mod icon;
+pub mod install;
 pub mod intent;
 pub mod journal;
 pub mod lessons;

@@ -1,9 +1,12 @@
 //! `wayfinder.exe`: the resident app. No console window; it logs to
 //! `%LOCALAPPDATA%\wayfinder\logs\wayfinder.log`.
 //!
+//! `wayfinder.exe --install` copies it to `%LOCALAPPDATA%\wayfinder\app\`, puts it on the
+//! desktop and in the Start menu, and starts it; `--uninstall` takes those shortcuts away;
 //! `wayfinder.exe --quit` closes the running one, as its menu's Quit does;
 //! `wayfinder.exe --config <path>` uses another settings file;
-//! `wayfinder.exe --settings [section]` opens the settings window.
+//! `wayfinder.exe --settings [section]` opens the settings window. Started again while it runs
+//! (its shortcut clicked), it opens the settings window too.
 
 #![windows_subsystem = "windows"]
 
@@ -44,12 +47,15 @@ fn main() {
             .unwrap_or_else(config::default_path),
         None => config::default_path(),
     };
-    let result = if settings {
+    let result = match args.first().map(String::as_str) {
+        Some("--install") => wayfinder::install::install().map(drop),
+        Some("--uninstall") => wayfinder::install::uninstall(),
         // `--settings [section] [--config <path>]`
-        let section = args.get(1).filter(|a| !a.starts_with("--")).cloned();
-        config_path.and_then(|path| wayfinder::settings_window::run(path, section))
-    } else {
-        config_path.and_then(wayfinder::app::run)
+        Some("--settings") => {
+            let section = args.get(1).filter(|a| !a.starts_with("--")).cloned();
+            config_path.and_then(|path| wayfinder::settings_window::run(path, section))
+        }
+        _ => config_path.and_then(wayfinder::app::run),
     };
     if let Err(e) = result {
         log::error!("{e:#}");

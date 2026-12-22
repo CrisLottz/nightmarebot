@@ -416,9 +416,15 @@ Then:
 
 ```powershell
 cargo build --release
-.\target\release\wayfinder.exe   # the first run writes %APPDATA%\wayfinder\config.toml from the example
-# put the paths to the servers and models in that file (the icon's menu opens it), then press Ctrl+Alt+Space
+.\target\release\wayfinder.exe --install   # the first run writes %APPDATA%\wayfinder\config.toml from the example
+# put the paths to the servers and models in the settings (the icon's menu opens them), then press Ctrl+Alt+Space
 ```
+
+`--install` copies the programs to `%LOCALAPPDATA%\wayfinder\app\`, puts Wayfinder on the desktop and in the Start menu with its logo, and starts it, so from then on it opens with a click.
+- **Updating:** run it again from a newer build. It closes the running Wayfinder, copies over it and starts it again. If "Start with Windows" was on, it now starts the installed copy.
+- **Taskbar:** to keep it there, right-click the shortcut and choose **Pin to taskbar** (on Windows 11, under **Show more options**). Windows lets no program pin itself.
+- **Clicking it while Wayfinder runs** opens the settings window.
+- **Removing it:** `wayfinder.exe --uninstall` takes the shortcuts and the start with Windows away. The programs stay in that folder, and your settings, lessons and journal stay in `%APPDATA%\wayfinder` and `%LOCALAPPDATA%\wayfinder`.
 
 `wayfinder-cli.exe` runs the same pipeline from a terminal, for trying things and measuring:
 

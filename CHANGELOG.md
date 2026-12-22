@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- **Opens with a click.** `wayfinder.exe --install` copies the programs to `%LOCALAPPDATA%\wayfinder\app\`, puts Wayfinder on the desktop and in the Start menu, and starts it, and `--uninstall` takes it away. The programs carry the logo of `docs/brand/` (solid up to 32 px, striped above) and the name Task Manager shows, and the settings window uses the logo too. Started again while it runs, as from a pinned shortcut, Wayfinder opens the settings window instead of a message box (#62, closes #61).
 - A request cut short by the name while it was being thought about is kept for the next one, so "Wayfinder, no, the other window" knows what it corrects; a "no, …" then is about it, not about the answer before it (#59, closes #47).
 - Whisper's Spanish prompt no longer ends with the stop word "Para.", which made a request that began with "Abre…" come out as "Para…"; it now ends with a request that opens something, and tests pin that a request starting with "Para…" is neither a stop nor a no (#58, closes #49).
 - Steps planned ahead are dropped when a click, a key or a drag changed the window a lot, or brought up a new field before a step that types: a message meant for a chat that just opened no longer goes into the search box planned before (#57, closes #44).

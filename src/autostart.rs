@@ -17,6 +17,11 @@ pub fn command() -> Result<String> {
 
 /// Whether Windows starts this very program at sign-in.
 pub fn is_enabled() -> bool {
+    stored().is_some_and(|stored| command().is_ok_and(|c| stored.eq_ignore_ascii_case(&c)))
+}
+
+/// The command Windows runs at sign-in for Wayfinder, whichever copy it starts.
+pub fn stored() -> Option<String> {
     let mut buf = [0u16; 1024];
     let mut bytes = (buf.len() * 2) as u32;
     let found = unsafe {
@@ -31,11 +36,10 @@ pub fn is_enabled() -> bool {
         )
     };
     if found.is_err() {
-        return false;
+        return None;
     }
     let len = (bytes as usize / 2).saturating_sub(1).min(buf.len());
-    let stored = String::from_utf16_lossy(&buf[..len]);
-    command().is_ok_and(|c| stored.eq_ignore_ascii_case(&c))
+    Some(String::from_utf16_lossy(&buf[..len]))
 }
 
 pub fn set(enabled: bool) -> Result<()> {

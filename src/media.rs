@@ -469,10 +469,6 @@ const LOUDER: &[&str] = &[
     "aumenta",
     "aumentale",
     "up",
-    "mas",
-    "more",
-    "alto",
-    "fuerte",
     "higher",
 ];
 const QUIETER: &[&str] = &[
@@ -488,11 +484,14 @@ const QUIETER: &[&str] = &[
     "reduce",
     "reducelo",
     "down",
-    "menos",
-    "less",
-    "bajo",
-    "low",
 ];
+/// How loud it should be: they give the direction when no verb does ("pon la música alta").
+const LOUD: &[&str] = &["alto", "alta", "fuerte"];
+const SOFT: &[&str] = &["bajo", "low"];
+/// "Baja más la música" goes down: these only stress the direction, turn an adjective around
+/// ("menos fuerte") or, with nothing else, give it ("más volumen").
+const MORE: &[&str] = &["mas", "more"];
+const LESS: &[&str] = &["menos", "less"];
 /// "Súbele a Spotify" is its volume; "sube el video a YouTube" is not.
 const VOLUME_OF: &[&str] = &["subele", "bajale", "aumentale"];
 /// "Set volume to 30", "sube el volumen al 50": the number is the level, not a step.
@@ -665,6 +664,21 @@ fn number(words: &[&str]) -> Option<(u32, usize)> {
     })
 }
 
+/// Whether the words ask for more volume (`true`) or less: what "sube", "baja", "up" or "down"
+/// says, else an adjective ("alta", "menos fuerte"), else "más" or "menos" alone.
+fn louder(words: &[&str]) -> Option<bool> {
+    let has = |list: &[&str]| words.iter().any(|w| list.contains(w));
+    if has(LOUDER) || has(QUIETER) {
+        Some(has(LOUDER))
+    } else if has(LOUD) || has(SOFT) {
+        Some(has(LOUD) != has(LESS))
+    } else if has(MORE) || has(LESS) {
+        Some(has(MORE))
+    } else {
+        None
+    }
+}
+
 /// What the words ask for, and whether they may be about something else (see `Request::bare`).
 /// `named`: a player was named, and `toward`: as a place to go to ("vuelve a Spotify").
 fn action(words: &[&str], named: bool, toward: bool) -> Option<(Action, bool)> {
@@ -705,10 +719,23 @@ fn action(words: &[&str], named: bool, toward: bool) -> Option<(Action, bool)> {
     // "Set volume to 30%", "sube el volumen", "baja Spotify", "mute". "Mute me" is a call's
     // microphone, and "sube el video a YouTube" and "baja la lista" are not about loudness.
     let muting = (has(MUTE) || has(UNMUTE)) && !has(&["me"]);
-    let loudness = (has(LOUDER) || has(QUIETER))
-        && (has(&["turn"]) || has(VOLUME_OF) || (what && !toward && !has(LISTS)));
+    let up = louder(words);
+    let loudness =
+        up.is_some() && (has(&["turn"]) || has(VOLUME_OF) || (what && !toward && !has(LISTS)));
     if (has(VOLUME) || muting || (loudness && (what || has(&["turn"]))))
-        && only(&[VOLUME, MUTE, UNMUTE, LOUDER, QUIETER, TO, VOLUME_WITH])
+        && only(&[
+            VOLUME,
+            MUTE,
+            UNMUTE,
+            LOUDER,
+            QUIETER,
+            LOUD,
+            SOFT,
+            MORE,
+            LESS,
+            TO,
+            VOLUME_WITH,
+        ])
     {
         let off = has(&["quita", "quitale", "off", "sin"]);
         let level = if has(UNMUTE) || (has(MUTE) && off) {
@@ -722,17 +749,15 @@ fn action(words: &[&str], named: bool, toward: bool) -> Option<(Action, bool)> {
         } else if let Some((n, at)) = number.filter(|(n, _)| *n <= 100) {
             let n = n as u8;
             let to = at > 0 && TO.contains(&words[at - 1]);
-            match (to, has(LOUDER), has(QUIETER)) {
-                (false, true, false) => Volume::Up(n),
-                (false, false, true) => Volume::Down(n),
-                _ => Volume::Set(n),
+            match up.filter(|_| !to) {
+                Some(true) => Volume::Up(n),
+                Some(false) => Volume::Down(n),
+                None => Volume::Set(n),
             }
-        } else if has(LOUDER) {
+        } else if up? {
             Volume::Up(10)
-        } else if has(QUIETER) {
-            Volume::Down(10)
         } else {
-            return None;
+            Volume::Down(10)
         };
         // "Baja el video" may be a download, unless something plays.
         let clear =
@@ -1707,6 +1732,29 @@ mod tests {
         assert_eq!(v("silencia Spotify"), Some(Action::Volume(Volume::Mute)));
         assert_eq!(v("quita el silencio"), Some(Action::Volume(Volume::Unmute)));
         assert_eq!(v("unmute"), Some(Action::Volume(Volume::Unmute)));
+    }
+
+    #[test]
+    fn more_and_less_do_not_turn_the_volume_around() {
+        for (text, level) in [
+            ("baja más la música", Volume::Down(10)),
+            ("baja más el volumen", Volume::Down(10)),
+            ("bájale más a la música", Volume::Down(10)),
+            ("pon la música más baja", Volume::Down(10)),
+            ("pon la música más bajo", Volume::Down(10)),
+            ("pon la música menos fuerte", Volume::Down(10)),
+            ("turn the volume down more", Volume::Down(10)),
+            ("baja el volumen 20 más", Volume::Down(20)),
+            ("menos volumen", Volume::Down(10)),
+            ("sube más la música", Volume::Up(10)),
+            ("pon la música más alta", Volume::Up(10)),
+            ("pon la música más fuerte", Volume::Up(10)),
+            ("turn it up more", Volume::Up(10)),
+            ("más volumen", Volume::Up(10)),
+            ("more volume", Volume::Up(10)),
+        ] {
+            assert_eq!(act(text), Some(Action::Volume(level)), "{text}");
+        }
     }
 
     #[test]

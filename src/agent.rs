@@ -538,6 +538,9 @@ fn steps_until_the_end(
             }
             Err(why) => return Ok(Ending::Stopped(why)),
         };
+        if window.vm.is_some() && keys_for_a_password(&planned, steps) {
+            return Ok(Ending::Stopped(act::NO_PASSWORDS.into()));
+        }
         let line = planned.line();
         if steps.len() + 1 >= SAME_STEP_LIMIT
             && steps[steps.len() + 1 - SAME_STEP_LIMIT..]
@@ -893,6 +896,18 @@ fn another_way(e: &anyhow::Error) -> Option<String> {
     }
     e.downcast_ref::<act::Refused>()
         .map(|why| format!("Your last step was not done: {why}."))
+}
+
+/// Whether keys would go to a password field, by the name of the field the task last used. For a
+/// VM only: here, and in a VM with an agent of this version, the field itself is asked
+/// (`act::type_keys`).
+fn keys_for_a_password(planned: &Planned, steps: &[DoneStep]) -> bool {
+    matches!(planned, Planned::Keys { .. })
+        && steps
+            .iter()
+            .rev()
+            .find(|s| matches!(s.action.as_str(), "click" | "type" | "add"))
+            .is_some_and(|s| act::names_a_password(s.kind, &s.name))
 }
 
 /// Whether a step's action writes in the field it names.
@@ -2747,6 +2762,32 @@ mod tests {
         assert!(another_way(&refused).is_some_and(|n| n.contains("in one line")));
         let other = anyhow::anyhow!("the window has to be in front to type into it");
         assert_eq!(another_way(&other), None);
+    }
+
+    #[test]
+    fn keys_after_a_password_field_are_not_typed_in_a_vm() {
+        let list = [
+            element(1, "edit", "Password"),
+            element(2, "edit", "User name"),
+        ];
+        let step = |action: &str, name: Option<&str>, text: &str| Step {
+            point: None,
+            action: action.into(),
+            name: name.map(str::to_string),
+            text: text.into(),
+            reply: "r".into(),
+        };
+        let done = |s: Step| plan(&s, &list, &[]).unwrap().into_done(false);
+        let keys = plan(&step("keys", None, "hunter2"), &list, &[]).unwrap();
+        // Ctrl+A in between does not change the field.
+        let mut steps = vec![
+            done(step("click", Some("Password"), "")),
+            done(step("press", None, "ctrl+a")),
+        ];
+        assert!(keys_for_a_password(&keys, &steps));
+        steps.push(done(step("click", Some("User name"), "")));
+        assert!(!keys_for_a_password(&keys, &steps));
+        assert!(!keys_for_a_password(&keys, &[]));
     }
 
     #[test]

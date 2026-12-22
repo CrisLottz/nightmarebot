@@ -333,9 +333,14 @@ pub fn activate(window: isize, control: &IUIAutomationElement) -> Result<Used> {
 }
 
 /// Puts `text` into an edit control, replacing what is there.
-pub fn set_text(window: isize, control: &IUIAutomationElement, text: &str) -> Result<Used> {
+pub fn set_text(
+    window: isize,
+    control: &IUIAutomationElement,
+    element: &UiElement,
+    text: &str,
+) -> Result<Used> {
     if is_password(control) {
-        bail!("that is a password field; Wayfinder never types into one");
+        bail!(NO_PASSWORDS);
     }
     let web = framework(control) == WEB;
     // In a web page or a web-view app the page's own editor never hears of a text put in
@@ -348,10 +353,11 @@ pub fn set_text(window: isize, control: &IUIAutomationElement, text: &str) -> Re
         return Ok(Used::SetValue);
     }
     // No Value pattern, or a web page: focus the control and type, after selecting what is there.
+    let line_break = typed_line_break(control, element, text)?;
     focus_to_type(window, control, web)?;
     send(&[key(VIRTUAL_KEY(0x11), false), key(VIRTUAL_KEY(0x41), false)])?; // Ctrl+A
     send(&[key(VIRTUAL_KEY(0x41), true), key(VIRTUAL_KEY(0x11), true)])?;
-    type_text(text)?;
+    type_lines(text, line_break)?;
     Ok(Used::Typed)
 }
 
@@ -363,10 +369,9 @@ pub fn add_text(
     text: &str,
 ) -> Result<Used> {
     if is_password(control) {
-        bail!("that is a password field; Wayfinder never types into one");
+        bail!(NO_PASSWORDS);
     }
-    let framework = framework(control);
-    let web = framework == WEB;
+    let web = framework(control) == WEB;
     // Windows' own text boxes and rich text boxes (Notepad's too) take it as a message: no keys,
     // no formatting lost, and Ctrl+Z takes it back.
     let own = unsafe { control.CurrentNativeWindowHandle() }.unwrap_or_default();
@@ -383,24 +388,15 @@ pub fn add_text(
     {
         return Ok(Used::SetValue);
     }
-    let multiline = unsafe { control.CurrentAriaProperties() }
-        .is_ok_and(|p| String::from_utf16_lossy(&p).contains("multiline=true"));
-    let line_break = line_break(&framework, element.kind, multiline);
-    if line_break.is_none() && has_line_break(text) {
-        return Err(one_line(element.kind, &element.name));
-    }
+    let line_break = typed_line_break(control, element, text)?;
     focus_to_type(window, control, web)?;
     press_named(TEXT_END)?;
-    for (i, line) in lines(text).enumerate() {
-        if let Some(name) = line_break
-            && i > 0
-        {
-            press_named(name)?;
-        }
-        type_text(line)?;
-    }
+    type_lines(text, line_break)?;
     Ok(Used::Typed)
 }
+
+/// Why nothing is typed into a password field.
+pub const NO_PASSWORDS: &str = "that is a password field; Wayfinder never types into one";
 
 /// What UI Automation calls the framework of web pages and web-view apps.
 const WEB: &str = "Chrome";
@@ -419,6 +415,36 @@ fn line_break(framework: &str, kind: &str, multiline: bool) -> Option<&'static s
         kind == "document"
     };
     takes_lines.then_some(SOFT_BREAK)
+}
+
+/// `line_break` for the control `text` is about to be typed into; an error when the text needs
+/// one and the control takes none.
+fn typed_line_break(
+    control: &IUIAutomationElement,
+    element: &UiElement,
+    text: &str,
+) -> Result<Option<&'static str>> {
+    let multiline = unsafe { control.CurrentAriaProperties() }
+        .is_ok_and(|p| String::from_utf16_lossy(&p).contains("multiline=true"));
+    let line_break = line_break(&framework(control), element.kind, multiline);
+    if line_break.is_none() && has_line_break(text) {
+        return Err(one_line(element.kind, &element.name));
+    }
+    Ok(line_break)
+}
+
+/// Types a text into the field that has the keyboard, with `line_break` between its lines: a new
+/// line typed as a character would be Enter, which sends the first line alone in a chat.
+fn type_lines(text: &str, line_break: Option<&str>) -> Result<()> {
+    for (i, line) in lines(text).enumerate() {
+        if let Some(name) = line_break
+            && i > 0
+        {
+            press_named(name)?;
+        }
+        type_text(line)?;
+    }
+    Ok(())
 }
 
 pub fn has_line_break(text: &str) -> bool {
@@ -780,9 +806,47 @@ fn key(vk: VIRTUAL_KEY, up: bool) -> INPUT {
     }
 }
 
-/// Types text on the keyboard as a person would, into the window in front.
+/// Types text on the keyboard as a person would, into whatever has the keyboard focus, with the
+/// guards `set_text` has for a field it is given.
 pub fn type_keys(text: &str) -> Result<()> {
+    let focus = crate::uia::focus_is_password().or_else(|| {
+        // Between one window and the next Windows names no focus for a moment.
+        std::thread::sleep(FOCUS_SETTLE);
+        crate::uia::focus_is_password()
+    });
+    may_type_keys(focus, text)?;
     type_text(text)
+}
+
+/// Whether `text` may be typed where the keyboard focus is; `focus` says whether that is a
+/// password field, when Windows can tell.
+fn may_type_keys(focus: Option<bool>, text: &str) -> Result<()> {
+    if has_line_break(text) {
+        bail!(Refused(
+            "a new line in keys is Enter, which can send: press it as its own step".into()
+        ));
+    }
+    match focus {
+        Some(false) => Ok(()),
+        Some(true) => bail!(NO_PASSWORDS),
+        None => bail!(Refused(
+            "Windows does not say which control has the keyboard: click the field first".into()
+        )),
+    }
+}
+
+/// Whether a text field is named as one for a password: for a VM, whose agent may be of a
+/// version that does not look at the field the keyboard is in.
+pub fn names_a_password(kind: &str, name: &str) -> bool {
+    let name = crate::apps::plain(name);
+    let words: Vec<&str> = name.split_whitespace().collect();
+    matches!(kind, "edit" | "document")
+        && words.iter().enumerate().any(|(i, w)| match *w {
+            "password" | "passcode" | "passphrase" | "contraseña" | "pin" => true,
+            // Not "palabra clave", a keyword.
+            "clave" => i == 0 || !matches!(words[i - 1], "palabra" | "palabras"),
+            _ => false,
+        })
 }
 
 /// Types text as Unicode characters, whatever the keyboard layout.
@@ -875,6 +939,36 @@ mod tests {
         for window in [note, locked, subject, full] {
             let _ = unsafe { DestroyWindow(window) };
         }
+    }
+
+    #[test]
+    fn keys_are_never_typed_into_a_password_field() {
+        assert!(may_type_keys(Some(false), "12*8=").is_ok());
+        let why = |focus, text| may_type_keys(focus, text).unwrap_err();
+        assert_eq!(why(Some(true), "hunter2").to_string(), NO_PASSWORDS);
+        // Told to the model, which can go another way: nothing was typed.
+        assert!(why(None, "hello").downcast_ref::<Refused>().is_some());
+        assert!(
+            why(Some(false), "hello\nthere")
+                .downcast_ref::<Refused>()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_password_field_is_known_by_its_name() {
+        for name in [
+            "Password",
+            "Contraseña:",
+            "Enter your PIN",
+            "Clave de acceso",
+        ] {
+            assert!(names_a_password("edit", name), "{name}");
+        }
+        for name in ["Palabras clave", "Pinned note", "User name", ""] {
+            assert!(!names_a_password("edit", name), "{name}");
+        }
+        assert!(!names_a_password("button", "Show password"));
     }
 
     #[test]

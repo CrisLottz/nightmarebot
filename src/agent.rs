@@ -38,7 +38,7 @@ use crate::overlay::{Mark, Overlay, Status};
 use crate::screen;
 use crate::strings::Strings;
 use crate::teach::{MAX_ELEMENTS, MIN_ELEMENTS};
-use crate::uia::{ForegroundWindow, Rect, UiElement};
+use crate::uia::{ForegroundWindow, Rect, UiElement, UiSnapshot};
 use crate::voice::Flags;
 
 /// A pause longer than this ends the run.
@@ -224,6 +224,8 @@ fn steps_until_the_end(
     let mut may_change_view = false;
     // What the task last typed: the message a send sends.
     let mut last_typed: Option<String> = None;
+    // The texts in the window when the model last saw it, by the kind and name of their field.
+    let mut seen: Vec<SeenText> = Vec::new();
     // The field the step just before typed into: Enter after typing into a search box searches.
     let mut typed_into: Option<UiElement> = None;
     let mut notes = task.notes.clone();
@@ -398,6 +400,7 @@ fn steps_until_the_end(
             None if calls == most_calls => break,
             None => {
                 calls += 1;
+                seen = texts(&snapshot);
                 let mut said = notes.clone();
                 said.extend(retry_note.take());
                 let (step, then) = match &picture {
@@ -436,12 +439,12 @@ fn steps_until_the_end(
                             let typed = planned[..at]
                                 .iter()
                                 .rev()
-                                .find(|s| s.action == "type" || s.action == "keys");
+                                .find(|s| matches!(s.action.as_str(), "type" | "add" | "keys"));
                             let enter = planned[at].action == "press";
                             // Enter after typing a search is not a send (see `risky`).
                             let search = enter
                                 && typed.is_some_and(|t| {
-                                    t.action == "type"
+                                    t.action != "keys"
                                         && snapshot.elements.iter().any(|e| {
                                             t.name.as_deref() == Some(e.name.as_str())
                                                 && is_search_field(e.kind, &e.name)
@@ -484,7 +487,12 @@ fn steps_until_the_end(
                 }
                 return Ok(ending);
             }
-            other => other,
+            // Typing over a text the model has not seen would lose it.
+            Ok(p) => match loses_text(&p, &snapshot, &seen) {
+                Some(why) => Err(why),
+                None => Ok(p),
+            },
+            Err(why) => Err(why),
         };
         // The request is still on screen: nothing is done before that moment is over.
         if let Some(at) = task.not_before
@@ -739,14 +747,14 @@ fn steps_until_the_end(
                     Err(why) => return Ok(Ending::Stopped(why)),
                 }
             } else if let Err(e) = carry_out(&planned, &window) {
-                // The window changed between reading it and using it: read it again.
-                if e.downcast_ref::<crate::act::Gone>().is_some() && misses < MISS_LIMIT {
+                // The window changed between reading it and using it, or the step cannot be
+                // done that way: read it again and ask the model for another.
+                if misses < MISS_LIMIT
+                    && let Some(note) = another_way(&e)
+                {
                     misses += 1;
                     info!("{e:#}: reading the window again");
-                    retry_note = Some(format!(
-                        "{e:#} when it was used: the window was still changing. It has been \
-                         read again; choose from the list as it is now."
-                    ));
+                    retry_note = Some(note);
                     queue.clear();
                     std::thread::sleep(GONE_SETTLE);
                     continue;
@@ -758,13 +766,18 @@ fn steps_until_the_end(
         typed_into = match &planned {
             Planned::Use {
                 action, element, ..
-            } if action == "type" => Some(element.clone()),
+            } if writes(action) => Some(element.clone()),
             _ => None,
         };
         match &planned {
             Planned::Use { action, text, .. } if action == "type" => {
                 last_typed = Some(text.clone())
             }
+            Planned::Use {
+                action,
+                element,
+                text,
+            } if action == "add" => last_typed = Some(with_added(&snapshot, element.id, text)),
             Planned::Keys { text } => last_typed = Some(text.clone()),
             _ => {}
         }
@@ -869,6 +882,82 @@ fn watch_again(flags: &Flags, gate: &dyn Gate) {
     flags.paused.store(false, Ordering::Relaxed);
 }
 
+/// What the model is told when a step failed and another one may do instead: the control went
+/// away while the window was changing, or cannot be used that way. `None`: the task ends there.
+fn another_way(e: &anyhow::Error) -> Option<String> {
+    if e.downcast_ref::<act::Gone>().is_some() {
+        return Some(format!(
+            "{e:#} when it was used: the window was still changing. It has been read again; \
+             choose from the list as it is now."
+        ));
+    }
+    e.downcast_ref::<act::Refused>()
+        .map(|why| format!("Your last step was not done: {why}."))
+}
+
+/// Whether a step's action writes in the field it names.
+fn writes(action: &str) -> bool {
+    matches!(action, "type" | "add")
+}
+
+/// The kind and name of a text field, and the text in it.
+type SeenText = (&'static str, String, String);
+
+/// The texts in a window's fields.
+fn texts(snapshot: &UiSnapshot) -> Vec<SeenText> {
+    snapshot
+        .values
+        .iter()
+        .filter_map(|(id, text)| {
+            let e = snapshot.element(*id)?;
+            Some((e.kind, e.name.clone(), text.clone()))
+        })
+        .collect()
+}
+
+/// Why a step would lose text the model has not seen, if it would: "type" replaces all that a
+/// field holds, so that has to be what the model was shown (`seen`), whole. A field may hold
+/// more than fits in the prompt, may not say what it holds (inside a VM), or may have been
+/// filled since the step was planned (a note opened by the step before). An old search is no
+/// loss.
+fn loses_text(planned: &Planned, snapshot: &UiSnapshot, seen: &[SeenText]) -> Option<String> {
+    let Planned::Use {
+        action, element, ..
+    } = planned
+    else {
+        return None;
+    };
+    if action != "type"
+        || !matches!(element.kind, "edit" | "document")
+        || is_search_field(element.kind, &element.name)
+    {
+        return None;
+    }
+    let field = format!("{} \"{}\"", element.kind, element.name);
+    if !crate::brain::sees_whole_text(snapshot, element.id) {
+        return Some(format!(
+            "you do not see all that {field} holds, and \"type\" would lose it: use \"add\" to \
+             write at its end or, only if the task asks to replace all of it, click it, press \
+             ctrl+a and type with \"keys\""
+        ));
+    }
+    let now = snapshot.values.iter().find(|(id, _)| *id == element.id)?;
+    let shown = seen
+        .iter()
+        .any(|(kind, name, text)| *kind == element.kind && *name == element.name && *text == now.1);
+    (!shown).then(|| format!("{field} holds a text that was not there when this was planned"))
+}
+
+/// What a field holds once `text` is added at its end, as far as it is known: what a send that
+/// follows sends.
+fn with_added(snapshot: &UiSnapshot, id: usize, text: &str) -> String {
+    if snapshot.unread.contains(&id) {
+        return format!("… {text}");
+    }
+    let before = snapshot.values.iter().find(|(v, _)| *v == id);
+    format!("{}{text}", before.map_or("", |(_, t)| t.as_str()))
+}
+
 /// A step checked against the list, ready to be done.
 #[derive(Debug, Clone, PartialEq)]
 enum Planned {
@@ -953,6 +1042,16 @@ impl Planned {
                 text,
             } if action == "type" => {
                 format!("type \"{text}\" into {} \"{}\"", element.kind, element.name)
+            }
+            Planned::Use {
+                action,
+                element,
+                text,
+            } if action == "add" => {
+                format!(
+                    "add \"{text}\" at the end of {} \"{}\"",
+                    element.kind, element.name
+                )
             }
             Planned::Use { element, .. } => format!("click {} \"{}\"", element.kind, element.name),
             Planned::Press { key, .. } => format!("press {key}"),
@@ -1066,14 +1165,14 @@ fn plan(
                 step.text.trim().to_string()
             },
         ))),
-        "click" | "type" => {
+        "click" | "type" | "add" => {
             // Several elements may share a name: the first interactive one, else the first.
             let element = step
                 .name
                 .as_deref()
                 .and_then(|name| named(elements, name))
                 .ok_or_else(|| format!("the model chose an element that is not there: {step:?}"))?;
-            if step.action == "type" && step.text.is_empty() {
+            if writes(&step.action) && step.text.is_empty() {
                 return Err("the model wanted to type nothing".into());
             }
             // A scroll bar's own buttons: scrolled through its list instead, which works where
@@ -1298,7 +1397,7 @@ fn stale_plan(before: &[(&'static str, String)], now: &[UiElement], next: &Step)
     if changed > VIEW_CHANGED {
         return Some(format!("{:.0} % of the window changed", changed * 100.0));
     }
-    if matches!(next.action.as_str(), "type" | "keys") {
+    if matches!(next.action.as_str(), "type" | "add" | "keys") {
         let had: HashSet<(&str, &str)> = before.iter().map(|(k, n)| (*k, n.as_str())).collect();
         if now
             .iter()
@@ -1318,7 +1417,7 @@ fn stale_plan(before: &[(&'static str, String)], now: &[UiElement], next: &Step)
 /// A chat's message box is named after who reads it, and that can be anything: "Message
 /// #job-search" is no search, nor is "Type to group Find Friends". Enter there sends, so only
 /// whole words count, and never in a name that says a message goes in the field.
-fn is_search_field(kind: &str, name: &str) -> bool {
+pub(crate) fn is_search_field(kind: &str, name: &str) -> bool {
     const SEARCH: &[&str] = &[
         "search", "busca", "buscar", "buscador", "busqueda", "find", "filter", "filtra", "filtrar",
         "filtro",
@@ -1391,7 +1490,7 @@ const TITLE_BAR: &[&str] = &[
 ];
 
 /// Leaves the window's title-bar controls out of a lesson's list.
-fn without_title_bar(snapshot: &mut crate::uia::UiSnapshot) {
+fn without_title_bar(snapshot: &mut UiSnapshot) {
     let top = snapshot.window.rect.top;
     let before = snapshot.elements.len();
     snapshot.elements.retain(|e| !is_title_bar_control(e, top));
@@ -2049,8 +2148,11 @@ fn carry_out(planned: &Planned, window: &ForegroundWindow) -> Result<()> {
             element,
             text,
         } => {
-            let text = (action == "type").then_some(text.as_str());
-            let used = screen::use_element(window, element, text)?;
+            let used = match action.as_str() {
+                "add" => screen::add_text(window, element, text)?,
+                "type" => screen::use_element(window, element, Some(text))?,
+                _ => screen::use_element(window, element, None)?,
+            };
             info!("{used} on {} \"{}\"", element.kind, element.name);
         }
         Planned::Press { key, shortcut } => screen::press(window, key, shortcut)?,
@@ -2103,6 +2205,7 @@ pub fn useful_path(steps: &[DoneStep]) -> Vec<String> {
             "switch" => format!("switch to the {} window", s.name),
             "scroll" => format!("scroll {}", s.name),
             "type" => format!("type into {} \"{}\"", s.kind, s.name),
+            "add" => format!("add at the end of {} \"{}\"", s.kind, s.name),
             _ => format!("click {} \"{}\"", s.kind, s.name),
         })
         .collect()
@@ -2639,9 +2742,89 @@ mod tests {
             "button \"Play\" is no longer there".into(),
         ))
         .context("clicking");
-        assert!(gone.downcast_ref::<crate::act::Gone>().is_some());
+        assert!(another_way(&gone).is_some_and(|n| n.contains("read again")));
+        let refused = crate::act::one_line("edit", "Subject");
+        assert!(another_way(&refused).is_some_and(|n| n.contains("in one line")));
         let other = anyhow::anyhow!("the window has to be in front to type into it");
-        assert!(other.downcast_ref::<crate::act::Gone>().is_none());
+        assert_eq!(another_way(&other), None);
+    }
+
+    #[test]
+    fn a_text_the_model_has_not_seen_is_never_typed_over() {
+        let mut snapshot = UiSnapshot {
+            window: window("Notes", "notes.exe"),
+            elements: vec![
+                element(1, "document", "Note"),
+                element(2, "edit", "Search"),
+                element(3, "edit", "Subject"),
+                element(4, "combobox", "Font"),
+            ],
+            values: vec![(1, "- eggs".into()), (2, "bread".into())],
+            unread: Vec::new(),
+            total: 4,
+            took_ms: 0,
+        };
+        let seen = texts(&snapshot);
+        let use_on = |action: &str, name: &str| {
+            let step = Step {
+                point: None,
+                action: action.into(),
+                name: Some(name.into()),
+                text: "- eggs\n- milk".into(),
+                reply: "r".into(),
+            };
+            plan(&step, &snapshot.elements.clone(), &[]).unwrap()
+        };
+        let (note, search, subject, font) = (
+            use_on("type", "Note"),
+            use_on("type", "Search"),
+            use_on("type", "Subject"),
+            use_on("type", "Font"),
+        );
+        let add = use_on("add", "Note");
+        assert_eq!(
+            add.line(),
+            "add \"- eggs\n- milk\" at the end of document \"Note\""
+        );
+        // Seen whole, or known to be empty.
+        for p in [&note, &search, &subject, &font, &add] {
+            assert_eq!(loses_text(p, &snapshot, &seen), None);
+        }
+        // Another note was opened after the step was planned.
+        snapshot.values[0].1 = "Dear Ana,".into();
+        assert!(loses_text(&note, &snapshot, &seen).is_some());
+        assert_eq!(loses_text(&add, &snapshot, &seen), None);
+        // Too long to be shown whole.
+        snapshot.values[0].1 = "x".repeat(5000);
+        let seen = texts(&snapshot);
+        let why = loses_text(&note, &snapshot, &seen).unwrap();
+        assert!(why.contains("\"add\""), "{why}");
+        // Inside a VM no text is known: only an old search may go.
+        snapshot.values.clear();
+        snapshot.unread = vec![1, 2, 3];
+        assert!(loses_text(&note, &snapshot, &[]).is_some());
+        assert!(loses_text(&subject, &snapshot, &[]).is_some());
+        for p in [&search, &font, &add] {
+            assert_eq!(loses_text(p, &snapshot, &[]), None);
+        }
+    }
+
+    #[test]
+    fn a_send_after_adding_reads_back_the_whole_message() {
+        let mut snapshot = UiSnapshot {
+            window: window("Chat", "chat.exe"),
+            elements: vec![element(1, "edit", "Type a message")],
+            values: vec![(1, "On my way".into())],
+            unread: Vec::new(),
+            total: 1,
+            took_ms: 0,
+        };
+        assert_eq!(with_added(&snapshot, 1, ", wait"), "On my way, wait");
+        snapshot.values.clear();
+        assert_eq!(with_added(&snapshot, 1, "Hello"), "Hello");
+        // In a VM a draft may be there: what is said must not pass for all of it.
+        snapshot.unread.push(1);
+        assert_eq!(with_added(&snapshot, 1, "Hello"), "… Hello");
     }
 
     #[test]

@@ -42,6 +42,19 @@ pub fn use_element(
     Ok(format!("{used:?}"))
 }
 
+/// Writes `text` at the end of what a text field holds, leaving the rest as it is; says how, for
+/// the log.
+pub fn add_text(window: &ForegroundWindow, element: &UiElement, text: &str) -> Result<String> {
+    if let Some(vm) = &window.vm {
+        return guest::add_text(window, vm, element, text);
+    }
+    let control = act::find(window.hwnd, element)?;
+    Ok(format!(
+        "{:?}",
+        act::add_text(window.hwnd, &control, element, text)?
+    ))
+}
+
 /// Presses a key in the window, which must be in front.
 pub fn press(window: &ForegroundWindow, key: &str, shortcut: &act::Shortcut) -> Result<()> {
     if let Some(vm) = &window.vm {

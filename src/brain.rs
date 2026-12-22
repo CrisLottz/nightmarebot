@@ -58,6 +58,8 @@ const WORDS_TEXT_CHARS: usize = 8000;
 const WORDS_ONE_TEXT_CHARS: usize = 1500;
 /// How much text of text boxes and documents goes into a step's prompt.
 const VALUES_CHARS: usize = 4000;
+/// The least of a text worth showing when it does not fit whole.
+const VALUES_LEAST: usize = 100;
 
 /// Said at the end of each request, where a small model weighs it most. Without it, a 4B model
 /// answers "nothing fits" when the option lives behind a menu (measured on Windows Calculator:
@@ -176,7 +178,8 @@ pub const MAX_THEN: usize = 8;
 /// One step of "do it", as the model chose it.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Step {
-    /// "click", "type", "press", "done" or "stop".
+    /// "click", "type", "add", "keys", "press", "scroll", "drag", "open", "switch", "done" or
+    /// "stop".
     pub action: String,
     /// The element's exact name (or `#id` for one without a name).
     pub name: Option<String>,
@@ -466,14 +469,17 @@ impl Brain {
         let names = serde_json::to_string(&names)?;
         let (then_actions, then_most) = if may_finish {
             (
-                r#"["click","type","keys","press","scroll","done"]"#,
+                r#"["click","type","add","keys","press","scroll","done"]"#,
                 MAX_THEN + 1,
             )
         } else {
-            (r#"["click","type","keys","press","scroll"]"#, MAX_THEN)
+            (
+                r#"["click","type","add","keys","press","scroll"]"#,
+                MAX_THEN,
+            )
         };
         let schema = format!(
-            r#"{{"type":"object","properties":{{"reply":{{"type":"string"}},"action":{{"enum":["click","type","keys","press","scroll","drag","open","switch","done","stop"]}},"name":{{"anyOf":[{{"enum":{names}}},{{"type":"null"}}]}},"text":{{"type":"string"}},"then":{{"type":"array","maxItems":{then_most},"items":{{"type":"object","properties":{{"action":{{"enum":{then_actions}}},"name":{{"anyOf":[{{"enum":{names}}},{{"type":"null"}}]}},"text":{{"type":"string"}}}},"required":["action","name","text"]}}}}}},"required":["reply","action","name","text","then"]}}"#
+            r#"{{"type":"object","properties":{{"reply":{{"type":"string"}},"action":{{"enum":["click","type","add","keys","press","scroll","drag","open","switch","done","stop"]}},"name":{{"anyOf":[{{"enum":{names}}},{{"type":"null"}}]}},"text":{{"type":"string"}},"then":{{"type":"array","maxItems":{then_most},"items":{{"type":"object","properties":{{"action":{{"enum":{then_actions}}},"name":{{"anyOf":[{{"enum":{names}}},{{"type":"null"}}]}},"text":{{"type":"string"}}}},"required":["action","name","text"]}}}}}},"required":["reply","action","name","text","then"]}}"#
         );
         let content = self.chat_raw(
             &self.do_system,
@@ -783,7 +789,10 @@ pub fn step_prompt(
     out.push_str(&format!(
         "Choose the next step. `action`: \"click\" an element; \"type\" puts `text` into an \
          edit element or a document, replacing all that is there (to change part of a text, type \
-         the whole new text at once: what is there now is listed above); \"keys\" types `text` \
+         the whole new text at once: what is there now is listed above); \"add\" writes `text` \
+         at the end of one and leaves the rest as it is (start `text` with \\n for a new line): \
+         use it to add to a text, and always for a text not listed whole above; \
+         \"keys\" types `text` \
          on the keyboard into the window, as a person would (a calculation such as 12*8= in a \
          calculator, digits, a name to search; no Enter in it: press Enter as its own step); \
          \"press\" presses the key or shortcut named in \
@@ -799,12 +808,12 @@ pub fn step_prompt(
          is already open, and the next steps happen in it; \"open\" starts the app named in `text` as the Start menu calls it (\"File Explorer\", \
          \"Settings\", \"Notepad\"), when the task needs an app that is not open yet, and the next \
          steps happen in its window; \"done\" when the list shows the task is finished; \"stop\" \
-         when it cannot be done. `name` is the element's name alone (without its kind or quotes) for \"click\", \"type\" and \"drag\" \
+         when it cannot be done. `name` is the element's name alone (without its kind or quotes) for \"click\", \"type\", \"add\" and \"drag\" \
          (and may be one for \"scroll\"), the window for \"switch\", otherwise null. \
          Do it in as few steps as possible. In `then`, list the steps that follow this one in \
          this same window when you do not need to see the window again first (several clicks \
          of a form, fields to fill, keys and then a button), at most {MAX_THEN}, each with \
-         `action` (click, type, keys, press or scroll), `name` and `text` as above; [] when the \
+         `action` (click, type, add, keys, press or scroll), `name` and `text` as above; [] when the \
          next step depends on what this one shows. After them you see the window again and say \
          \"done\" only when it shows the result the user asked for. \
          {BEHIND_A_MENU_LIST} Write `reply` first, in {}: for a step, a few words on what you do \
@@ -867,21 +876,96 @@ pub fn screenshot_step_prompt(
     out
 }
 
-/// The text in a window's text boxes and documents, for the model to read before changing it.
-fn values_block(snapshot: &UiSnapshot) -> String {
-    let mut out = String::new();
+/// What a step's prompt shows of a text field.
+struct ShownText<'a> {
+    element: &'a crate::uia::UiElement,
+    /// All that was read of it.
+    text: &'a str,
+    /// How many characters of `text` fit.
+    fits: usize,
+    /// The model sees all the field holds.
+    whole: bool,
+}
+
+/// The texts of a window's fields, each with what fits of it in a step's prompt.
+fn shown_texts(snapshot: &UiSnapshot) -> Vec<ShownText<'_>> {
     let mut room = VALUES_CHARS;
-    for (id, value) in &snapshot.values {
-        let Some(e) = snapshot.elements.iter().find(|e| e.id == *id) else {
+    snapshot
+        .values
+        .iter()
+        .filter_map(|(id, text)| {
+            let element = snapshot.element(*id)?;
+            let long = text.chars().count();
+            let fits = long.min(room).min(WORDS_ONE_TEXT_CHARS);
+            room -= fits;
+            Some(ShownText {
+                element,
+                text,
+                fits,
+                whole: fits == long && !snapshot.unread.contains(id),
+            })
+        })
+        .collect()
+}
+
+/// Whether a step's prompt shows the model all that the field `id` holds (an empty one
+/// included). Only then may it type over it: what it was not shown would be lost.
+pub fn sees_whole_text(snapshot: &UiSnapshot, id: usize) -> bool {
+    !snapshot.unread.contains(&id)
+        && shown_texts(snapshot)
+            .iter()
+            .all(|t| t.element.id != id || t.whole)
+}
+
+/// The text in a window's text boxes and documents, for the model to read before changing it. A
+/// text that does not fit is shown by its two ends, and marked, as are the fields whose text
+/// could not be read.
+fn values_block(snapshot: &UiSnapshot) -> String {
+    let quoted = |text: String| serde_json::to_string(&text).unwrap_or_default();
+    let mut out = String::new();
+    let mut known = Vec::new();
+    for t in shown_texts(snapshot) {
+        known.push(t.element.id);
+        let field = format!("{} \"{}\"", t.element.kind, step_name(t.element));
+        if t.whole {
+            out.push_str(&format!("{field} holds: {}\n", quoted(t.text.into())));
             continue;
-        };
-        let text: String = value.chars().take(room.min(WORDS_ONE_TEXT_CHARS)).collect();
-        room = room.saturating_sub(text.chars().count());
-        let shown = serde_json::to_string(&text).unwrap_or_default();
-        out.push_str(&format!("{} \"{}\" holds: {shown}\n", e.kind, step_name(e)));
-        if room == 0 {
-            break;
         }
+        out.push_str(&format!(
+            "{field} holds more than fits here: \"type\" would lose the rest, so only \"add\" to it."
+        ));
+        if t.fits >= VALUES_LEAST {
+            // Its end, when it was read to the end: that is where "add" writes.
+            let tail = if snapshot.unread.contains(&t.element.id) {
+                0
+            } else {
+                t.fits / 2
+            };
+            let start: String = t.text.chars().take(t.fits - tail).collect();
+            out.push_str(&format!(" It starts: {}", quoted(start)));
+            if tail > 0 {
+                let skip = t.text.chars().count() - tail;
+                let end: String = t.text.chars().skip(skip).collect();
+                out.push_str(&format!(" It ends: {}", quoted(end)));
+            }
+        }
+        out.push('\n');
+    }
+    let unknown: Vec<String> = snapshot
+        .elements
+        .iter()
+        .filter(|e| snapshot.unread.contains(&e.id) && !known.contains(&e.id))
+        .filter(|e| !crate::agent::is_search_field(e.kind, &e.name))
+        // A web page is a document too, named as its window: it is on every browser window, and
+        // nearly always only read, so it is not worth a word until something is typed over it.
+        .filter(|e| e.kind != "document" || !snapshot.window.title.contains(&e.name))
+        .map(|e| format!("{} \"{}\"", e.kind, step_name(e)))
+        .collect();
+    if !unknown.is_empty() {
+        out.push_str(&format!(
+            "Not known, so \"type\" would lose it and only \"add\" writes there: {}\n",
+            unknown.join(", ")
+        ));
     }
     if out.is_empty() {
         return out;
@@ -1047,6 +1131,7 @@ mod tests {
     fn a_question_about_the_screen_reads_each_window_in_turn() {
         let snap = |title: &str, text: &str| UiSnapshot {
             values: Vec::new(),
+            unread: Vec::new(),
             window: crate::uia::ForegroundWindow {
                 hwnd: 1,
                 title: title.into(),
@@ -1096,6 +1181,7 @@ mod tests {
     fn the_element_prompt_is_compact_and_ends_with_the_request() {
         let snapshot = UiSnapshot {
             values: Vec::new(),
+            unread: Vec::new(),
             window: ForegroundWindow {
                 hwnd: 0,
                 title: "Notes".into(),
@@ -1148,6 +1234,82 @@ mod tests {
         assert_eq!(Language::from_whisper("spanish"), Some(Language::Spanish));
         assert_eq!(Language::from_whisper("es"), Some(Language::Spanish));
         assert_eq!(Language::from_whisper("french"), None);
+    }
+
+    fn fields(texts: &[&str], unread: &[usize]) -> UiSnapshot {
+        UiSnapshot {
+            window: ForegroundWindow {
+                hwnd: 0,
+                title: "Notes".into(),
+                process: "notes.exe".into(),
+                app: "notes.exe".into(),
+                rect: Rect::default(),
+                vm: None,
+            },
+            elements: (1..=texts.len())
+                .map(|id| UiElement {
+                    id,
+                    name: format!("Note {id}"),
+                    kind: "document",
+                    rect: Rect::default(),
+                })
+                .collect(),
+            values: texts
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| !t.is_empty())
+                .map(|(i, t)| (i + 1, t.to_string()))
+                .collect(),
+            unread: unread.to_vec(),
+            total: texts.len(),
+            took_ms: 0,
+        }
+    }
+
+    #[test]
+    fn a_text_not_shown_whole_is_marked() {
+        // Short, and empty: the model sees all there is.
+        let snapshot = fields(&["- eggs", ""], &[]);
+        assert_eq!(
+            values_block(&snapshot),
+            "Text in its text boxes and documents:\ndocument \"Note 1\" holds: \"- eggs\"\n"
+        );
+        assert!(sees_whole_text(&snapshot, 1) && sees_whole_text(&snapshot, 2));
+        // A long note: both ends, and the mark.
+        let long = format!("START{}END", "x".repeat(5000));
+        let snapshot = fields(&[&long], &[]);
+        let block = values_block(&snapshot);
+        assert!(!sees_whole_text(&snapshot, 1));
+        assert!(block.contains("only \"add\" to it"), "{block}");
+        assert!(block.contains("It starts: \"STARTx") && block.contains("xEND\"\n"));
+        assert!(block.chars().count() < WORDS_ONE_TEXT_CHARS + 300);
+        // The room for all the texts ends: the last one is not shown whole either.
+        let page = "y".repeat(WORDS_ONE_TEXT_CHARS);
+        let snapshot = fields(&[&page, &page, &page], &[]);
+        assert!(sees_whole_text(&snapshot, 2) && !sees_whole_text(&snapshot, 3));
+        assert!(values_block(&snapshot).contains("\"Note 3\" holds more than fits here"));
+    }
+
+    #[test]
+    fn a_text_that_could_not_be_read_is_not_an_empty_one() {
+        // Inside a VM, or a control that gives no text.
+        let mut snapshot = fields(&["", ""], &[1, 2]);
+        snapshot.elements[1].kind = "edit";
+        snapshot.elements[1].name = "Search".into();
+        assert!(!sees_whole_text(&snapshot, 1));
+        let block = values_block(&snapshot);
+        assert!(
+            block.contains("only \"add\" writes there: document \"Note 1\"\n"),
+            "an old search is no loss: {block}"
+        );
+        // The page of a browser window says nothing until it is typed over.
+        snapshot.window.title = "Note 1 - Browser".into();
+        assert_eq!(values_block(&snapshot), "");
+        assert!(!sees_whole_text(&snapshot, 1));
+        // Read up to a point: its end is not known, so none is shown as such.
+        let long = "z".repeat(3000);
+        let block = values_block(&fields(&[&long], &[1]));
+        assert!(block.contains("It starts:") && !block.contains("It ends:"));
     }
 
     fn next(action: &str, name: Option<&str>, text: &str) -> NextStep {

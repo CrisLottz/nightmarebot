@@ -24,11 +24,12 @@ use windows::Win32::System::Ole::SafeArrayDestroy;
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
+use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_BSTR};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation8, IUIAutomation, IUIAutomationElement, IUIAutomationTreeWalker,
     TreeScope_Subtree, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
     UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
-    UIA_NamePropertyId, UIA_ValueValuePropertyId,
+    UIA_IsValuePatternAvailablePropertyId, UIA_NamePropertyId, UIA_ValueValuePropertyId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW,
@@ -124,6 +125,9 @@ pub struct UiSnapshot {
     pub elements: Vec<UiElement>,
     /// The text in its text boxes and documents, by element id (passwords never).
     pub values: Vec<(usize, String)>,
+    /// The text boxes and documents, by element id, whose text could not be read, or not to its
+    /// end: what they hold is not known, so nothing may replace it.
+    pub unread: Vec<usize>,
     /// Elements in the tree before filtering.
     pub total: usize,
     pub took_ms: u128,
@@ -135,6 +139,8 @@ pub struct RawElement {
     pub name: String,
     /// The text of a text box or a document; empty for other controls and passwords.
     pub value: String,
+    /// It is a text box or a document, and `value` is not all it holds.
+    pub unread: bool,
     pub control_type: i32,
     pub rect: Rect,
     pub offscreen: bool,
@@ -375,30 +381,34 @@ pub fn snapshot(window: ForegroundWindow, max_elements: usize) -> Result<UiSnaps
     let started = Instant::now();
     let raw = unsafe { read_tree(HWND(window.hwnd as *mut _)) }?;
     let total = raw.len();
-    let texts: Vec<(String, i32, Rect, String)> = raw
+    let texts: Vec<RawElement> = raw
         .iter()
-        .filter(|e| !e.value.trim().is_empty())
-        .map(|e| (e.name.clone(), e.control_type, e.rect, e.value.clone()))
+        .filter(|e| e.unread || !e.value.trim().is_empty())
+        .cloned()
         .collect();
     let elements = select_elements(raw, &window.rect, &window.title, max_elements);
     // Each text back to its element as listed (same kind and place; the name may be shortened).
-    let values = texts
-        .into_iter()
-        .filter_map(|(name, control_type, rect, value)| {
-            elements
-                .iter()
-                .find(|e| {
-                    e.rect == rect
-                        && e.kind == kind_name(control_type)
-                        && e.name == shorten(name.trim(), 80)
-                })
-                .map(|e| (e.id, value))
-        })
-        .collect();
+    let (mut values, mut unread) = (Vec::new(), Vec::new());
+    for text in texts {
+        let Some(e) = elements.iter().find(|e| {
+            e.rect == text.rect
+                && e.kind == kind_name(text.control_type)
+                && e.name == shorten(text.name.trim(), 80)
+        }) else {
+            continue;
+        };
+        if text.unread {
+            unread.push(e.id);
+        }
+        if !text.value.trim().is_empty() {
+            values.push((e.id, text.value));
+        }
+    }
     Ok(UiSnapshot {
         window,
         elements,
         values,
+        unread,
         total,
         took_ms: started.elapsed().as_millis(),
     })
@@ -419,6 +429,7 @@ unsafe fn read_tree(hwnd: HWND) -> Result<Vec<RawElement>> {
             UIA_IsOffscreenPropertyId,
             UIA_IsEnabledPropertyId,
             UIA_ValueValuePropertyId,
+            UIA_IsValuePatternAvailablePropertyId,
             UIA_IsPasswordPropertyId,
         ] {
             request.AddProperty(property)?;
@@ -459,33 +470,70 @@ unsafe fn read_tree(hwnd: HWND) -> Result<Vec<RawElement>> {
 static LIVE_ONLY: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 const LIVE_ONLY_MAX: usize = 32;
 
-/// A text worth listing: a web view's document holds its address, which says nothing.
-fn kept_text(control_type: i32, text: String) -> String {
+/// What was read of a text field: its text, and whether it holds more than that (`RawElement`).
+type FieldText = (String, bool);
+
+/// The text a field gave, cut to `VALUE_CHARS`; `None` when it does not give any. A web view's
+/// document holds its address, which says nothing of what is in the page.
+fn field_text(control_type: i32, text: Option<String>) -> FieldText {
+    let Some(text) = text else {
+        return (String::new(), true);
+    };
     let address = control_type == 50030
         && (text.starts_with("https://") || text.starts_with("http://"))
         && !text.contains(char::is_whitespace);
-    if address { String::new() } else { text }
+    if address {
+        return (String::new(), true);
+    }
+    match text.char_indices().nth(VALUE_CHARS) {
+        Some((end, _)) => (text[..end].to_string(), true),
+        None => (text, false),
+    }
 }
 
-/// The text a text box or a document holds (cut to `VALUE_CHARS`), never a password's.
-unsafe fn cached_text(element: &IUIAutomationElement, control_type: i32) -> String {
-    // UIA_EditControlTypeId and UIA_DocumentControlTypeId.
-    if control_type != 50004 && control_type != 50030 {
-        return String::new();
+/// The text of a string property, or `None` for a value of another type.
+fn string_of(value: &VARIANT) -> Option<String> {
+    unsafe {
+        let inner = &value.Anonymous.Anonymous;
+        (inner.vt == VT_BSTR).then(|| String::from_utf16_lossy(&inner.Anonymous.bstrVal))
+    }
+}
+
+/// Whether a control is one whose text is read: a text box or a document
+/// (UIA_EditControlTypeId and UIA_DocumentControlTypeId).
+fn holds_text(control_type: i32) -> bool {
+    matches!(control_type, 50004 | 50030)
+}
+
+/// The text a text box or a document holds, never a password's.
+unsafe fn cached_text(element: &IUIAutomationElement, control_type: i32) -> FieldText {
+    if !holds_text(control_type) {
+        return FieldText::default();
     }
     unsafe {
         if element.CachedIsPassword().is_ok_and(|p| p.as_bool()) {
-            return String::new();
+            return FieldText::default();
         }
-        let Ok(value) = element.GetCachedPropertyValue(UIA_ValueValuePropertyId) else {
-            return String::new();
-        };
+        // Asked for the text of a control that does not give it, Windows answers "": that is not
+        // an empty field.
+        let gives_it = element
+            .GetCachedPropertyValue(UIA_IsValuePatternAvailablePropertyId)
+            .is_ok_and(|v| is_true(&v));
+        let text = gives_it
+            .then(|| {
+                element
+                    .GetCachedPropertyValue(UIA_ValueValuePropertyId)
+                    .ok()
+            })
+            .flatten();
+        field_text(control_type, text.as_ref().and_then(string_of))
+    }
+}
+
+fn is_true(value: &VARIANT) -> bool {
+    unsafe {
         let inner = &value.Anonymous.Anonymous;
-        if inner.vt != windows::Win32::System::Variant::VT_BSTR {
-            return String::new();
-        }
-        let text = String::from_utf16_lossy(&inner.Anonymous.bstrVal);
-        kept_text(control_type, text.chars().take(VALUE_CHARS).collect())
+        inner.vt == VT_BOOL && inner.Anonymous.boolVal.as_bool()
     }
 }
 
@@ -554,12 +602,14 @@ impl LiveWalk {
                 return;
             }
             let control_type = element.CurrentControlType().map(|t| t.0).unwrap_or(0);
+            let (value, unread) = current_text(element, control_type);
             self.out.push(RawElement {
                 name: element
                     .CurrentName()
                     .map(|b| String::from_utf16_lossy(&b))
                     .unwrap_or_default(),
-                value: current_text(element, control_type),
+                value,
+                unread,
                 control_type,
                 rect: element
                     .CurrentBoundingRectangle()
@@ -603,23 +653,25 @@ unsafe fn runtime_id(element: &IUIAutomationElement) -> Option<Vec<i32>> {
 }
 
 /// `cached_text`, read live.
-unsafe fn current_text(element: &IUIAutomationElement, control_type: i32) -> String {
-    if control_type != 50004 && control_type != 50030 {
-        return String::new();
+unsafe fn current_text(element: &IUIAutomationElement, control_type: i32) -> FieldText {
+    if !holds_text(control_type) {
+        return FieldText::default();
     }
     unsafe {
         if element.CurrentIsPassword().is_ok_and(|p| p.as_bool()) {
-            return String::new();
+            return FieldText::default();
         }
-        let Ok(value) = element.GetCurrentPropertyValue(UIA_ValueValuePropertyId) else {
-            return String::new();
-        };
-        let inner = &value.Anonymous.Anonymous;
-        if inner.vt != windows::Win32::System::Variant::VT_BSTR {
-            return String::new();
-        }
-        let text = String::from_utf16_lossy(&inner.Anonymous.bstrVal);
-        kept_text(control_type, text.chars().take(VALUE_CHARS).collect())
+        let gives_it = element
+            .GetCurrentPropertyValue(UIA_IsValuePatternAvailablePropertyId)
+            .is_ok_and(|v| is_true(&v));
+        let text = gives_it
+            .then(|| {
+                element
+                    .GetCurrentPropertyValue(UIA_ValueValuePropertyId)
+                    .ok()
+            })
+            .flatten();
+        field_text(control_type, text.as_ref().and_then(string_of))
     }
 }
 
@@ -633,12 +685,14 @@ unsafe fn walk(
 ) -> Result<()> {
     unsafe {
         let control_type = element.CachedControlType().map(|t| t.0).unwrap_or(0);
+        let (value, unread) = cached_text(element, control_type);
         out.push(RawElement {
             name: element
                 .CachedName()
                 .map(|b| String::from_utf16_lossy(&b))
                 .unwrap_or_default(),
-            value: cached_text(element, control_type),
+            value,
+            unread,
             control_type,
             rect: element
                 .CachedBoundingRectangle()
@@ -734,6 +788,7 @@ pub fn element_at(x: i32, y: i32) -> Result<(RawElement, isize)> {
             .context("reading the element under the pointer")?;
         let raw = RawElement {
             value: String::new(),
+            unread: false,
             name: element
                 .CurrentName()
                 .map(|b| String::from_utf16_lossy(&b))
@@ -943,6 +998,7 @@ mod tests {
     fn raw(name: &str, control_type: i32, rect: (i32, i32, i32, i32)) -> RawElement {
         RawElement {
             value: String::new(),
+            unread: false,
             name: name.into(),
             control_type,
             rect: Rect {
@@ -1045,12 +1101,31 @@ mod tests {
 
     #[test]
     fn web_addresses_are_not_texts() {
-        assert_eq!(kept_text(50030, "https://example.com/?a=1".into()), "");
+        let read = |control_type, text: &str| field_text(control_type, Some(text.into()));
+        // The page behind the address was not read.
         assert_eq!(
-            kept_text(50004, "https://example.com".into()),
-            "https://example.com"
+            read(50030, "https://example.com/?a=1"),
+            (String::new(), true)
         );
-        assert_eq!(kept_text(50030, "Hello there".into()), "Hello there");
+        assert_eq!(
+            read(50004, "https://example.com"),
+            ("https://example.com".to_string(), false)
+        );
+        assert_eq!(
+            read(50030, "Hello there"),
+            ("Hello there".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn a_text_not_read_whole_is_marked() {
+        // An empty field is known to be empty; one that gives no text is not known at all.
+        assert_eq!(field_text(50004, Some(String::new())), Default::default());
+        assert_eq!(field_text(50030, None), (String::new(), true));
+        let (text, unread) = field_text(50030, Some("ñ".repeat(VALUE_CHARS + 1)));
+        assert_eq!((text.chars().count(), unread), (VALUE_CHARS, true));
+        let (text, unread) = field_text(50030, Some("ñ".repeat(VALUE_CHARS)));
+        assert_eq!((text.chars().count(), unread), (VALUE_CHARS, false));
     }
 
     #[test]
@@ -1095,6 +1170,7 @@ mod tests {
     fn the_prompt_uses_thousandths_of_the_window() {
         let snapshot = UiSnapshot {
             values: Vec::new(),
+            unread: Vec::new(),
             window: ForegroundWindow {
                 hwnd: 0,
                 title: "App".into(),

@@ -11,7 +11,7 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
 };
@@ -28,6 +28,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId, UIA_ScrollPatternId,
     UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
 };
+use windows::Win32::UI::Controls::{EM_REPLACESEL, EM_SETSEL};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
     KEYEVENTF_UNICODE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
@@ -36,10 +37,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GA_ROOT, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow,
-    GetSystemMetrics, GetWindowThreadProcessId, IsIconic, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, SetForegroundWindow, ShowWindow,
-    SwitchToThisWindow, WindowFromPoint,
+    BringWindowToTop, ES_MULTILINE, ES_READONLY, GA_ROOT, GWL_STYLE, GetAncestor, GetClassNameW,
+    GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongW, GetWindowThreadProcessId,
+    IsIconic, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SMTO_ABORTIFHUNG, SW_RESTORE, SendMessageTimeoutW, SetForegroundWindow, ShowWindow,
+    SwitchToThisWindow, WM_GETTEXTLENGTH, WindowFromPoint,
 };
 use windows::core::BSTR;
 
@@ -55,6 +57,8 @@ pub enum Used {
     Collapse,
     DefaultAction,
     SetValue,
+    /// Text put at the end of a field by a message to it, with no keys.
+    Added,
     Click,
     Typed,
 }
@@ -125,6 +129,19 @@ impl std::fmt::Display for Gone {
 }
 
 impl std::error::Error for Gone {}
+
+/// A step that cannot be done the way it was asked, though another one may do: the model is told
+/// why, and chooses again.
+#[derive(Debug)]
+pub struct Refused(pub String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
 
 /// Brings a top-level window to the front, restoring it when it is minimized. Windows lets a
 /// program in the background take the front only in some cases, so the usual ways are tried in
@@ -320,24 +337,175 @@ pub fn set_text(window: isize, control: &IUIAutomationElement, text: &str) -> Re
     if is_password(control) {
         bail!("that is a password field; Wayfinder never types into one");
     }
-    unsafe {
-        // In a web page or a web-view app the page's own editor never hears of a text put in
-        // through UI Automation: the box shows it, but Send sends what the editor had (a draft,
-        // or nothing). There the text is typed, as a person would.
-        let web = control
-            .CurrentFrameworkId()
-            .is_ok_and(|f| String::from_utf16_lossy(&f) == "Chrome");
-        if !web
-            && let Ok(p) =
-                control.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-            && !p.CurrentIsReadOnly().map(|b| b.as_bool()).unwrap_or(true)
-            && p.SetValue(&BSTR::from(text)).is_ok()
+    let web = framework(control) == WEB;
+    // In a web page or a web-view app the page's own editor never hears of a text put in
+    // through UI Automation: the box shows it, but Send sends what the editor had (a draft,
+    // or nothing). There the text is typed, as a person would.
+    if !web
+        && let Some(p) = writable_value(control)
+        && unsafe { p.SetValue(&BSTR::from(text)) }.is_ok()
+    {
+        return Ok(Used::SetValue);
+    }
+    // No Value pattern, or a web page: focus the control and type, after selecting what is there.
+    focus_to_type(window, control, web)?;
+    send(&[key(VIRTUAL_KEY(0x11), false), key(VIRTUAL_KEY(0x41), false)])?; // Ctrl+A
+    send(&[key(VIRTUAL_KEY(0x41), true), key(VIRTUAL_KEY(0x11), true)])?;
+    type_text(text)?;
+    Ok(Used::Typed)
+}
+
+/// Puts `text` at the end of what a text field holds, whatever that is, leaving it as it is.
+pub fn add_text(
+    window: isize,
+    control: &IUIAutomationElement,
+    element: &UiElement,
+    text: &str,
+) -> Result<Used> {
+    if is_password(control) {
+        bail!("that is a password field; Wayfinder never types into one");
+    }
+    let framework = framework(control);
+    let web = framework == WEB;
+    // Windows' own text boxes and rich text boxes (Notepad's too) take it as a message: no keys,
+    // no formatting lost, and Ctrl+Z takes it back.
+    let own = unsafe { control.CurrentNativeWindowHandle() }.unwrap_or_default();
+    if !web && append(own, text) {
+        return Ok(Used::Added);
+    }
+    // Another plain text box (not a document, which may be formatted) takes its whole text.
+    if !web
+        && element.kind == "edit"
+        && let Some(p) = writable_value(control)
+        && let Ok(now) = unsafe { p.CurrentValue() }
+        && let whole = format!("{}{text}", String::from_utf16_lossy(&now))
+        && unsafe { p.SetValue(&BSTR::from(whole)) }.is_ok()
+    {
+        return Ok(Used::SetValue);
+    }
+    let multiline = unsafe { control.CurrentAriaProperties() }
+        .is_ok_and(|p| String::from_utf16_lossy(&p).contains("multiline=true"));
+    let line_break = line_break(&framework, element.kind, multiline);
+    if line_break.is_none() && has_line_break(text) {
+        return Err(one_line(element.kind, &element.name));
+    }
+    focus_to_type(window, control, web)?;
+    press_named(TEXT_END)?;
+    for (i, line) in lines(text).enumerate() {
+        if let Some(name) = line_break
+            && i > 0
         {
-            return Ok(Used::SetValue);
+            press_named(name)?;
         }
-        // No Value pattern, or a web page: focus the control and type, after selecting what is
-        // there. A web page's field gets the caret from a click, the way a person gives it (the
-        // click also makes its window the one in front); other fields from UI Automation.
+        type_text(line)?;
+    }
+    Ok(Used::Typed)
+}
+
+/// What UI Automation calls the framework of web pages and web-view apps.
+const WEB: &str = "Chrome";
+/// The key that goes to the end of a text.
+pub const TEXT_END: &str = "ctrl+end";
+/// The key that breaks a line without sending: chats send with Enter, and break with this.
+pub const SOFT_BREAK: &str = "shift+enter";
+
+/// How a line break is typed in a field, or `None` when it cannot be without sending or
+/// submitting what is there: only a document, or a web field that says it takes several lines,
+/// has them, and even there Enter alone may send.
+fn line_break(framework: &str, kind: &str, multiline: bool) -> Option<&'static str> {
+    let takes_lines = if framework == WEB {
+        multiline
+    } else {
+        kind == "document"
+    };
+    takes_lines.then_some(SOFT_BREAK)
+}
+
+pub fn has_line_break(text: &str) -> bool {
+    text.contains(['\n', '\r'])
+}
+
+/// The lines of a text, whichever way they are broken.
+pub fn lines(text: &str) -> impl Iterator<Item = &str> {
+    text.split('\n').map(|l| l.trim_end_matches('\r'))
+}
+
+/// Why a text of several lines is not typed into a field.
+pub fn one_line(kind: &str, name: &str) -> anyhow::Error {
+    anyhow::Error::new(Refused(format!(
+        "{kind} \"{name}\" may take one line only, and a new line there could send it: write the \
+         text in one line"
+    )))
+}
+
+fn framework(control: &IUIAutomationElement) -> String {
+    unsafe { control.CurrentFrameworkId() }
+        .map(|f| String::from_utf16_lossy(&f))
+        .unwrap_or_default()
+}
+
+/// The control's Value pattern, when it can be written.
+fn writable_value(control: &IUIAutomationElement) -> Option<IUIAutomationValuePattern> {
+    unsafe {
+        let p = control
+            .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            .ok()?;
+        (!p.CurrentIsReadOnly().map(|b| b.as_bool()).unwrap_or(true)).then_some(p)
+    }
+}
+
+/// Puts `text` at the end of one of Windows' own text boxes (`Edit`, `RICHEDIT50W`, Notepad's
+/// `RichEditD2DPT`, a .NET form's), with the messages every one of them takes. False when the
+/// window is not one, does not answer, or has no more text than before (it is full), and for
+/// several lines in a box of one, which would keep the first only.
+fn append(own: HWND, text: &str) -> bool {
+    unsafe {
+        if own.is_invalid() {
+            return false;
+        }
+        let mut class = [0u16; 128];
+        let n = GetClassNameW(own, &mut class).max(0) as usize;
+        let edits = String::from_utf16_lossy(&class[..n])
+            .to_lowercase()
+            .contains("edit");
+        let style = GetWindowLongW(own, GWL_STYLE);
+        if !edits || style & ES_READONLY != 0 || (style & ES_MULTILINE == 0 && has_line_break(text))
+        {
+            return false;
+        }
+        let ask = |message: u32, w: usize, l: isize| {
+            let mut answer = 0usize;
+            let done = SendMessageTimeoutW(
+                own,
+                message,
+                WPARAM(w),
+                LPARAM(l),
+                SMTO_ABORTIFHUNG,
+                2000,
+                Some(&mut answer),
+            );
+            (done.0 != 0).then_some(answer)
+        };
+        let Some(end) = ask(WM_GETTEXTLENGTH, 0, 0) else {
+            return false;
+        };
+        let text: Vec<u16> = lines(text)
+            .collect::<Vec<_>>()
+            .join("\r\n")
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        ask(EM_SETSEL, end, end as isize).is_some()
+            && ask(EM_REPLACESEL, 1, text.as_ptr() as isize).is_some()
+            && ask(WM_GETTEXTLENGTH, 0, 0).is_some_and(|now| now > end)
+    }
+}
+
+/// Gives a field the keyboard, to type into it. A web page's field gets the caret from a click,
+/// the way a person gives it (the click also makes its window the one in front); other fields
+/// from UI Automation.
+fn focus_to_type(window: isize, control: &IUIAutomationElement, web: bool) -> Result<()> {
+    unsafe {
         let rect = control
             .CurrentBoundingRectangle()
             .map(Rect::from)
@@ -367,10 +535,7 @@ pub fn set_text(window: isize, control: &IUIAutomationElement, text: &str) -> Re
             bail!("the window has to be in front to type into it");
         }
     }
-    send(&[key(VIRTUAL_KEY(0x11), false), key(VIRTUAL_KEY(0x41), false)])?; // Ctrl+A
-    send(&[key(VIRTUAL_KEY(0x41), true), key(VIRTUAL_KEY(0x11), true)])?;
-    type_text(text)?;
-    Ok(Used::Typed)
+    Ok(())
 }
 
 /// Whether `window` has the keyboard: it is the window in front.
@@ -379,7 +544,7 @@ fn has_focus(window: isize) -> bool {
 }
 
 /// How long a field takes to show the caret after a click or a focus.
-const FOCUS_SETTLE: Duration = Duration::from_millis(150);
+pub const FOCUS_SETTLE: Duration = Duration::from_millis(150);
 
 /// The window in front, for the log: its class, and whether it is the same app as `window` (no
 /// title: it may be private).
@@ -589,6 +754,11 @@ pub fn press_shortcut(shortcut: &Shortcut) -> Result<()> {
     send(&inputs)
 }
 
+/// Presses a shortcut by its name, one of this module's own.
+fn press_named(name: &str) -> Result<()> {
+    press_shortcut(&shortcut(name).with_context(|| format!("no key is called {name}"))?)
+}
+
 pub fn press(vk: VIRTUAL_KEY) -> Result<()> {
     send(&[key(vk, false), key(vk, true)])
 }
@@ -650,6 +820,75 @@ fn send(inputs: &[INPUT]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, ES_AUTOHSCROLL, ES_AUTOVSCROLL, GetWindowTextW,
+        HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
+    };
+    use windows::core::{HSTRING, w};
+
+    /// A text box of Windows' own that no screen shows, holding `text`.
+    fn text_box(style: i32, text: &str) -> HWND {
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("EDIT"),
+                &HSTRING::from(text),
+                WINDOW_STYLE(style as u32),
+                0,
+                0,
+                100,
+                100,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        }
+    }
+
+    #[test]
+    fn text_added_leaves_the_rest_as_it_was() {
+        // Longer than what the model is ever shown of a field.
+        let long = "- a line of notes\r\n".repeat(400);
+        let note = text_box(ES_MULTILINE | ES_AUTOVSCROLL, &long);
+        assert!(append(note, "- buy milk\n- eggs"));
+        let mut now = vec![0u16; long.len() + 100];
+        let n = unsafe { GetWindowTextW(note, &mut now) } as usize;
+        let now = String::from_utf16_lossy(&now[..n]);
+        assert_eq!(
+            now.strip_prefix(&long),
+            Some("- buy milk\r\n- eggs"),
+            "{n} characters"
+        );
+        let locked = text_box(ES_AUTOHSCROLL | ES_READONLY, "fixed");
+        assert!(!append(locked, "more"), "it takes no text");
+        let subject = text_box(ES_AUTOHSCROLL, "Notes");
+        assert!(
+            !append(subject, " for today\nand tomorrow"),
+            "one line only"
+        );
+        assert!(append(subject, " for today"));
+        let full = text_box(ES_MULTILINE, &long);
+        assert!(!append(full, "more"), "without room it says it did nothing");
+        assert!(!append(HWND::default(), "more"), "no window of its own");
+        for window in [note, locked, subject, full] {
+            let _ = unsafe { DestroyWindow(window) };
+        }
+    }
+
+    #[test]
+    fn a_line_break_is_typed_only_where_it_cannot_send() {
+        assert_eq!(line_break(WEB, "edit", true), Some(SOFT_BREAK));
+        assert_eq!(line_break(WEB, "edit", false), None);
+        assert_eq!(line_break("WPF", "document", false), Some(SOFT_BREAK));
+        assert_eq!(line_break("WPF", "edit", false), None);
+        assert!(shortcut(SOFT_BREAK).is_some() && shortcut(TEXT_END).is_some());
+        assert_eq!(
+            lines("a\r\nb\n\nc").collect::<Vec<_>>(),
+            ["a", "b", "", "c"]
+        );
+    }
 
     #[test]
     fn only_known_keys_can_be_pressed() {

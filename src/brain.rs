@@ -14,6 +14,7 @@
 //! and adds nothing to a one-step pointing question.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -274,7 +275,8 @@ enum Backend {
         base_url: String,
         agent: ureq::Agent,
     },
-    Claude(Arc<Claude>),
+    /// With the flag that says the user cancelled, looked at while it answers.
+    Claude(Arc<Claude>, Arc<AtomicBool>),
     Endpoint(Arc<Endpoint>),
 }
 
@@ -302,9 +304,10 @@ impl Brain {
         Self::with(Backend::Local { base_url, agent }, name)
     }
 
-    /// A brain that asks Claude (see `claude`), with the same prompts as the local model.
-    pub fn claude(claude: Arc<Claude>, name: &str) -> Self {
-        Self::with(Backend::Claude(claude), name)
+    /// A brain that asks Claude (see `claude`), with the same prompts as the local model, until
+    /// `cancel` is set.
+    pub fn claude(claude: Arc<Claude>, name: &str, cancel: Arc<AtomicBool>) -> Self {
+        Self::with(Backend::Claude(claude, cancel), name)
     }
 
     /// A brain that asks a model behind an OpenAI-compatible endpoint (see `endpoint`).
@@ -324,7 +327,7 @@ impl Brain {
 
     /// Whether it asks Claude rather than the local model.
     pub fn is_claude(&self) -> bool {
-        matches!(self.backend, Backend::Claude(_))
+        matches!(self.backend, Backend::Claude(..))
     }
 
     /// Whether the model reads pictures: false for an endpoint with `vision = false`.
@@ -691,7 +694,9 @@ impl Brain {
     fn chat_raw(&self, system: &str, user: Vec<Value>, schema: &str, room: Room) -> Result<String> {
         let think = room == Room::Think;
         let (base_url, agent) = match &self.backend {
-            Backend::Claude(claude) => return claude.ask(system, &user, schema, think),
+            Backend::Claude(claude, cancel) => {
+                return claude.ask(system, &user, schema, think, cancel);
+            }
             Backend::Endpoint(endpoint) => {
                 return endpoint.ask(system, &user, schema, room.max_tokens());
             }

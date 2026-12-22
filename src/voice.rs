@@ -90,7 +90,8 @@ pub const MEDIA: &str = "media";
 #[derive(Default)]
 pub struct Flags {
     /// Esc: drop the request and take everything off the screen.
-    pub cancel: AtomicBool,
+    /// Shared with the question to Claude under way, which stops waiting when it is set.
+    pub cancel: Arc<AtomicBool>,
     /// The hotkey again while listening: the request is complete, stop recording now.
     pub stop_listening: AtomicBool,
     /// "Do it": the user took over (physical input); the hotkey clears it.
@@ -122,6 +123,15 @@ impl Flags {
 
     fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
+    }
+
+    /// `result`, unless the user cancelled: then the question to the model was cut short, and the
+    /// error it ended with is no error.
+    fn or_cancelled(&self, result: Result<Outcome>) -> Result<Outcome> {
+        match result {
+            Err(_) if self.cancelled() => Ok(Outcome::Cancelled),
+            result => result,
+        }
     }
 }
 
@@ -376,6 +386,7 @@ impl Assistant {
             }
         };
         // Read before Idle: the request the name starts next resets the flags.
+        let result = flags.or_cancelled(result);
         let cut = flags.cut.load(Ordering::Relaxed);
         phase(Phase::Idle);
         self.write_journal(&result, private, &process, started);
@@ -481,6 +492,7 @@ impl Assistant {
                         self.point(request, lang, window, flags, None)
                     }
                 });
+                let result = flags.or_cancelled(result);
                 self.remember(&result, &app, private);
                 result
             }
@@ -506,6 +518,7 @@ impl Assistant {
                     let lang = State::load().language(&self.config.ui_language);
                     self.do_task(task, lang, window, flags, &|_| {}, DoAs::Asked)
                 });
+                let result = flags.or_cancelled(result);
                 self.remember(&result, &app, private);
                 result
             }
@@ -976,7 +989,7 @@ impl Assistant {
         self.show(Status::Thinking, &thinking, anchor);
         let started = Instant::now();
         let private = self.is_private(&window);
-        let (brain, local) = self.brain_for(private)?;
+        let (brain, local) = self.brain_for(private, flags)?;
         let (config, journal) = (&self.config, &self.journal);
         let blocked = |w: &ForegroundWindow| off_limits(config, journal, say, local, w);
         let snapshot = screen::read(&mut window, teach::MAX_ELEMENTS, &blocked)?;
@@ -1051,7 +1064,7 @@ impl Assistant {
         self.show(Status::Thinking, &thinking, anchor);
         let started = Instant::now();
         let private = self.is_private(&window);
-        let (brain, local) = self.brain_for(private)?;
+        let (brain, local) = self.brain_for(private, flags)?;
         let mut read = Vec::new();
         let mut listed = Vec::new();
         let mut kept_out = 0;
@@ -1162,7 +1175,7 @@ impl Assistant {
         self.show(Status::Thinking, &thinking, anchor);
         let started = Instant::now();
         let private = self.is_private(&window);
-        let (brain, local) = self.brain_for(private)?;
+        let (brain, local) = self.brain_for(private, flags)?;
         let (config, journal) = (&self.config, &self.journal);
         let blocked = |w: &ForegroundWindow| off_limits(config, journal, say, local, w);
         let snapshot = screen::read(&mut window, WORDS_ELEMENTS, &blocked)?;
@@ -1245,7 +1258,7 @@ impl Assistant {
             Instant::now() + AUTO_PREVIEW
         });
         let private = self.is_private(&window);
-        let (brain, local) = self.brain_for(private)?;
+        let (brain, local) = self.brain_for(private, flags)?;
         if brain.runs_here() && !self.servers.llama.is_ready() {
             self.show(Status::Loading, &format!("{}: {task}", say.loading), anchor);
             if !self.servers.llama.wait_ready(&flags.cancel)? {
@@ -1346,6 +1359,7 @@ impl Assistant {
             finish_unchecked: State::load().finish_unchecked,
             screenshot_max_side: self.config.screenshot_max_side,
         };
+        let started = Instant::now();
         let config = &self.config;
         let journal = &self.journal;
         // Claude never sees a private window, even one the task opens or comes to.
@@ -1361,7 +1375,16 @@ impl Assistant {
         );
         let task_window = job.window.clone();
         self.servers.touch();
-        let report = report?;
+        let report = match report {
+            // Cancelled while the model was being asked for the next step.
+            Err(_) if flags.cancelled() => agent::Report {
+                ending: Ending::Cancelled,
+                steps: Vec::new(),
+                windows: Vec::new(),
+                took: started.elapsed(),
+            },
+            report => report?,
+        };
         let mut ending = report.ending;
         // The terminal cannot wait for the user's own click.
         if !self.resident && ending == Ending::Stopped(say.not_confirmed.into()) {
@@ -1436,7 +1459,7 @@ impl Assistant {
         self.show(Status::Thinking, &thinking, anchor);
         let started = Instant::now();
         let private = self.is_private(&window);
-        let (brain, local) = self.brain_for(private)?;
+        let (brain, local) = self.brain_for(private, flags)?;
         // A correction is asked with what the user just said as the request, the first request as
         // context, and the elements they rejected left off the list. (Asked the other way round,
         // the first request's words won and the model pointed at the same thing again.)
@@ -1669,7 +1692,7 @@ impl Assistant {
     /// The model that answers about a window: the chosen one, except that a Claude model never
     /// sees a private window, which the local model answers instead. The second value says
     /// whether that is the local model (whose server may still be loading).
-    fn brain_for(&mut self, private: bool) -> Result<(Brain, bool)> {
+    fn brain_for(&mut self, private: bool, flags: &Flags) -> Result<(Brain, bool)> {
         // An endpoint on this PC answers private windows too; one elsewhere does not.
         if self.model.is_endpoint() && !(private && self.model.is_remote()) {
             let endpoint = match &self.endpoint {
@@ -1691,8 +1714,9 @@ impl Assistant {
         if !self.model.runs_here() {
             if self.model.is_claude() && !private {
                 let claude = match &self.claude {
-                    Some(claude) => claude.clone(),
-                    None => {
+                    // A key saved again with the app open is used from the next request.
+                    Some(claude) if !claude.key_changed() => claude.clone(),
+                    _ => {
                         let claude = Arc::new(Claude::new(
                             &self.model.claude,
                             self.model.prices(),
@@ -1702,7 +1726,8 @@ impl Assistant {
                         claude
                     }
                 };
-                return Ok((Brain::claude(claude, &self.config.name), false));
+                let brain = Brain::claude(claude, &self.config.name, flags.cancel.clone());
+                return Ok((brain, false));
             }
             let say = strings::interface(&self.config.ui_language);
             let Some(local) = self.config.local_model(&self.model) else {

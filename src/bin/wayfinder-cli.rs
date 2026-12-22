@@ -672,7 +672,7 @@ fn cmd_cloud_status(config: &Config) -> Result<()> {
             endpoint::host(&m.base_url)
         );
     }
-    let spend = claude::Spend::load();
+    let spend = claude::Spend::load()?;
     println!(
         "{}: US${:.5} of US${:.2} ({} answers, {} tokens in, {} out)",
         spend.month,
@@ -723,14 +723,20 @@ fn cmd_cloud_test(config: &Config, name: Option<&str>) -> Result<()> {
             model.prices(),
             config.claude.monthly_limit_usd,
         )?
-        .ask(SYSTEM, &question, SCHEMA, false)?
+        .ask(
+            SYSTEM,
+            &question,
+            SCHEMA,
+            false,
+            &std::sync::atomic::AtomicBool::new(false),
+        )?
     };
     println!(
         "{} answered in {} ms: {answer}",
         model.name,
         started.elapsed().as_millis()
     );
-    let spend = claude::Spend::load();
+    let spend = claude::Spend::load()?;
     println!(
         "{}: US${:.5} of US${:.2}",
         spend.month, spend.usd, config.claude.monthly_limit_usd

@@ -23,12 +23,11 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use log::info;
 use serde_json::{Value, json};
 
-use crate::claude::{self, Ledger, Prices};
-use crate::clock::Stamp;
+use crate::claude::{self, Aside, Ledger, Prices};
 use crate::config::ModelChoice;
 
 /// What an endpoint refused once, so it is not sent again.
@@ -74,6 +73,7 @@ impl Endpoint {
         }
         let agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(120)))
+            .timeout_connect(Some(Duration::from_secs(10)))
             .http_status_as_error(false)
             .build()
             .into();
@@ -111,18 +111,46 @@ impl Endpoint {
                 self.name
             );
         }
-        if self.paid.is_some() {
-            let spent = self.ledger.load();
-            if spent.usd >= self.limit_usd {
-                bail!(
-                    "the paid models have used this month's limit (US${:.2} of US${:.2}, \
-                     [claude] monthly_limit_usd): choose a local model in the menu",
-                    spent.usd,
-                    self.limit_usd
-                );
+        let most = (
+            claude::most_input_tokens(system, parts, schema),
+            u64::from(max_tokens),
+        );
+        let aside = match self.paid {
+            Some(prices) => Some(
+                self.ledger
+                    .set_aside(cost(prices, most.0, most.1), self.limit_usd)?,
+            ),
+            None => None,
+        };
+        let started = Instant::now();
+        match self.exchange(system, parts, schema, max_tokens) {
+            Ok(value) => {
+                // It is billed whatever it says: counted before looking at whether it can be used.
+                self.count(aside, &value, most, started);
+                self.answer_in(&value, max_tokens)
+            }
+            Err(failed) => {
+                match aside {
+                    Some(aside) if !failed.may_be_billed => aside.give_back(),
+                    Some(_) => info!(
+                        "{} did not answer and may bill it: counted as the most it can cost",
+                        self.name
+                    ),
+                    None => {}
+                }
+                Err(failed.error)
             }
         }
-        let started = Instant::now();
+    }
+
+    /// Sends a question until the endpoint takes its parameters; returns what it answered.
+    fn exchange(
+        &self,
+        system: &str,
+        parts: &[Value],
+        schema: &str,
+        max_tokens: u32,
+    ) -> Result<Value, Failed> {
         // An endpoint that refuses a parameter is asked again without it, once per parameter.
         for _ in 0..4 {
             let refused = *self.refused.lock().unwrap_or_else(|e| e.into_inner());
@@ -135,21 +163,23 @@ impl Endpoint {
             if let Some(key) = key(&self.base_url) {
                 request = request.header("Authorization", format!("Bearer {key}"));
             }
-            let mut response = request
-                .send(body.as_bytes())
-                .with_context(|| format!("asking {}", host(&self.base_url)))?;
+            let mut response = request.send(body.as_bytes()).map_err(|e| Failed {
+                may_be_billed: may_have_arrived(&e),
+                error: anyhow::Error::from(e).context(format!("asking {}", host(&self.base_url))),
+            })?;
             let status = response.status().as_u16();
             let value: Value = response
                 .body_mut()
                 .read_json()
                 .unwrap_or_else(|_| Value::Null);
             if status == 401 || status == 403 {
-                bail!(
+                return Err(anyhow!(
                     "{} refused the API key: run `wayfinder-cli cloud key \"{}\"` and paste it \
                      again",
                     host(&self.base_url),
                     self.name
-                );
+                )
+                .into());
             }
             if status == 400 || status == 422 {
                 let error = error_text(&value);
@@ -160,46 +190,46 @@ impl Endpoint {
                     );
                     continue;
                 }
-                bail!("{} answered {status}: {error}", host(&self.base_url));
+                return Err(anyhow!("{} answered {status}: {error}", host(&self.base_url)).into());
             }
             if status != 200 {
-                bail!(
-                    "{} answered {status}: {}",
-                    host(&self.base_url),
-                    error_text(&value)
-                );
+                return Err(Failed {
+                    may_be_billed: claude::gave_up_waiting(status),
+                    error: anyhow!(
+                        "{} answered {status}: {}",
+                        host(&self.base_url),
+                        error_text(&value)
+                    ),
+                });
             }
             // Some gateways send their model's failure as an answer: nothing was written.
             if value["choices"].is_null() && !value["error"].is_null() {
-                bail!("{} answered: {}", host(&self.base_url), error_text(&value));
+                return Err(
+                    anyhow!("{} answered: {}", host(&self.base_url), error_text(&value)).into(),
+                );
             }
-            // It is billed whatever it says: counted before looking at whether it can be used.
-            let most = (
-                claude::most_input_tokens(system, parts, schema),
-                u64::from(max_tokens),
-            );
-            self.count(&value, most, started);
-            return self.answer_in(&value, max_tokens);
+            return Ok(value);
         }
-        bail!(
+        Err(anyhow!(
             "{} kept refusing the question's parameters",
             host(&self.base_url)
         )
+        .into())
     }
 
-    /// Adds an answer to the month's count, from the token counts that come with it; one without
-    /// them (or cut before them) counts as `most`, what the question and the answer can have
-    /// taken.
-    fn count(&self, value: &Value, most: (u64, u64), started: Instant) {
+    /// Counts what an answer cost in place of what was set aside for it, from the token counts
+    /// that come with it; one without them (or cut before them) counts as `most`, what the
+    /// question and the answer can have taken.
+    fn count(&self, aside: Option<Aside>, value: &Value, most: (u64, u64), started: Instant) {
         let tokens = |name: &str| value["usage"][name].as_u64();
         let counts = (tokens("prompt_tokens"), tokens("completion_tokens"));
-        let took = started.elapsed().as_millis();
-        let Some(prices) = self.paid else {
+        let (Some(prices), Some(aside)) = (self.paid, aside) else {
             info!(
-                "{}: {} tokens in, {} out, {took} ms",
+                "{}: {} tokens in, {} out, {} ms",
                 self.model,
                 counts.0.unwrap_or(0),
-                counts.1.unwrap_or(0)
+                counts.1.unwrap_or(0),
+                started.elapsed().as_millis()
             );
             return;
         };
@@ -214,13 +244,8 @@ impl Endpoint {
                 most
             }
         };
-        let cost = (input as f64 * prices.input + output as f64 * prices.output) / 1_000_000.0;
-        let total = self.ledger.add(cost, input, output);
-        info!(
-            "{}: {input} tokens in, {output} out, US${cost:.5} ({}/month: US${total:.5}), {took} ms",
-            self.model,
-            Stamp::now().month(),
-        );
+        let cost = cost(prices, input, output);
+        aside.settle(&self.model, cost, input, output, started.elapsed());
     }
 
     /// The JSON in an answer that arrived.
@@ -368,6 +393,44 @@ pub fn is_loopback(base_url: &str) -> bool {
         None => host.split(':').next().unwrap_or_default(),
     };
     name == "localhost" || name == "::1" || name.starts_with("127.")
+}
+
+/// Why a question got no answer, and whether the provider can bill it all the same.
+struct Failed {
+    error: anyhow::Error,
+    may_be_billed: bool,
+}
+
+/// An error that came back instead of an answer: nothing to bill.
+impl From<anyhow::Error> for Failed {
+    fn from(error: anyhow::Error) -> Self {
+        Self {
+            error,
+            may_be_billed: false,
+        }
+    }
+}
+
+/// Whether the question can have reached the endpoint when sending it failed so.
+fn may_have_arrived(error: &ureq::Error) -> bool {
+    use ureq::{Error, Timeout};
+    let refused = |e: &std::io::Error| e.kind() == std::io::ErrorKind::ConnectionRefused;
+    !match error {
+        Error::HostNotFound
+        | Error::ConnectionFailed
+        | Error::BadUri(_)
+        | Error::Http(_)
+        | Error::Tls(_)
+        | Error::Rustls(_)
+        | Error::Timeout(Timeout::Resolve | Timeout::Connect) => true,
+        Error::Io(e) => refused(e),
+        _ => false,
+    }
+}
+
+/// What the tokens of one question cost, in US$.
+fn cost(prices: Prices, input: u64, output: u64) -> f64 {
+    (input as f64 * prices.input + output as f64 * prices.output) / 1_000_000.0
 }
 
 /// The Credential Manager entry for an endpoint's key.
@@ -545,30 +608,31 @@ mod tests {
         });
         let e = paid("counted", 5.0, answers);
         let ask = || e.ask("system", &hi, "{}", 200);
-        let near = |usd: f64| (e.ledger.load().usd - usd).abs() < 1e-9;
+        let near = |usd: f64| (e.ledger.load().unwrap().usd - usd).abs() < 1e-9;
         // 1,000 tokens in at US$1 and 100 out at US$10 per million: US$0.002 each time.
         assert!(ask().unwrap_err().to_string().contains("thinking"));
-        assert!(near(0.002), "{:?}", e.ledger.load());
+        assert!(near(0.002), "{:?}", e.ledger.load().unwrap());
         assert!(ask().is_err());
-        assert!(near(0.004), "{:?}", e.ledger.load());
+        assert!(near(0.004), "{:?}", e.ledger.load().unwrap());
         // Without token counts, the most it can be: 200 tokens out, and the question's.
         let most = 0.002 + claude::most_input_tokens("system", &hi, "{}") as f64 / 1e6;
         assert!(ask().is_err());
-        assert!(near(0.004 + most), "{:?}", e.ledger.load());
+        assert!(near(0.004 + most), "{:?}", e.ledger.load().unwrap());
         assert_eq!(ask().unwrap(), r#"{"reply":"ok"}"#);
-        assert!(near(0.004 + 2.0 * most), "{:?}", e.ledger.load());
+        assert!(near(0.004 + 2.0 * most), "{:?}", e.ledger.load().unwrap());
         // An error is not an answer: nothing is billed.
         assert!(ask().is_err());
         assert!(ask().unwrap_err().to_string().contains("the model is down"));
-        assert!(near(0.004 + 2.0 * most), "{:?}", e.ledger.load());
-        assert_eq!(e.ledger.load().requests, 4);
+        assert!(near(0.004 + 2.0 * most), "{:?}", e.ledger.load().unwrap());
+        assert_eq!(e.ledger.load().unwrap().requests, 4);
     }
 
     #[test]
     fn answers_that_cannot_be_used_reach_the_limit_too() {
+        // Each one costs US$0.002, and can cost up to US$0.0015: 500 tokens in, 100 out.
         let e = paid(
             "limit",
-            0.003,
+            0.0036,
             &[(
                 200,
                 r#"{"choices":[{"message":{"content":""},"finish_reason":"length"}],
@@ -578,8 +642,26 @@ mod tests {
         let ask = || e.ask("s", &[], "{}", 100).unwrap_err().to_string();
         assert!(ask().contains("thinking"));
         assert!(ask().contains("thinking"));
-        assert!(ask().contains("this month's limit"));
-        assert_eq!(e.ledger.load().requests, 2);
+        let refused = ask();
+        assert!(refused.contains("this month's limit"), "{refused}");
+        assert_eq!(e.ledger.load().unwrap().requests, 2);
+    }
+
+    #[test]
+    fn a_question_without_an_answer_is_counted_only_when_it_may_be_billed() {
+        let hi = [json!({ "type": "text", "text": "hi" })];
+        let mut e = paid("unanswered", 5.0, &[(504, "too slow"), (429, "{}")]);
+        // A gateway that stopped waiting for the model: it may have answered, and been billed.
+        assert!(e.ask("s", &hi, "{}", 100).is_err());
+        let held = e.ledger.load().unwrap();
+        assert!(held.usd > 0.001, "{held:?}");
+        assert_eq!(held.requests, 0);
+        assert!(e.ask("s", &hi, "{}", 100).is_err());
+        assert!((e.ledger.load().unwrap().usd - held.usd).abs() < 1e-9);
+        // Nothing listens there: it never left.
+        e.base_url = "http://127.0.0.1:1/v1".into();
+        assert!(e.ask("s", &hi, "{}", 100).is_err());
+        assert!((e.ledger.load().unwrap().usd - held.usd).abs() < 1e-9);
     }
 
     #[test]

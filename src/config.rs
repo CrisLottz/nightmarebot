@@ -3,6 +3,7 @@
 //! The repository ships `config.example.toml`; the real file (with local paths) lives only on the
 //! user's machine. Every field has a default, so a config only needs the lines that differ.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -388,6 +389,20 @@ pub fn data_dir() -> Result<PathBuf> {
     }
     let local = std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is not set")?;
     Ok(PathBuf::from(local).join("wayfinder"))
+}
+
+/// Writes `text` to `path` through a file beside it, so a failure halfway leaves the old one.
+pub fn replace_file(path: &Path, text: &str) -> Result<()> {
+    let mut part = path.as_os_str().to_owned();
+    part.push(".part");
+    let part = PathBuf::from(part);
+    std::fs::File::create(&part)
+        .and_then(|mut file| {
+            file.write_all(text.as_bytes())?;
+            file.sync_all()
+        })
+        .with_context(|| format!("writing {}", part.display()))?;
+    std::fs::rename(&part, path).with_context(|| format!("replacing {}", path.display()))
 }
 
 pub fn default_path() -> Result<PathBuf> {

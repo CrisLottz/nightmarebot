@@ -23,7 +23,7 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
 use log::info;
 use serde_json::{Value, json};
 
@@ -72,7 +72,6 @@ impl Endpoint {
             );
         }
         let agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(120)))
             .timeout_connect(Some(Duration::from_secs(10)))
             .http_status_as_error(false)
             .build()
@@ -158,6 +157,9 @@ impl Endpoint {
             let mut request = self
                 .agent
                 .post(format!("{}/chat/completions", self.base_url))
+                .config()
+                .timeout_global(Some(time_for(max_tokens)))
+                .build()
                 .header("Content-Type", "application/json");
             // Read each time, so a key saved again with the app open is used at once.
             if let Some(key) = key(&self.base_url) {
@@ -248,7 +250,7 @@ impl Endpoint {
         aside.settle(&self.model, cost, input, output, started.elapsed());
     }
 
-    /// The JSON in an answer that arrived.
+    /// The JSON in an answer that arrived; one cut off for lack of room, as far as it got.
     fn answer_in(&self, value: &Value, max_tokens: u32) -> Result<String> {
         let choice = &value["choices"][0];
         let content = choice["message"]["content"].as_str().unwrap_or_default();
@@ -262,11 +264,20 @@ impl Endpoint {
                     self.name
                 );
             }
-            bail!("{} returned no answer: {value}", self.name);
+            bail!("{} returned no answer: {}", self.name, reason(value));
         }
-        let answer = json_in(content)
-            .with_context(|| format!("{}'s answer is not JSON: {content}", self.name))?;
-        Ok(answer.to_string())
+        match (json_in(content), content.find('{')) {
+            (Some(answer), _) => Ok(answer.to_string()),
+            (None, Some(start)) if choice["finish_reason"] == "length" => {
+                Ok(content[start..].to_string())
+            }
+            // The answer is not repeated: it can hold what is on the user's screen.
+            _ => bail!(
+                "{}'s answer is not JSON ({} characters)",
+                self.name,
+                content.chars().count()
+            ),
+        }
     }
 
     fn body(
@@ -345,6 +356,24 @@ fn error_text(value: &Value) -> String {
         .or_else(|| value["message"].as_str())
         .map(str::to_string)
         .unwrap_or_else(|| value.to_string())
+}
+
+/// Why an answer holds nothing, without repeating what came with it (a model's thinking can hold
+/// what is on the user's screen).
+pub(crate) fn reason(value: &Value) -> String {
+    if !value["error"].is_null() {
+        return error_text(value);
+    }
+    match value["choices"][0]["finish_reason"].as_str() {
+        Some(reason) => format!("it ended with \"{reason}\""),
+        None => "it did not have the form expected".into(),
+    }
+}
+
+/// How long an answer of up to `max_tokens` may take: what a slow model on this PC needs to write
+/// them, and to read a long question before.
+pub(crate) fn time_for(max_tokens: u32) -> Duration {
+    Duration::from_secs(u64::from(60 + max_tokens / 30).max(120))
 }
 
 /// The JSON object in a reply: all of it, or the first `{…}` in it (some models wrap it in a
@@ -612,7 +641,8 @@ mod tests {
         // 1,000 tokens in at US$1 and 100 out at US$10 per million: US$0.002 each time.
         assert!(ask().unwrap_err().to_string().contains("thinking"));
         assert!(near(0.002), "{:?}", e.ledger.load().unwrap());
-        assert!(ask().is_err());
+        let error = ask().unwrap_err().to_string();
+        assert!(error.contains("not JSON") && !error.contains("No JSON."));
         assert!(near(0.004), "{:?}", e.ledger.load().unwrap());
         // Without token counts, the most it can be: 200 tokens out, and the question's.
         let most = 0.002 + claude::most_input_tokens("system", &hi, "{}") as f64 / 1e6;
@@ -625,6 +655,29 @@ mod tests {
         assert!(ask().unwrap_err().to_string().contains("the model is down"));
         assert!(near(0.004 + 2.0 * most), "{:?}", e.ledger.load().unwrap());
         assert_eq!(e.ledger.load().unwrap().requests, 4);
+    }
+
+    #[test]
+    fn an_answer_cut_off_comes_back_as_far_as_it_got() {
+        let e = paid(
+            "cut",
+            5.0,
+            &[
+                (
+                    200,
+                    r#"{"choices":[{"message":{"content":"Here: {\"reply\":\"Dear S"},
+                        "finish_reason":"length"}]}"#,
+                ),
+                (
+                    200,
+                    r#"{"choices":[{"message":{"content":null,"reasoning":"secret"},
+                        "finish_reason":"stop"}]}"#,
+                ),
+            ],
+        );
+        assert_eq!(e.ask("s", &[], "{}", 100).unwrap(), r#"{"reply":"Dear S"#);
+        let error = e.ask("s", &[], "{}", 100).unwrap_err().to_string();
+        assert!(error.contains("stop") && !error.contains("secret"));
     }
 
     #[test]

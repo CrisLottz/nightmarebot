@@ -17,13 +17,15 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::error::Category;
 use serde_json::{Value, json};
 
 use crate::claude::Claude;
-use crate::endpoint::Endpoint;
+use crate::endpoint::{self, Endpoint};
 use crate::uia::UiSnapshot;
 
 const SYSTEM: &str = "You are {name}, a desktop assistant that shows the user where things \
@@ -241,6 +243,10 @@ enum Room {
     Short,
     /// A step and the steps planned after it.
     Steps,
+    /// The words said on a tour, with its labels.
+    Tour,
+    /// An answer in words can be asked for word for word: all the text a question takes
+    /// (`WORDS_TEXT_CHARS`) fits, as far as the local model's context allows.
     Words,
     Think,
 }
@@ -250,7 +256,8 @@ impl Room {
         match self {
             Room::Short => 160,
             Room::Steps => 480,
-            Room::Words => 600,
+            Room::Tour => 600,
+            Room::Words => 4000,
             Room::Think => 2048,
         }
     }
@@ -297,10 +304,7 @@ struct PointReply {
 impl Brain {
     /// `name` is what the assistant is called (the `name` setting), so it can introduce itself.
     pub fn new(base_url: String, name: &str) -> Self {
-        let agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(120)))
-            .build()
-            .into();
+        let agent = ureq::Agent::new_with_defaults();
         Self::with(Backend::Local { base_url, agent }, name)
     }
 
@@ -368,8 +372,7 @@ impl Brain {
             vec![json!({ "type": "text", "text": prompt })],
             schema,
         )?;
-        let parsed: ElementReply = serde_json::from_str(&content)
-            .with_context(|| format!("the model answered {content:?}"))?;
+        let parsed: ElementReply = answer_in(&content)?;
         let target = match parsed.element {
             Some(id) if id > 0 && snapshot.element(id as usize).is_some() => {
                 Target::Element(id as usize)
@@ -418,8 +421,7 @@ impl Brain {
             ],
             schema,
         )?;
-        let parsed: PointReply = serde_json::from_str(&content)
-            .with_context(|| format!("the model answered {content:?}"))?;
+        let parsed: PointReply = answer_in(&content)?;
         let target = match parsed.point.as_deref() {
             Some([x, y]) => Target::Point {
                 x: (*x).clamp(0, 1000) as u32,
@@ -494,8 +496,7 @@ impl Brain {
             if think { Room::Think } else { Room::Steps },
         )?;
         log::debug!("model answered: {content}");
-        let answer: StepAnswer = serde_json::from_str(&content)
-            .with_context(|| format!("the model answered {content:?}"))?;
+        let answer: StepAnswer = answer_in(&content)?;
         let then = planned_after(answer.then, &answer.step.reply, may_finish);
         Ok((answer.step, then))
     }
@@ -530,8 +531,7 @@ impl Brain {
             if think { Room::Think } else { Room::Steps },
         )?;
         log::debug!("model answered: {content}");
-        let mut step: Step = serde_json::from_str(&content)
-            .with_context(|| format!("the model answered {content:?}"))?;
+        let mut step: Step = answer_in(&content)?;
         if step.action != "click" {
             step.point = None;
         }
@@ -569,10 +569,8 @@ impl Brain {
             &serde_json::to_string(&schema)?,
             Room::Words,
         )?;
-        let parsed: WordsReply = serde_json::from_str(&content)
-            .with_context(|| format!("the model answered {content:?}"))?;
         Ok(Words {
-            reply: parsed.reply.trim().to_string(),
+            reply: words_in(&content)?,
             took: started.elapsed(),
         })
     }
@@ -618,10 +616,8 @@ impl Brain {
             &serde_json::to_string(&schema)?,
             Room::Words,
         )?;
-        let parsed: WordsReply = serde_json::from_str(&content)
-            .with_context(|| format!("the model answered {content:?}"))?;
         Ok(Words {
-            reply: parsed.reply.trim().to_string(),
+            reply: words_in(&content)?,
             took: started.elapsed(),
         })
     }
@@ -667,10 +663,9 @@ impl Brain {
             &self.tour_system,
             vec![json!({ "type": "text", "text": prompt })],
             &serde_json::to_string(&schema)?,
-            Room::Words,
+            Room::Tour,
         )?;
-        let parsed: TourReply = serde_json::from_str(&content)
-            .with_context(|| format!("the model answered {content:?}"))?;
+        let parsed: TourReply = answer_in(&content)?;
         let mut marks: Vec<(usize, String)> = Vec::new();
         for m in parsed.marks {
             let id = m.element.max(0) as usize;
@@ -695,7 +690,7 @@ impl Brain {
         let think = room == Room::Think;
         let (base_url, agent) = match &self.backend {
             Backend::Claude(claude, cancel) => {
-                return claude.ask(system, &user, schema, think, cancel);
+                return claude.ask(system, &user, schema, think, room.max_tokens(), cancel);
             }
             Backend::Endpoint(endpoint) => {
                 return endpoint.ask(system, &user, schema, room.max_tokens());
@@ -716,15 +711,78 @@ impl Brain {
         let body = serde_json::to_string(&body)?.replacen(SLOT, schema, 1);
         let mut response = agent
             .post(format!("{base_url}/v1/chat/completions"))
+            .config()
+            .timeout_global(Some(endpoint::time_for(room.max_tokens())))
+            .build()
             .header("Content-Type", "application/json")
             .send(body.as_bytes())
             .context("asking llama-server")?;
         let value: Value = response.body_mut().read_json()?;
         let Some(content) = value["choices"][0]["message"]["content"].as_str() else {
-            bail!("llama-server returned no answer: {value}");
+            bail!(
+                "llama-server returned no answer: {}",
+                endpoint::reason(&value)
+            );
         };
         Ok(content.to_string())
     }
+}
+
+/// Reads a model's answer. The error says what is wrong with it and never repeats it: it can hold
+/// what is on the user's screen, and errors are shown and logged.
+fn answer_in<T: DeserializeOwned>(content: &str) -> Result<T> {
+    serde_json::from_str(content).map_err(|e| {
+        let what = match e.classify() {
+            Category::Eof => "was cut off",
+            _ => "does not have the form asked for",
+        };
+        anyhow!(
+            "the model's answer {what} ({} characters)",
+            content.chars().count()
+        )
+    })
+}
+
+/// The reply of an answer in words. One cut off for lack of room is worth what there is of it.
+fn words_in(content: &str) -> Result<String> {
+    match answer_in::<WordsReply>(content) {
+        Ok(answer) => Ok(answer.reply.trim().to_string()),
+        Err(e) => {
+            let reply = cut_reply(content).ok_or(e)?;
+            log::info!(
+                "the answer was cut off: {} characters of it are used",
+                reply.chars().count()
+            );
+            Ok(reply)
+        }
+    }
+}
+
+/// The start of `reply` in an answer whose JSON was cut before its end, up to its last whole word,
+/// with "…" after it.
+fn cut_reply(content: &str) -> Option<String> {
+    let (_, rest) = content
+        .trim_start()
+        .strip_prefix('{')?
+        .split_once("\"reply\"")?;
+    let mut rest = rest
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start()
+        .strip_prefix('"')?;
+    // The cut can fall inside an escape: the longest, a pair of `\\uXXXX`, has 12 characters.
+    let mut read = None;
+    for _ in 0..=12 {
+        read = serde_json::from_str::<String>(&format!("\"{rest}\"")).ok();
+        if read.is_some() {
+            break;
+        }
+        rest = &rest[..rest.char_indices().next_back()?.0];
+    }
+    let read = read?;
+    let whole = read.rfind(char::is_whitespace).map_or("", |i| &read[..i]);
+    let whole = whole.trim();
+    (!whole.is_empty()).then(|| format!("{whole} …"))
 }
 
 /// The steps the model planned after the first. They say what they do through the first one's
@@ -1263,6 +1321,92 @@ mod tests {
         assert!(prompt.ends_with("in English unless they ask for another language."));
     }
     use crate::uia::{ForegroundWindow, Rect, UiElement};
+
+    #[test]
+    fn a_cut_answer_in_words_is_used_as_far_as_it_got() {
+        assert_eq!(
+            words_in(r#"{"reply":" All of it. "}"#).unwrap(),
+            "All of it."
+        );
+        let cut = |content| words_in(content).unwrap();
+        assert_eq!(cut(r#"{"reply":"Dear Sam, the mee"#), "Dear Sam, the …");
+        // Cut in the middle of an escape, and right after the text.
+        assert_eq!(
+            cut(r#" { "reply" : "She said \"yes\" \ud83d\ude"#),
+            "She said \"yes\" …"
+        );
+        assert_eq!(cut(r#"{"reply":"One line\nand two\"#), "One line\nand …");
+        assert_eq!(cut(r#"{"reply":"One and two""#), "One and …");
+        for nothing in [
+            "",
+            "{",
+            r#"{"reply":"#,
+            r#"{"reply":"O"#,
+            "Dear Sam, the meeting",
+        ] {
+            assert!(words_in(nothing).is_err(), "{nothing}");
+        }
+    }
+
+    #[test]
+    fn an_error_about_an_answer_does_not_repeat_it() {
+        for content in [
+            r#"{"reply": "secret", "marks": "secret"}"#,
+            r#"{"reply": ["secret"]}"#,
+            r#"secret"#,
+            r#"{"reply": "se"#,
+        ] {
+            let error = format!("{:?}", answer_in::<TourReply>(content).err());
+            assert!(
+                !error.contains("se\"") && !error.contains("secret"),
+                "{error}"
+            );
+        }
+        let cut = answer_in::<TourReply>(r#"{"reply": "se"#).err().unwrap();
+        assert!(cut.to_string().contains("cut off"), "{cut}");
+    }
+
+    #[test]
+    fn a_long_reading_has_room_and_ends_where_the_local_model_does() {
+        let asked = Arc::new(std::sync::Mutex::new(String::new()));
+        let keep = asked.clone();
+        let url = crate::stub::serve(move |asked, out| {
+            *keep.lock().unwrap() = asked.body.clone();
+            let answer = json!({ "choices": [{
+                "message": { "content": "{\"reply\":\"Dear Sam, the meeting is on Mon" },
+                "finish_reason": "length"
+            }] });
+            crate::stub::json(out, 200, &answer.to_string());
+        });
+        let window = ForegroundWindow {
+            hwnd: 1,
+            title: "Mail".into(),
+            process: "mail.exe".into(),
+            app: "mail.exe".into(),
+            rect: Rect {
+                left: 0,
+                top: 0,
+                right: 1,
+                bottom: 1,
+            },
+            vm: None,
+        };
+        let snapshot = UiSnapshot {
+            values: Vec::new(),
+            unread: Vec::new(),
+            window,
+            total: 0,
+            took_ms: 0,
+            elements: Vec::new(),
+        };
+        let words = Brain::new(url, "Wayfinder")
+            .answer_in_words("Read it", Language::English, &snapshot, None, &[])
+            .unwrap();
+        assert_eq!(words.reply, "Dear Sam, the meeting is on …");
+        let asked: Value = serde_json::from_str(&asked.lock().unwrap()).unwrap();
+        // 8,000 characters are two or three thousand tokens.
+        assert!(asked["max_tokens"].as_u64().unwrap() >= 3000);
+    }
 
     #[test]
     fn the_element_prompt_is_compact_and_ends_with_the_request() {

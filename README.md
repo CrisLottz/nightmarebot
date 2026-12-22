@@ -27,7 +27,7 @@ By default everything runs on your own computer: the speech recognition, the mod
 - **Risky steps by itself.** Deleting, paying, closing without saving, confirming: it points and waits for your click, every time. Sending is read back to you and waits for your "sí". From the terminal those tasks stop there.
 - **Tasks in windows without accessible controls**: canvases, games, remote desktops, some old apps. There it can point and answer from a screenshot, but not act yet.
 - **Anything outside the windows**: no files, commands, web searches or messages of its own; it acts only through what a window offers, like you would. It never presses the Windows key and never types into a password field.
-- **Long tasks**: at most 12 calls to the model (`max_steps`); the steps it plans together in one call (typing 12 × 8 in Calculator) count once. With the local 4B model a task of more than a few steps often goes wrong; Claude is much steadier.
+- **Long tasks**: at most 12 calls to the model (`max_steps`); the steps it plans together in one call (typing 12 × 8 in Calculator) count once. When a click or a key changes the window a lot (a chat, a page or a dialog opens), or brings up a new field before a step that types, the steps planned with it are dropped and the model looks again. With the local 4B model a task of more than a few steps often goes wrong; Claude is much steadier.
 - **Inside a VM**: no opening apps and no dragging; scrolling only with Page Down / Page Up.
 - **Dragging between windows**: only within one window.
 - **Remembering past conversations**: only the last four exchanges, for five minutes. Preferences and lessons are what lasts.

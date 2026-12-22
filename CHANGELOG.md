@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- "Cancela la tarea", "Detén la tarea", "Stop that", "Cancel the task", "Párate" and the like stop a task, and answer no when Wayfinder asks whether to send (#160, closes #96).
 - "Open Ana's chat", "Abre la carpeta Descargas" or "Open my last email" no longer end as done when only the app has opened (#159, closes #99).
 - "Move to trash", "Sign", "Acepto", "Realizar pedido", "Finalizar tarea" and others like them now wait for your own click, as do buttons with no name and the keys that do the same (Alt+S, Ctrl+F4, Space on a risky button) (#158, closes #95).
 - Buttons, links and list rows with long names can be used: they are looked up by their whole name, and the whole name is checked for words such as "delete" (#157, closes #100).

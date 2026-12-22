@@ -26,7 +26,7 @@ use crate::audio::{self, Recorder, Vad, Voice};
 use crate::brain::{Brain, Language};
 use crate::claude::Claude;
 use crate::clock::Stamp;
-use crate::config::{Config, ModelChoice, State};
+use crate::config::{Config, ModelChoice, State, VoiceConfig};
 use crate::conversation::{self, Conversation, Kind};
 use crate::endpoint::Endpoint;
 use crate::intent;
@@ -252,9 +252,12 @@ pub struct Assistant {
     /// What the request being handled was heard as: kept in the conversation if the name cuts
     /// it short.
     heard: Option<String>,
-    /// The request being handled is about a private window, the one it began in or one it went on
-    /// in: it is kept as private.
+    /// The request being handled has to do with a private window, the one it began in or another
+    /// it went on in or read: it is kept as private, and answered by a voice on this PC.
     saw_private: Cell<bool>,
+    /// The model was told about an exchange in a private window: its answer may repeat it, so a
+    /// voice on this PC says it.
+    told_private: bool,
     /// The last few exchanges, so a follow-up is understood (in memory only).
     conversation: Conversation,
     /// What the next task is told besides the request (a player's search already open).
@@ -285,6 +288,18 @@ pub fn chosen_model(config: &Config) -> ModelChoice {
 /// local model that answers about private windows.
 fn local_for(config: &Config, model: &ModelChoice) -> ModelChoice {
     config.local_model(model).unwrap_or_else(|| model.clone())
+}
+
+/// Whether a window is on the `private` list of the settings.
+fn is_private(journal: &Journal, window: &ForegroundWindow) -> bool {
+    window.names().iter().any(|(t, p)| journal.is_private(t, p))
+}
+
+/// Notes in `saw` (see `Assistant::saw_private`) that `window`, which is looked at now, is private.
+fn note_private(journal: &Journal, saw: &Cell<bool>, window: &ForegroundWindow) {
+    if is_private(journal, window) {
+        saw.set(true);
+    }
 }
 
 /// Why a window must not be looked at now, if it must not: it is on `blocked_windows`, or it is a
@@ -329,6 +344,7 @@ impl Assistant {
             last: None,
             heard: None,
             saw_private: Cell::new(false),
+            told_private: false,
             conversation: Conversation::default(),
             task_notes: Vec::new(),
             speaker: tts::Speaker::new(),
@@ -391,7 +407,7 @@ impl Assistant {
         let host_private = self.is_private(&window);
         let (result, private, process) = match self.see(window) {
             Ok(window) => {
-                self.saw_private.set(self.is_private(&window));
+                self.begins_in(&window);
                 let process = window.app.clone();
                 let result = self.ask_inner(window, flags, phase, mode);
                 (result, self.saw_private.get(), process)
@@ -411,6 +427,19 @@ impl Assistant {
         }
         self.remember(&result, &process, private);
         self.finish(result, flags, anchor)
+    }
+
+    /// A request begins in `window`.
+    fn begins_in(&mut self, window: &ForegroundWindow) {
+        self.saw_private.set(self.is_private(window));
+        self.told_private = false;
+    }
+
+    /// The conversation so far, as notes for the model: a cloud model (`local` is false) is not
+    /// told about private windows.
+    fn earlier(&mut self, local: bool) -> Vec<String> {
+        self.told_private = local && self.conversation.has_private();
+        self.conversation.notes(!local)
     }
 
     /// The name cut short the request being thought about: it is kept in the conversation, so
@@ -488,7 +517,8 @@ impl Assistant {
         let result = match self.see(window) {
             Ok(window) if self.blocked(&window) => Ok(Outcome::Blocked),
             Ok(window) => {
-                let (app, private) = (window.app.clone(), self.is_private(&window));
+                let app = window.app.clone();
+                self.begins_in(&window);
                 let result = self.start_servers().and_then(|_| {
                     let lang = State::load().language(&self.config.ui_language);
                     if let Some(command) = preferences::command(request) {
@@ -509,7 +539,7 @@ impl Assistant {
                     }
                 });
                 let result = flags.or_cancelled(result);
-                self.remember(&result, &app, private);
+                self.remember(&result, &app, self.saw_private.get());
                 result
             }
             Err(e) => Err(e),
@@ -529,13 +559,14 @@ impl Assistant {
         let result = match self.see(window) {
             Ok(window) if self.blocked(&window) => Ok(Outcome::Blocked),
             Ok(window) => {
-                let (app, private) = (window.app.clone(), self.is_private(&window));
+                let app = window.app.clone();
+                self.begins_in(&window);
                 let result = self.start_servers().and_then(|_| {
                     let lang = State::load().language(&self.config.ui_language);
                     self.do_task(task, lang, window, flags, &|_| {}, DoAs::Asked)
                 });
                 let result = flags.or_cancelled(result);
-                self.remember(&result, &app, private);
+                self.remember(&result, &app, self.saw_private.get());
                 result
             }
             Err(e) => Err(e),
@@ -1006,8 +1037,12 @@ impl Assistant {
         let started = Instant::now();
         let private = self.is_private(&window);
         let (brain, local) = self.brain_for(private, flags)?;
-        let (config, journal) = (&self.config, &self.journal);
-        let blocked = |w: &ForegroundWindow| off_limits(config, journal, say, local, w);
+        let (config, journal, saw) = (&self.config, &self.journal, &self.saw_private);
+        // A browser may have gone to a private page since the request began.
+        let blocked = |w: &ForegroundWindow| {
+            note_private(journal, saw, w);
+            off_limits(config, journal, say, local, w)
+        };
         let snapshot = screen::read(&mut window, teach::MAX_ELEMENTS, &blocked)?;
         if snapshot.elements.len() < teach::MIN_ELEMENTS {
             return self.explain(request, lang, window, flags);
@@ -1019,7 +1054,7 @@ impl Assistant {
             return Ok(Outcome::Cancelled);
         };
         let mut notes = preferences::notes(&preferences::load());
-        notes.extend(self.conversation.notes(!local));
+        notes.extend(self.earlier(local));
         let tour = brain.tour(request, lang, &snapshot, &notes);
         self.servers.touch();
         let tour = tour?;
@@ -1092,6 +1127,7 @@ impl Assistant {
                 kept_out += 1;
                 continue;
             }
+            note_private(&self.journal, &self.saw_private, &w);
             let minimized = w.rect.left <= -32000;
             let vm = i > 0 && guest::is_vm_window(&w);
             if read.len() < SCREEN_WINDOWS && !minimized && !vm {
@@ -1141,7 +1177,7 @@ impl Assistant {
             return Ok(Outcome::Cancelled);
         };
         let mut notes = preferences::notes(&preferences::load());
-        notes.extend(self.conversation.notes(!local));
+        notes.extend(self.earlier(local));
         let words = brain.answer_about_screen(request, lang, &read, &listed, &pngs, &notes);
         self.servers.touch();
         let words = words?;
@@ -1192,8 +1228,12 @@ impl Assistant {
         let started = Instant::now();
         let private = self.is_private(&window);
         let (brain, local) = self.brain_for(private, flags)?;
-        let (config, journal) = (&self.config, &self.journal);
-        let blocked = |w: &ForegroundWindow| off_limits(config, journal, say, local, w);
+        let (config, journal, saw) = (&self.config, &self.journal, &self.saw_private);
+        // A browser may have gone to a private page since the request began.
+        let blocked = |w: &ForegroundWindow| {
+            note_private(journal, saw, w);
+            off_limits(config, journal, say, local, w)
+        };
         let snapshot = screen::read(&mut window, WORDS_ELEMENTS, &blocked)?;
         // Some windows draw nothing a capture can see (they come out black), and a text-only
         // model reads none: the text alone then.
@@ -1214,7 +1254,7 @@ impl Assistant {
             return Ok(Outcome::Cancelled);
         };
         let mut notes = preferences::notes(&preferences::load());
-        notes.extend(self.conversation.notes(!local));
+        notes.extend(self.earlier(local));
         let words = brain.answer_in_words(request, lang, &snapshot, png.as_deref(), &notes);
         self.servers.touch();
         let words = words?;
@@ -1300,7 +1340,7 @@ impl Assistant {
         notes.extend(preferences::notes(&preferences::load()));
         notes.append(&mut self.task_notes);
         if conversation::follows_up(task) {
-            notes.extend(self.conversation.notes(!local));
+            notes.extend(self.earlier(local));
         }
         let app = window.app.clone();
         // Shift during the task: heard by Whisper when it is up (it is, for a spoken task).
@@ -1317,6 +1357,8 @@ impl Assistant {
                 None
             }
         };
+        // Wherever the task goes: once it has been in a private window, what it says may repeat it.
+        let looked_at = |w: &ForegroundWindow| note_private(&self.journal, &self.saw_private, w);
         let say_aloud = |spoken: &str, shown: &str, anchor: Option<Rect>| {
             self.show_and_say(Status::Confirm, shown, spoken, anchor, lang)
         };
@@ -1376,6 +1418,7 @@ impl Assistant {
             ask: Some(&ask),
             teach,
             say_aloud: Some(&say_aloud),
+            looked_at: Some(&looked_at),
             ready: Some(&ready),
             wake_name,
             not_before,
@@ -1420,7 +1463,6 @@ impl Assistant {
             Err(_) if flags.cancelled() => agent::Report {
                 ending: Ending::Cancelled,
                 steps: Vec::new(),
-                windows: Vec::new(),
                 took: started.elapsed(),
             },
             report => report?,
@@ -1444,6 +1486,11 @@ impl Assistant {
             report.took.as_secs_f32()
         );
         let anchor = screen::current(&task_window).map(|w| w.rect).or(anchor);
+        // It may end in a window it opened and did not look at.
+        if let Some(w) = agent::window_in_front() {
+            note_private(&self.journal, &self.saw_private, &w);
+        }
+        let private = self.saw_private.get();
         match &ending {
             // The user is already on to something else.
             _ if next.is_some() => {}
@@ -1453,7 +1500,6 @@ impl Assistant {
         }
         // Nothing is learned from a private window, nor from a task that went through one: the
         // lesson would come back in the prompt of another task.
-        let private = private || report.windows.iter().any(|w| self.is_private(w));
         if matches!(ending, Ending::Done(_)) && self.config.learn && !private {
             let path = agent::useful_path(&report.steps);
             if !path.is_empty() {
@@ -1513,9 +1559,7 @@ impl Assistant {
         if self.blocked(&window) {
             return Ok(Outcome::Blocked);
         }
-        if self.is_private(&window) {
-            self.saw_private.set(true);
-        }
+        note_private(&self.journal, &self.saw_private, &window);
         self.route(said, lang, window, flags, phase, Mode::Teach)
     }
 
@@ -1544,8 +1588,18 @@ impl Assistant {
             Some(f) => f.said.as_str(),
             None => request,
         };
-        let (config, journal) = (&self.config, &self.journal);
-        let blocked = |w: &ForegroundWindow| off_limits(config, journal, say, local, w);
+        // A follow-up ("¿y ese?", "the other one") gets the exchanges before it.
+        let exchanges = if conversation::follows_up(asked) {
+            self.earlier(local)
+        } else {
+            Vec::new()
+        };
+        let (config, journal, saw) = (&self.config, &self.journal, &self.saw_private);
+        // A browser may have gone to a private page since the request began.
+        let blocked = |w: &ForegroundWindow| {
+            note_private(journal, saw, w);
+            off_limits(config, journal, say, local, w)
+        };
         let mut question = Question::new(asked, lang);
         question.blocked = &blocked;
         question.sight = self.sight;
@@ -1568,10 +1622,7 @@ impl Assistant {
         question
             .notes
             .extend(preferences::notes(&preferences::load()));
-        // A follow-up ("¿y ese?", "the other one") gets the exchanges before it.
-        if conversation::follows_up(asked) {
-            question.notes.extend(self.conversation.notes(!local));
-        }
+        question.notes.extend(exchanges);
         // A correction asks the model again rather than repeating what memory says.
         if self.config.learn && !correction {
             question.lessons = Some(&self.lessons);
@@ -1641,7 +1692,7 @@ impl Assistant {
             app: process.clone(),
             hwnd,
             vm,
-            private,
+            private: self.saw_private.get(),
             element,
             reply: found.answer.reply.clone(),
             label: found.answer.label.clone(),
@@ -1770,6 +1821,9 @@ impl Assistant {
     /// sees a private window, which the local model answers instead. The second value says
     /// whether that is the local model (whose server may still be loading).
     fn brain_for(&mut self, private: bool, flags: &Flags) -> Result<(Brain, bool)> {
+        if private {
+            self.saw_private.set(true);
+        }
         // An endpoint on this PC answers private windows too; one elsewhere does not.
         if self.model.is_endpoint() && !(private && self.model.is_remote()) {
             let endpoint = match &self.endpoint {
@@ -1842,10 +1896,7 @@ impl Assistant {
     }
 
     fn is_private(&self, window: &ForegroundWindow) -> bool {
-        window
-            .names()
-            .iter()
-            .any(|(t, p)| self.journal.is_private(t, p))
+        is_private(&self.journal, window)
     }
 
     /// A VM's window is read through the Wayfinder agent inside the VM (see `guest`): the window
@@ -1898,6 +1949,16 @@ impl Assistant {
         self.config.voice.speak && !State::load().speak_off
     }
 
+    /// The voice to say a reply with, and its settings: a local one for a private window.
+    fn voice(&self, lang: Language) -> (VoiceConfig, String) {
+        let state = State::load();
+        if self.saw_private.get() || self.told_private {
+            tts::private_voice_for(lang, &self.config.voice, &state)
+        } else {
+            tts::voice_for(lang, &self.config.voice, &state)
+        }
+    }
+
     /// Says a reply out loud, when answers are spoken.
     fn say(&self, text: &str, lang: Language) {
         self.say_with(text, lang, None);
@@ -1914,7 +1975,7 @@ impl Assistant {
             .as_ref()
             .map(|k| k.base_url())
             .unwrap_or_default();
-        let (settings, voice) = tts::voice_for(lang, &self.config.voice, &State::load());
+        let (settings, voice) = self.voice(lang);
         self.speaker
             .say(text, lang, &settings, voice, kokoro, on_start);
     }
@@ -1950,7 +2011,7 @@ impl Assistant {
         let Some(kokoro) = self.servers.kokoro.as_ref().map(|k| k.base_url()) else {
             return;
         };
-        let (settings, voice) = tts::voice_for(lang, &self.config.voice, &State::load());
+        let (settings, voice) = self.voice(lang);
         self.speaker.prepare(text, lang, &settings, voice, kokoro);
     }
 

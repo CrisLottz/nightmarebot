@@ -93,6 +93,13 @@ impl Conversation {
             .collect()
     }
 
+    /// Whether an exchange about a private window is still current: an answer that takes the
+    /// conversation into account may repeat it.
+    pub fn has_private(&mut self) -> bool {
+        self.expire(Instant::now());
+        self.turns.iter().any(|t| t.private)
+    }
+
     /// Whether the last exchange was answered in words, a moment ago: "¿y la segunda?" after
     /// "¿qué dice el primer correo?" is then answered in words too.
     pub fn last_in_words(&mut self) -> bool {
@@ -245,10 +252,12 @@ mod tests {
         assert!(cloud[0].contains("Notepad") && cloud[0].contains("you did it"));
         assert!(c.notes(false)[1].ends_with("…\"."), "a long reply is cut");
         assert!(c.last_in_words());
+        assert!(c.has_private());
         for i in 0..6 {
             c.add("App", &format!("q{i}"), "a", Kind::Pointed, false);
         }
         assert_eq!(c.notes(false).len(), KEEP);
+        assert!(!c.has_private(), "it is not told any more");
         assert!(!c.last_in_words());
         // A request cut short by the name: kept for the next one, which may correct it.
         c.add("Explorer", "abre la carpeta Fotos", "", Kind::Cut, false);

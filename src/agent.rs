@@ -18,6 +18,7 @@
 //!   another app, which it then follows; it never types into a password field, stops after
 //!   `max_steps`, and stops when it repeats itself.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -45,6 +46,9 @@ const PAUSE_LIMIT: Duration = Duration::from_secs(60);
 /// The most steps a run takes, for each call to the model it may make: steps planned together
 /// (`then`) are carried out without asking again.
 const STEPS_PER_CALL: usize = 4;
+/// A click, a key or a drag that changed this share of the window's controls (by kind and name,
+/// new or gone) makes the steps planned ahead for it stale: a chat, a page or a dialog opened.
+const VIEW_CHANGED: f32 = 0.5;
 /// The same step this many times in a row means it is stuck.
 const SAME_STEP_LIMIT: usize = 4;
 /// Steps in a row that could not be used (a name not in the list, a control gone) before the
@@ -210,6 +214,11 @@ fn steps_until_the_end(
     let mut opened: Option<ForegroundWindow> = None;
     // Steps the model planned to follow the last one, in the same window.
     let mut queue: std::collections::VecDeque<Step> = std::collections::VecDeque::new();
+    // The window the steps in `queue` were planned for, and its controls then (for steps planned
+    // for an app being opened, as it first showed).
+    let mut planned_on: Option<(isize, Vec<(&'static str, String)>)> = None;
+    // The step just done was one that can change the view: a click, a key or a drag.
+    let mut may_change_view = false;
     // What the task last typed: the message a send sends.
     let mut last_typed: Option<String> = None;
     // The field the step just before typed into: Enter after typing into a search box searches.
@@ -335,6 +344,22 @@ fn steps_until_the_end(
                 snapshot.elements.len()
             );
         }
+        // A step that changed the window can make the steps planned with it wrong even where
+        // their controls are still there: a click opened a chat, and the message meant for it
+        // went into the search box planned before. Those are dropped and the model asked again.
+        if !queue.is_empty()
+            && planned_on
+                .as_ref()
+                .is_none_or(|(hwnd, _)| *hwnd != window.hwnd)
+        {
+            planned_on = Some((window.hwnd, controls(&snapshot.elements)));
+        } else if may_change_view
+            && let (Some(next), Some((_, before))) = (queue.front(), planned_on.as_ref())
+            && let Some(why) = stale_plan(before, &snapshot.elements, next)
+        {
+            info!("the steps planned ahead are dropped: {why}");
+            queue.clear();
+        }
         let done: Vec<String> = steps.iter().map(|s| s.line.clone()).collect();
         let others = other_windows(&window, blocked);
         let listed: Vec<String> = others
@@ -386,6 +411,9 @@ fn steps_until_the_end(
                                 ready(&send_question(say, &planned[at].reply, message.as_deref()));
                             }
                         }
+                    }
+                    if !then.is_empty() {
+                        planned_on = Some((window.hwnd, controls(&snapshot.elements)));
                     }
                     queue.extend(then);
                 }
@@ -681,6 +709,7 @@ fn steps_until_the_end(
         // A window switched to was open already: its controls are there.
         let switched = matches!(planned, Planned::Switch { .. });
         misses = 0;
+        may_change_view = matches!(step.action.as_str(), "click" | "press" | "drag");
         steps.push(planned.into_done(by_user));
         std::thread::sleep(task.pace.settle());
         // "Scroll down", "baja la lista": one page is the task. (A small model keeps scrolling.)
@@ -1100,6 +1129,55 @@ fn risky(planned: &Planned, typed_into: Option<&UiElement>) -> Option<(Option<Re
         }
         _ => None,
     }
+}
+
+/// The controls of a window by kind and name: what steps planned ahead were chosen from.
+fn controls(elements: &[UiElement]) -> Vec<(&'static str, String)> {
+    elements.iter().map(|e| (e.kind, e.name.clone())).collect()
+}
+
+/// A control text is typed into.
+fn is_text_field(kind: &str) -> bool {
+    matches!(kind, "edit" | "document" | "combobox")
+}
+
+/// Why the steps planned ahead no longer fit a window a step changed, if they do not: much of it
+/// is new or gone (a chat, a page or a dialog opened), or a field came up while the next step
+/// types: the new one may be the field meant, as a chat's message box is, though the one the
+/// step names is still there.
+fn stale_plan(before: &[(&'static str, String)], now: &[UiElement], next: &Step) -> Option<String> {
+    let mut left: HashMap<(&str, &str), usize> = HashMap::new();
+    for (kind, name) in before {
+        *left.entry((kind, name.as_str())).or_default() += 1;
+    }
+    let mut same = 0;
+    for e in now {
+        if let Some(count) = left.get_mut(&(e.kind, e.name.as_str()))
+            && *count > 0
+        {
+            *count -= 1;
+            same += 1;
+        }
+    }
+    let all = before.len() + now.len() - same;
+    let changed = if all == 0 {
+        0.0
+    } else {
+        1.0 - same as f32 / all as f32
+    };
+    if changed > VIEW_CHANGED {
+        return Some(format!("{:.0} % of the window changed", changed * 100.0));
+    }
+    if matches!(next.action.as_str(), "type" | "keys") {
+        let had: HashSet<(&str, &str)> = before.iter().map(|(k, n)| (*k, n.as_str())).collect();
+        if now
+            .iter()
+            .any(|e| is_text_field(e.kind) && !had.contains(&(e.kind, e.name.as_str())))
+        {
+            return Some("a new field came up before a step that types".into());
+        }
+    }
+    None
 }
 
 /// A search box: a combo box (a search with suggestions), or a field whose name says it searches.
@@ -1915,6 +1993,40 @@ mod tests {
                 bottom: 10,
             },
         }
+    }
+
+    fn controls_of(list: &[(&'static str, &str)]) -> Vec<UiElement> {
+        list.iter()
+            .enumerate()
+            .map(|(i, (kind, name))| element(i + 1, kind, name))
+            .collect()
+    }
+
+    #[test]
+    fn steps_planned_ahead_go_stale_when_the_view_changes() {
+        let mut list: Vec<(&'static str, &str)> = vec![("edit", "Search")];
+        let names: Vec<String> = (0..20).map(|i| format!("Chat {i}")).collect();
+        list.extend(names.iter().map(|n| ("listitem", n.as_str())));
+        let before = controls(&controls_of(&list));
+        let type_search = step("type", Some(2), "hello");
+        let click = step("click", Some(1), "");
+        // A chat opened: its message box came up, and the search box is still there.
+        let mut opened = list.clone();
+        opened.extend([("edit", "Type a message"), ("button", "Attach")]);
+        let opened = controls_of(&opened);
+        assert!(stale_plan(&before, &opened, &type_search).is_some());
+        // Only a click comes next: a few new controls are not enough.
+        assert_eq!(stale_plan(&before, &opened, &click), None);
+        // The same view, with one control more or less: the plan stands.
+        let same = controls_of(&list[..20]);
+        assert_eq!(stale_plan(&before, &same, &type_search), None);
+        // A page that is mostly new: stale whatever comes next.
+        let mut page: Vec<(&'static str, &str)> = list[..5].to_vec();
+        let others: Vec<String> = (0..20).map(|i| format!("Result {i}")).collect();
+        page.extend(others.iter().map(|n| ("link", n.as_str())));
+        assert!(stale_plan(&before, &controls_of(&page), &click).is_some());
+        // Nothing listed before or now: nothing changed.
+        assert_eq!(stale_plan(&[], &[], &click), None);
     }
 
     fn step(action: &str, element: Option<i64>, text: &str) -> Step {

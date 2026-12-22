@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- **Releases you can download.** Pushing a `vX.Y.Z` tag builds the programs on GitHub and publishes a release with a zip of the three programs, `Install.cmd` and the license, the zip's SHA-256, and the version's section of this changelog as notes. The tag has to match `Cargo.toml` and the changelog needs that section, or nothing is published. The build job can only read the repository, and the job that publishes builds nothing (#64, closes #63).
 - **Opens with a click.** `wayfinder.exe --install` copies the programs to `%LOCALAPPDATA%\wayfinder\app\`, puts Wayfinder on the desktop and in the Start menu, and starts it, and `--uninstall` takes it away. The programs carry the logo of `docs/brand/` (solid up to 32 px, striped above) and the name Task Manager shows, and the settings window uses the logo too. Started again while it runs, as from a pinned shortcut, Wayfinder opens the settings window instead of a message box (#62, closes #61).
 - A request cut short by the name while it was being thought about is kept for the next one, so "Wayfinder, no, the other window" knows what it corrects; a "no, …" then is about it, not about the answer before it (#59, closes #47).
 - Whisper's Spanish prompt no longer ends with the stop word "Para.", which made a request that began with "Abre…" come out as "Para…"; it now ends with a request that opens something, and tests pin that a request starting with "Para…" is neither a stop nor a no (#58, closes #49).

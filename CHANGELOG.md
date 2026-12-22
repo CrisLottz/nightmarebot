@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- "Guarda el documento que tengo abierto" or "Share my screen in Teams" are done instead of answered, "Enséñame a exportar a PDF en Word" is a lesson even with Word open behind, and "quita las marcas de agua" or "olvida todo eso y abre Spotify" no longer clear the drawings or the preferences (#161, closes #145).
 - "Cancela la tarea", "Detén la tarea", "Stop that", "Cancel the task", "Párate" and the like stop a task, and answer no when Wayfinder asks whether to send (#160, closes #96).
 - "Open Ana's chat", "Abre la carpeta Descargas" or "Open my last email" no longer end as done when only the app has opened (#159, closes #99).
 - "Move to trash", "Sign", "Acepto", "Realizar pedido", "Finalizar tarea" and others like them now wait for your own click, as do buttons with no name and the keys that do the same (Alt+S, Ctrl+F4, Space on a risky button) (#158, closes #95).

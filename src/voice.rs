@@ -779,8 +779,11 @@ impl Assistant {
             };
             return self.point(&last.request, last.lang, window, flags, Some(fix));
         }
-        // "¿Qué dice el error en el bloc de notas?" while another window is in front.
-        if let Some(named) = self.named_window(&text, &window) {
+        // "¿Qué dice el error en el bloc de notas?" while another window is in front. A lesson
+        // about another app ("enséñame a exportar en Word") goes to it by itself.
+        if !(obey && intent::wants_lesson(&text))
+            && let Some(named) = self.named_window(&text, &window)
+        {
             return self.explain(&text, lang, named, flags);
         }
         if intent::wants_screen(&text) {

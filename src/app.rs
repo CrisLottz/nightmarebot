@@ -86,6 +86,9 @@ pub const WM_SETTINGS: u32 = WM_APP + 14;
 const SHIFT_TIMER: usize = 2;
 /// Shift down this long, alone: held, not tapped.
 const SHIFT_HOLD_MS: u32 = 450;
+/// While an answer is said after its request ended: looks whether it is done, to give Esc back.
+const VOICE_TIMER: usize = 8;
+const VOICE_CHECK_MS: u32 = 250;
 const DO_HOTKEY_ID: i32 = 2;
 
 /// What the "do it" gate watches for: nothing, input that pauses the run, or the user's own
@@ -500,6 +503,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             with_app(|app| app.jobs.send(Job::Click(x, y)));
         }
         WM_TIMER if wparam.0 == WATCH_TIMER => watch_clicks(false),
+        WM_TIMER if wparam.0 == VOICE_TIMER => watch_escape(),
         // `taskkill` without /F, or another program asking Wayfinder to close.
         WM_CLOSE => quit(),
         WM_DESTROY => unsafe { PostQuitMessage(0) },
@@ -849,10 +853,32 @@ fn gate_key(vk: u32) {
     }
 }
 
-/// The icon follows the phase, and Esc is caught only while a request runs.
+/// Whether Esc is Wayfinder's: while a request runs, and while its answer is still being said,
+/// which goes on after the request ended. The rest of the time it is the app's in front.
+fn takes_escape(phase: Phase, speaking: bool) -> bool {
+    phase != Phase::Idle || speaking
+}
+
+/// Catches Esc while it is Wayfinder's, and until the press that stopped something is let go: held
+/// down, it repeats.
+fn watch_escape() {
+    let phase = phase();
+    let watch = takes_escape(phase, tts::speaking()) || ESC_DOWN.load(Ordering::Relaxed);
+    set_hook(watch);
+    let hwnd = Some(main_hwnd());
+    unsafe {
+        if phase == Phase::Idle && watch {
+            SetTimer(hwnd, VOICE_TIMER, VOICE_CHECK_MS, None);
+        } else {
+            let _ = KillTimer(hwnd, VOICE_TIMER);
+        }
+    }
+}
+
+/// The icon follows the phase, and so does who gets Esc.
 fn on_phase() {
     let phase = phase();
-    set_hook(phase != Phase::Idle);
+    watch_escape();
     with_app(|app| {
         app.wake.set_busy(phase != Phase::Idle);
         app.wake.set_recording(phase == Phase::Listening);
@@ -868,10 +894,16 @@ fn on_phase() {
 }
 
 fn on_escape() {
+    tts::stop();
     if phase() == Phase::Idle {
+        info!("Esc: the voice is cut short");
+        with_app(|app| {
+            if let Some(overlay) = &app.overlay {
+                overlay.hide();
+            }
+        });
         return;
     }
-    tts::stop();
     info!("Esc: request cancelled");
     with_app(|app| {
         app.flags.cancel.store(true, Ordering::Relaxed);
@@ -950,7 +982,7 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
-/// Swallows a physical Esc while a request runs and tells the main window. Keys sent by programs
+/// Swallows a physical Esc while it is Wayfinder's and tells the main window. Keys sent by programs
 /// (including Wayfinder's own) pass through.
 unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
@@ -968,7 +1000,8 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         }
         if info.vkCode == VK_ESCAPE.0 as u32 && physical {
             let message = wparam.0 as u32;
-            if message == WM_KEYDOWN || message == WM_SYSKEYDOWN {
+            let ours = ESC_DOWN.load(Ordering::Relaxed) || takes_escape(phase(), tts::speaking());
+            if ours && (message == WM_KEYDOWN || message == WM_SYSKEYDOWN) {
                 if !ESC_DOWN.swap(true, Ordering::Relaxed) {
                     unsafe {
                         let _ = PostMessageW(Some(main_hwnd()), WM_ESCAPE, WPARAM(0), LPARAM(0));
@@ -1734,6 +1767,16 @@ mod tests {
         let running = Running::open(short.id()).unwrap();
         assert!(running.ended_within(Duration::from_secs(20)));
         assert!(matches!(short.try_wait(), Ok(Some(_))), "it had ended");
+    }
+
+    #[test]
+    fn esc_cuts_an_answer_said_after_its_request_ended() {
+        assert!(takes_escape(Phase::Idle, true));
+        assert!(takes_escape(Phase::Doing, false));
+        assert!(
+            !takes_escape(Phase::Idle, false),
+            "it is the app's in front"
+        );
     }
 
     #[test]

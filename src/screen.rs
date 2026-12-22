@@ -36,7 +36,7 @@ pub fn use_element(
     }
     let control = act::find(window.hwnd, element)?;
     let used = match text {
-        Some(text) => act::set_text(window.hwnd, &control, text)?,
+        Some(text) => act::set_text(window.hwnd, &control, element, text)?,
         None => act::activate(window.hwnd, &control)?,
     };
     Ok(format!("{used:?}"))

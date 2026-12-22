@@ -738,6 +738,18 @@ pub fn focus_is_text() -> bool {
     }
 }
 
+/// Whether what is typed now goes into a password field; `None` when Windows does not say which
+/// control has the keyboard focus, or what it is.
+pub fn focus_is_password() -> Option<bool> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let automation: IUIAutomation =
+            CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok()?;
+        let element = automation.GetFocusedElement().ok()?;
+        element.CurrentIsPassword().ok().map(|p| p.as_bool())
+    }
+}
+
 /// The control that has the keyboard focus, as a list element (numbered 0): its kind and its
 /// name, or what Windows calls its kind when it has no name ("search box" in some apps).
 pub fn focused_element() -> Option<UiElement> {

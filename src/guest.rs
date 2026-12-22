@@ -870,6 +870,10 @@ pub fn use_element(
     element: &UiElement,
     text: Option<&str>,
 ) -> Result<String> {
+    // An agent of an older version types a new line as Enter, which could send.
+    if element.kind != "document" && text.is_some_and(act::has_line_break) {
+        return Err(act::one_line(element.kind, &element.name));
+    }
     let Reply::Done { used } = vm.link.ask(&Request::Use {
         window: window.hwnd as i64,
         kind: element.kind.to_string(),
@@ -892,6 +896,9 @@ pub fn add_text(
     element: &UiElement,
     text: &str,
 ) -> Result<String> {
+    if act::names_a_password(element.kind, &element.name) {
+        bail!(act::NO_PASSWORDS);
+    }
     let line_break = (element.kind == "document").then_some(act::SOFT_BREAK);
     if line_break.is_none() && act::has_line_break(text) {
         return Err(act::one_line(element.kind, &element.name));
@@ -1150,7 +1157,7 @@ pub fn handle(request: Request) -> Result<Reply> {
             let hwnd = window as isize;
             let control = act::find(hwnd, &element)?;
             let used = match text {
-                Some(text) => act::set_text(hwnd, &control, &text)?,
+                Some(text) => act::set_text(hwnd, &control, &element, &text)?,
                 None => act::activate(hwnd, &control)?,
             };
             Reply::Done {

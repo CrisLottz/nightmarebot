@@ -78,6 +78,10 @@ button.link { background: none; border: 0; color: var(--dim); padding: 7px 6px; 
 button.link:hover { color: var(--text); text-decoration: underline; }
 button.danger { color: var(--danger); }
 button.small { padding: 4px 10px; font-size: 12.5px; }
+.bar { height: 6px; border-radius: 3px; background: var(--faint); margin-top: 8px; overflow: hidden; }
+.bar > span { display: block; height: 100%; background: var(--accent); transition: width .2s; }
+.setup-warn { color: var(--accent); }
+label.check { display: flex; gap: 8px; align-items: center; cursor: pointer; }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .chip { display: inline-flex; align-items: center; gap: 4px; background: rgba(255,255,255,.08); border: 1px solid var(--line); border-radius: 14px; padding: 3px 4px 3px 11px; max-width: 100%; }
 .chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -154,6 +158,13 @@ const T = {
     keyHow: "Se guarda o se cambia con", modelsAdd: "Añadir modelo", unnamed: "Sin nombre", online: "en línea",
     notSaved: "No se guardó", colorDefault: "Predeterminado", loadError: "No se pudieron leer los ajustes", fix: "Arréglalo en config.toml y vuelve a abrir esta ventana.",
     discarded: "Cambios descartados.",
+    setupReading: "Revisando este PC…", setupGpu: "Tarjeta gráfica", setupNoGpu: "No se encontró ninguna: los modelos locales irían lentos.",
+    setupCloud: "El modelo de pantalla local necesita más memoria de la que tiene la tarjeta: un modelo en la nube (Claude o un endpoint, en Modelos) va mejor. Aun así puedes descargarlo.",
+    setupHave: "Ya lo tienes", setupReady: "Listo", setupStart: "Descargar y configurar", setupCancel: "Cancelar",
+    setupHelp: "Cada archivo se comprueba con su SHA-256 antes de usarse. Una descarga cortada sigue donde se quedó. Al terminar, las rutas quedan en config.toml.",
+    setupFailed: "No se completó", setupWritten: "Listo: config.toml ya apunta a lo descargado.",
+    setupCancelled: "Cancelado. Lo descargado se queda: al volver a empezar, sigue donde se quedó.",
+    dl: { "whisper-cpu": "whisper.cpp b5907 (procesador)", "holo-mmproj": "Proyector de visión de Holo3.1-4B" },
     m: { name: "Nombre", model: "Modelo (GGUF)", mmproj: "Proyector de visión (mmproj)", claude: "Modelo de Claude (en vez de los archivos)", extra_args: "Argumentos extra de llama-server", input_price: "Precio de entrada (US$ por millón)", output_price: "Precio de salida (US$ por millón)" },
   },
   en: {
@@ -175,12 +186,20 @@ const T = {
     keyHow: "Store or change it with", modelsAdd: "Add a model", unnamed: "Unnamed", online: "online",
     notSaved: "Not saved", colorDefault: "Default", loadError: "The settings could not be read", fix: "Fix it in config.toml and open this window again.",
     discarded: "Changes discarded.",
+    setupReading: "Looking at this PC…", setupGpu: "Graphics card", setupNoGpu: "None was found: local models would be slow.",
+    setupCloud: "The local screen model needs more memory than the card has: a cloud model (Claude or an endpoint, under Models) is the better choice. You can still download it.",
+    setupHave: "You have it", setupReady: "Ready", setupStart: "Download and set up", setupCancel: "Cancel",
+    setupHelp: "Each file is checked against its SHA-256 before it is used. A download cut short goes on where it stopped. At the end, the paths are in config.toml.",
+    setupFailed: "Not finished", setupWritten: "Done: config.toml now points at what was downloaded.",
+    setupCancelled: "Cancelled. What was downloaded stays: start again and it goes on where it stopped.",
+    dl: {},
     m: { name: "Name", model: "Model (GGUF)", mmproj: "Vision projector (mmproj)", claude: "Claude model (instead of the files)", extra_args: "Extra llama-server arguments", input_price: "Input price (US$ per million)", output_price: "Output price (US$ per million)" },
   },
 };
 
 // Each part of the window: its fields, as [path, kind, options].
 const SECTIONS = [
+  ["setup", [["setup", "setup"]]],
   ["general", [
     ["config.name", "text"],
     ["state.speech_language", "select", { options: ["", "es", "en"] }],
@@ -266,6 +285,7 @@ const L = {
   "s:look": ["Apariencia", "El texto bajo la ventana, el anillo y su color.", "Look", "The caption under the window, the ring and its color."],
   "s:privacy": ["Privacidad", "Lo que nunca lee, lo que nunca sale de tu PC y el registro de sesiones.", "Privacy", "What it never reads, what never leaves your PC, and the session log."],
   "s:preferences": ["Preferencias", "Lo que tiene en cuenta en cada pedido. También se añaden diciendo «recuerda que…».", "Preferences", "What it keeps in mind on every request. Saying \"remember that…\" adds one too."],
+  "s:setup": ["Preparar", "Lo que este PC necesita para Wayfinder: los programas y los modelos, descargados de sus autores y comprobados. Lo que ya tienes no se descarga.", "Setup", "What this PC needs for Wayfinder: the programs and the models, downloaded from their makers and checked. What you have is not downloaded again."],
   "s:templates": ["Plantillas", "Guarda tus ajustes con un nombre y vuelve a ellos cuando quieras.", "Templates", "Save your settings under a name and come back to them."],
   "config.name": ["Nombre", "Cómo se presenta.", "Name", "What it calls itself."],
   "state.speech_language": ["Idioma", "El de esta ventana, el menú y los textos, lo que escucha y su voz.", "Language", "Of this window, the menu and captions, what it listens for and its voice."],
@@ -567,6 +587,8 @@ function field(path, kind, opts) {
       return prefs();
     case "templates":
       return templates();
+    case "setup":
+      return setupPanel();
   }
   return null;
 }
@@ -635,6 +657,104 @@ function models() {
   };
   draw();
   return box;
+}
+
+// The first-run setup (see setup.rs): the plan for this PC, a box for each download, and how far
+// the downloads are, asked every half second while they run. The state lives here, outside the
+// page's redraws; `setup.wrap` is the panel on screen.
+const setup = { wrap: null, plan: null, picked: null, job: null, timer: 0 };
+const setupSize = (b) => b >= 1073741824 ? `${(b / 1073741824).toFixed(1)} GB` : `${b > 0 ? Math.max(1, Math.round(b / 1048576)) : 0} MB`;
+
+function setupPanel() {
+  setup.wrap = el("div", { class: "setup" });
+  setupDraw();
+  if (!setup.plan) setupRead().catch((e) => toast(e.message, true));
+  return setup.wrap;
+}
+
+function setupDraw() {
+  const { wrap, plan, picked, job } = setup;
+  if (!wrap) return;
+  wrap.replaceChildren();
+  if (!plan || !picked) { wrap.append(el("div", { class: "empty" }, t.setupReading)); return; }
+  const running = Boolean(job && job.running);
+  const group = el("div", { class: "group" });
+  const g = plan.gpu;
+  group.append(el("div", { class: "row wide" }, el("div", {},
+    el("label", {}, t.setupGpu),
+    el("div", { class: "help" }, g ? `${g.name} · ${setupSize(g.vram_mb * 1048576)}` : t.setupNoGpu),
+    plan.local_fits ? null : el("div", { class: "help setup-warn" }, t.setupCloud))));
+  for (const item of plan.items) {
+    const d = item.download;
+    const box = el("input", { type: "checkbox", disabled: running, onchange: () => {
+      if (box.checked) picked.add(d.id); else picked.delete(d.id);
+      setupDraw();
+    } });
+    box.checked = picked.has(d.id);
+    const now = running && job.current === d.id;
+    const done = job && job.finished.includes(d.id) && !item.have;
+    const percent = now ? Math.floor(100 * job.done / Math.max(1, job.total)) : 0;
+    group.append(el("div", { class: "row" },
+      el("div", {},
+        el("label", { class: "check" }, box, t.dl[d.id] || d.label),
+        el("div", { class: "help mono" }, item.have ? `${t.setupHave}: ${item.have}` : d.file),
+        now ? el("div", { class: "bar" }, el("span", { style: `width:${percent}%` })) : null),
+      el("div", { class: "ctl" }, done ? t.setupReady : now ? `${percent}% · ${setupSize(job.done)} / ${setupSize(d.size)}` : setupSize(d.size))));
+  }
+  const total = plan.items.filter((i) => picked.has(i.download.id)).reduce((s, i) => s + i.download.size, 0);
+  const action = running
+    ? el("button", { onclick: () => api("setup/cancel", {}).catch((e) => toast(e.message, true)) }, t.setupCancel)
+    : el("button", { class: "primary", disabled: total === 0, onclick: setupStart }, `${t.setupStart} · ${setupSize(total)}`);
+  group.append(el("div", { class: "row wide" }, el("div", { class: "help" }, t.setupHelp), el("div", {}, action)));
+  wrap.append(group);
+  if (job && job.failed) wrap.append(el("p", { class: "help setup-warn" }, `${t.setupFailed}: ${job.failed}`));
+  if (job && job.cancelled) wrap.append(el("p", { class: "help" }, t.setupCancelled));
+  if (job && job.written) wrap.append(el("p", { class: "help" }, t.setupWritten));
+}
+
+// The plan again: at the start, and once the settings point at what was downloaded.
+async function setupRead() {
+  const plan = await api("setup");
+  setup.plan = plan;
+  setup.job = plan.job;
+  if (!setup.picked) setup.picked = new Set(plan.items.filter((i) => i.chosen).map((i) => i.download.id));
+  if (plan.job.running) setupWatch();
+  setupDraw();
+}
+
+function setupWatch() {
+  if (!setup.timer) setup.timer = setInterval(setupPoll, 500);
+}
+
+async function setupPoll() {
+  try {
+    setup.job = await api("setup/progress");
+  } catch (e) {
+    toast(e.message, true);
+    return;
+  }
+  if (!setup.job.running) {
+    clearInterval(setup.timer);
+    setup.timer = 0;
+    if (setup.job.written) {
+      // The settings changed under the page: it reads them again, so a later Save keeps the
+      // new paths, and the panel asks for the plan again, which shows them as yours.
+      setup.picked = null;
+      setup.plan = null;
+      await load().catch((e) => toast(e.message, true));
+      toast(t.setupWritten);
+      return;
+    }
+  }
+  setupDraw();
+}
+
+async function setupStart() {
+  try {
+    setup.job = await api("setup/start", { ids: [...setup.picked] });
+    setupWatch();
+    setupDraw();
+  } catch (e) { toast(e.message, true); }
 }
 
 // The preferences: each one can be edited or removed, and one added.

@@ -47,6 +47,9 @@ Usage:
                                         train/wake.py (it stays on this computer)
   wayfinder-cli say \"<sentence>\"        say it with the voice in the settings ([voice]); --out <file.wav> saves it
   wayfinder-cli voices                  list the voices installed in Windows
+  wayfinder-cli setup                   what this PC needs (programs, models) for its graphics card
+  wayfinder-cli setup --yes             download it, check each file's SHA-256 and set the paths;
+                                        or name the downloads: wayfinder-cli setup whisper-turbo
   wayfinder-cli vm status               wait for the Wayfinder agent in each VM and show what it sees
   wayfinder-cli vm register             let this PC's VMs reach Wayfinder (once, as administrator)
   wayfinder-cli cloud key               save the Anthropic API key in the Credential Manager: paste
@@ -94,6 +97,7 @@ struct Args {
     times: usize,
     out: Option<PathBuf>,
     model: Option<String>,
+    yes: bool,
 }
 
 fn parse_args(raw: Vec<String>) -> Result<Args> {
@@ -109,6 +113,7 @@ fn parse_args(raw: Vec<String>) -> Result<Args> {
         times: 1,
         out: None,
         model: None,
+        yes: false,
     };
     let mut iter = raw.into_iter();
     while let Some(arg) = iter.next() {
@@ -127,6 +132,7 @@ fn parse_args(raw: Vec<String>) -> Result<Args> {
             "--out" => args.out = Some(iter.next().context("--out needs a file")?.into()),
             "--model" => args.model = Some(iter.next().context("--model needs a model's name")?),
             "--visible-to-capture" => args.visible_to_capture = true,
+            "--yes" => args.yes = true,
             "-h" | "--help" => args.command = "help".into(),
             _ if args.command.is_empty() => args.command = arg,
             _ => args.positional.push(arg),
@@ -172,6 +178,7 @@ fn run(raw: Vec<String>) -> Result<()> {
             cmd_ask(config_path, &request, &args)
         }
         "listen" => cmd_listen(config_path, &args),
+        "setup" => cmd_setup(&config_path, &args),
         "do" => {
             let task = args.positional.join(" ");
             if task.trim().is_empty() {
@@ -662,6 +669,112 @@ fn cmd_cloud_test(config: &Config, name: Option<&str>) -> Result<()> {
     println!(
         "{}: US${:.5} of US${:.2}",
         spend.month, spend.usd, config.claude.monthly_limit_usd
+    );
+    Ok(())
+}
+
+/// The first-run setup in the terminal: what would be downloaded, and with `--yes` (or ids named
+/// after `setup`), the downloads and the settings.
+fn cmd_setup(config_path: &std::path::Path, args: &Args) -> Result<()> {
+    use wayfinder::setup;
+    let config = Config::load(config_path)?;
+    let gpus = setup::gpus();
+    let plan = setup::plan(&config, &gpus);
+    match &plan.gpu {
+        Some(g) => println!(
+            "Graphics card: {} ({:?}, {} MB)",
+            g.name, g.vendor, g.vram_mb
+        ),
+        None => println!("Graphics card: none found"),
+    }
+    if !plan.local_fits {
+        println!(
+            "The local screen model needs more of the card's memory than there is: a Claude model \
+             or an endpoint is the better choice (it is still offered)."
+        );
+    }
+    let mb = |b: u64| b as f64 / 1_048_576.0;
+    let wanted: Vec<&str> = args.positional.iter().map(String::as_str).collect();
+    let chosen: Vec<&setup::Item> = plan
+        .items
+        .iter()
+        .filter(|i| {
+            if wanted.is_empty() {
+                i.chosen
+            } else {
+                wanted.contains(&i.download.id)
+            }
+        })
+        .collect();
+    for i in &plan.items {
+        let mark = if chosen.iter().any(|c| c.download.id == i.download.id) {
+            "download"
+        } else if i.have.is_some() {
+            "have"
+        } else {
+            "skip"
+        };
+        println!(
+            "  [{mark:<8}] {:<16} {:>8.1} MB  {}{}",
+            i.download.id,
+            mb(i.download.size),
+            i.download.label,
+            i.have
+                .as_ref()
+                .map(|p| format!(" — {}", p.display()))
+                .unwrap_or_default()
+        );
+    }
+    // Others by id, beyond the plan (another Whisper or quantization).
+    for id in &wanted {
+        if !plan.items.iter().any(|i| i.download.id == *id) {
+            let d = setup::by_id(id).with_context(|| format!("there is no download {id:?}"))?;
+            println!(
+                "  [download] {:<16} {:>8.1} MB  {}",
+                d.id,
+                mb(d.size),
+                d.label
+            );
+        }
+    }
+    let downloads: Vec<&'static setup::Download> = if wanted.is_empty() {
+        chosen.iter().map(|i| i.download).collect()
+    } else {
+        wanted
+            .iter()
+            .map(|id| setup::by_id(id).with_context(|| format!("there is no download {id:?}")))
+            .collect::<Result<_>>()?
+    };
+    let total: u64 = downloads.iter().map(|d| d.size).sum();
+    println!("To download: {:.1} MB", mb(total));
+    if downloads.is_empty() {
+        println!("Nothing is missing.");
+        return Ok(());
+    }
+    if !args.yes && wanted.is_empty() {
+        println!("Run `wayfinder-cli setup --yes` to download it, or name the ids to download.");
+        return Ok(());
+    }
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let mut got = Vec::new();
+    for d in downloads {
+        let shown = std::cell::Cell::new(0u64);
+        let progress = |done: u64, total: u64| {
+            let percent = done * 100 / total.max(1);
+            if percent != shown.get() {
+                shown.set(percent);
+                eprint!("\r{}: {percent}%   ", d.file);
+            }
+        };
+        let path = setup::fetch(d, &progress, &cancel)?;
+        eprintln!("\r{}: ready at {}", d.file, path.display());
+        got.push((d.part, path));
+    }
+    let new = setup::with_paths(&config, &got);
+    wayfinder::settings::write_config(config_path, &new)?;
+    println!(
+        "The settings now point at what was downloaded: {}",
+        config_path.display()
     );
     Ok(())
 }

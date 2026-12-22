@@ -26,7 +26,7 @@ use anyhow::Result;
 use log::info;
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VIRTUAL_KEY, VK_CONTROL, VK_DELETE, VK_MENU, VK_RETURN,
+    VIRTUAL_KEY, VK_CONTROL, VK_DELETE, VK_MENU, VK_RETURN, VK_SPACE,
 };
 
 use crate::act::{self, Shortcut};
@@ -587,26 +587,37 @@ fn steps_until_the_end(
                 say.drag_risky.replace("{name}", &what.name),
             ));
         }
-        // The field Enter goes to: the one the last step typed into by name or, after
-        // keystrokes or with nothing typed just before, the one that has the keyboard focus now
-        // (a search opened with a shortcut, an address bar).
+        // The field Enter goes to, or the control Space uses: the one the last step typed into
+        // by name or, after keystrokes or with nothing typed just before, the one that has the
+        // keyboard focus now (a search opened with a shortcut, an address bar).
         let field = match (&planned, &typed_into) {
             (_, Some(f)) => Some(f.clone()),
             (Planned::Press { shortcut, .. }, None)
-                if shortcut.key == VK_RETURN && window.vm.is_none() =>
+                if matches!(shortcut.key, VK_RETURN | VK_SPACE) && window.vm.is_none() =>
             {
                 crate::uia::focused_element()
             }
             _ => None,
         };
+        let used = key_uses(&planned, field.as_ref(), &snapshot);
+        let risk = risky(&planned, field.as_ref()).or_else(|| match &planned {
+            Planned::Press { shortcut, .. }
+                if used.is_some()
+                    || (window.vm.is_some() && blind_space(shortcut, field.as_ref(), steps)) =>
+            {
+                Some((None, Some(shortcut.key.0)))
+            }
+            _ => None,
+        });
+        let send = is_send(&planned) || used.is_some_and(|e| sends(what_it_does(e)));
         // A message or a form to send: it is read back and the user answers by voice. Other
         // risky steps, and a send nobody answered, are left to the user's own click or key.
         let mut said_yes = false;
         // A send asked about by voice that nobody answered: a word after Shift still answers it.
         let mut unanswered_send = false;
         if !task.teach
-            && risky(&planned, field.as_ref()).is_some()
-            && is_send(&planned)
+            && risk.is_some()
+            && send
             && let Some(ask) = task.ask
         {
             let message = last_typed
@@ -650,7 +661,7 @@ fn steps_until_the_end(
         } else {
             None
         };
-        let left_to_user = lesson.or_else(|| risky(&planned, field.as_ref()).filter(|_| !said_yes));
+        let left_to_user = lesson.or(risk.filter(|_| !said_yes));
         let by_user = if let Some((rect, key)) = left_to_user {
             if lesson.is_some() {
                 let turn = match key {
@@ -1371,9 +1382,7 @@ fn risky(planned: &Planned, typed_into: Option<&UiElement>) -> Option<(Option<Re
     match planned {
         Planned::Use {
             action, element, ..
-        } if action == "click" && is_risky_name(what_it_does(element)) => {
-            Some((Some(element.rect), None))
-        }
+        } if action == "click" && is_risky_control(element) => Some((Some(element.rect), None)),
         Planned::ClickAt { label, within, .. } if is_risky_label(label) => {
             Some((Some(*within), None))
         }
@@ -1545,6 +1554,14 @@ fn is_title_bar_control(e: &UiElement, window_top: i32) -> bool {
             .any(|w| TITLE_BAR.contains(&w))
 }
 
+/// Whether Space would use a control nobody knows: inside a VM the focus is not known, and a key
+/// pressed just before (Tab, an arrow) may have left it on any button.
+fn blind_space(shortcut: &Shortcut, typed_into: Option<&UiElement>, steps: &[DoneStep]) -> bool {
+    shortcut.key == VK_SPACE
+        && typed_into.is_none()
+        && steps.last().is_some_and(|s| s.action == "press")
+}
+
 /// Whether a risky step sends something: a Send / Enviar button, or Enter.
 fn is_send(planned: &Planned) -> bool {
     match planned {
@@ -1599,14 +1616,58 @@ fn send_question(say: &Strings, what: &str, message: Option<&str>) -> String {
 }
 
 /// Shortcuts that send, delete or close: Enter (alone it sends a form or a message, with Ctrl it
-/// sends a mail), Delete, Alt+F4, and Ctrl+W, Ctrl+Q, Ctrl+D (close a tab, quit, delete a file in
-/// File Explorer).
+/// sends a mail), Delete, Alt+F4 and Ctrl+F4, Alt+S (sends in some mail apps), and Ctrl+W, Ctrl+Q,
+/// Ctrl+D (close a tab, quit, delete a file in File Explorer).
 pub fn is_risky_shortcut(shortcut: &Shortcut) -> bool {
     let letter = |c: u8| shortcut.key == VIRTUAL_KEY(c as u16);
+    let (ctrl, alt) = (shortcut.has(VK_CONTROL), shortcut.has(VK_MENU));
     shortcut.key == VK_RETURN
         || shortcut.key == VK_DELETE
-        || (shortcut.has(VK_MENU) && shortcut.key == VIRTUAL_KEY(0x73))
-        || (shortcut.has(VK_CONTROL) && (letter(b'W') || letter(b'Q') || letter(b'D')))
+        || ((alt || ctrl) && shortcut.key == VIRTUAL_KEY(0x73))
+        || (alt && letter(b'S'))
+        || (ctrl && (letter(b'W') || letter(b'Q') || letter(b'D')))
+}
+
+/// The control a key uses in place of a click, when that is a risky one: Space the one with the
+/// keyboard focus, Alt and a letter the one with that letter underlined. Windows does not say
+/// which one that is, so any risky button with the letter in its name counts. Where there is a
+/// menu bar or a ribbon the letter opens a menu instead, except Alt+S, which sends in mail apps.
+fn key_uses<'a>(
+    planned: &Planned,
+    focused: Option<&'a UiElement>,
+    snapshot: &'a UiSnapshot,
+) -> Option<&'a UiElement> {
+    let Planned::Press { shortcut, .. } = planned else {
+        return None;
+    };
+    let button = |e: &UiElement| matches!(e.kind, "button" | "splitbutton" | "link" | "menuitem");
+    if shortcut.key == VK_SPACE {
+        return focused.filter(|e| button(e) && is_risky_control(e));
+    }
+    let letter = u8::try_from(shortcut.key.0)
+        .ok()
+        .filter(u8::is_ascii_uppercase)
+        .map(char::from)?;
+    if shortcut.modifiers != [VK_MENU] {
+        return None;
+    }
+    let menus = snapshot
+        .elements
+        .iter()
+        .any(|e| matches!(e.kind, "menubar" | "menuitem" | "tab"));
+    let mut found = snapshot.elements.iter().filter(|e| {
+        let name = what_it_does(e);
+        button(e)
+            && is_risky_name(name)
+            && !is_title_bar_control(e, snapshot.window.rect.top)
+            && apps::plain(name).to_uppercase().contains(letter)
+            && (!menus || (letter == 'S' && sends(name)))
+    });
+    // Only a send is confirmed by voice, so with two that fit, the other one goes first.
+    found
+        .clone()
+        .find(|e| !sends(what_it_does(e)))
+        .or_else(|| found.next())
 }
 
 /// Starts the app the task asked for and returns its window once it is in front. An app that is
@@ -1997,7 +2058,10 @@ const RISKY_WORDS: &[&str] = &[
     "transfer",
     "confirm",
     "accept",
+    "agree",
     "approve",
+    "authorize",
+    "authorise",
     "close",
     "empty",
     "overwrite",
@@ -2007,25 +2071,50 @@ const RISKY_WORDS: &[&str] = &[
     "signout",
     "enviar",
     "envia",
+    "envie",
+    "mandar",
+    "manda",
+    "entregar",
     "eliminar",
     "elimina",
+    "elimine",
+    "suprimir",
+    "suprime",
+    "suprima",
     "borrar",
     "borra",
+    "borre",
     "quitar",
+    "quita",
     "descartar",
+    "descarta",
     "pagar",
     "paga",
+    "pague",
     "comprar",
     "compra",
+    "compre",
     "publicar",
     "cerrar",
+    "cierra",
     "desinstalar",
+    "desinstala",
     "formatear",
     "restablecer",
     "transferir",
     "confirmar",
+    "confirma",
+    "confirmo",
     "aceptar",
+    "acepta",
+    "acepte",
+    "acepto",
     "aprobar",
+    "aprueba",
+    "apruebo",
+    "autorizar",
+    "autoriza",
+    "autorizo",
     "vaciar",
     "sobrescribir",
     "reemplazar",
@@ -2038,8 +2127,10 @@ const RISKY_WORDS: &[&str] = &[
     "allow",
     "permitir",
     "firmar",
+    "firmo",
     "install",
     "instalar",
+    "instala",
 ];
 const RISKY_PHRASES: &[&str] = &[
     "don't save",
@@ -2050,6 +2141,53 @@ const RISKY_PHRASES: &[&str] = &[
     "log out",
     "shut down",
     "cerrar sesion",
+    "estoy de acuerdo",
+    "firma aqui",
+    "firme aqui",
+];
+/// Names that are risky only when they say nothing else: "Exit" closes the app, and "Exit full
+/// screen" does not.
+const RISKY_ALONE: &[&str] = &["exit", "quit", "salir"];
+/// Words that are risky only next to one another: "Trash" and "Tarea" open something, and "Move
+/// to trash" and "Finalizar tarea" do not.
+const RISKY_TOGETHER: &[(&[&str], &[&str])] = &[
+    (
+        &[
+            "move", "throw", "put", "mover", "mueve", "tirar", "tira", "echar",
+        ],
+        &["trash", "bin", "papelera", "basura"],
+    ),
+    (
+        &[
+            "proceed",
+            "continue",
+            "make",
+            "proceder",
+            "procede",
+            "continuar",
+            "realizar",
+            "realiza",
+            "hacer",
+            "tramitar",
+            "tramita",
+            "finalizar",
+            "completar",
+            "efectuar",
+            "ir",
+        ],
+        &["payment", "pago", "pedido"],
+    ),
+    (
+        &[
+            "end",
+            "kill",
+            "finalizar",
+            "finaliza",
+            "terminar",
+            "termina",
+        ],
+        &["task", "process", "tarea", "proceso"],
+    ),
 ];
 
 /// Where a drop deletes, besides what `is_risky_name` catches: opening the trash is harmless,
@@ -2086,13 +2224,8 @@ const RISKY_LABEL_WORDS: &[&str] = &[
     // Delete, recycle.
     "recycle",
     "trash",
-    "suprimir",
-    "suprime",
     "reciclar",
     "recicla",
-    "elimina",
-    "quita",
-    "descarta",
     // Modify.
     "modify",
     "edit",
@@ -2117,8 +2250,6 @@ const RISKY_LABEL_WORDS: &[&str] = &[
     "ejecuta",
     "lanzar",
     // Send.
-    "mandar",
-    "manda",
     "reply",
     "responder",
     "responde",
@@ -2130,9 +2261,6 @@ const RISKY_LABEL_WORDS: &[&str] = &[
     // Confirm.
     "apply",
     "aplicar",
-    "acepta",
-    "confirma",
-    "agree",
     // Finish.
     "finish",
     "end",
@@ -2175,9 +2303,36 @@ pub fn is_risky_name(name: &str) -> bool {
     if RISKY_PHRASES.iter().any(|p| plain.contains(p)) {
         return true;
     }
-    plain
+    let words: Vec<&str> = plain
         .split(|c: char| !c.is_alphanumeric())
-        .any(|word| RISKY_WORDS.contains(&word))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let has = |some: &[&str]| words.iter().any(|w| some.contains(w));
+    has(RISKY_WORDS)
+        || matches!(words[..], [only] if RISKY_ALONE.contains(&only))
+        || RISKY_TOGETHER.iter().any(|(does, what)| has(does) && has(what))
+        // "Sign", "Adopt and sign", but not "Sign in" or "Sign up".
+        || words.iter().enumerate().any(|(i, w)| {
+            matches!(*w, "sign" | "esign")
+                && !matches!(words.get(i + 1), Some(&("in" | "up" | "on" | "language")))
+        })
+}
+
+/// Whether a click on a control is left to the user: its name says it does something hard to
+/// undo or, on a button, it says nothing at all, or only "Trash".
+fn is_risky_control(element: &UiElement) -> bool {
+    let name = what_it_does(element);
+    let button = matches!(element.kind, "button" | "splitbutton");
+    is_risky_name(name)
+        || (button && (says_nothing(name) || RISKY_DROPS.contains(&apps::plain(name).trim())))
+}
+
+/// Whether a name tells nothing about the control: there is none, only the symbol of an icon font
+/// (private characters, which show as a picture there and as nothing here), or its kind.
+fn says_nothing(name: &str) -> bool {
+    name.chars()
+        .all(|c| c.is_whitespace() || ('\u{e000}'..='\u{f8ff}').contains(&c))
+        || matches!(name.trim().to_lowercase().as_str(), "button" | "botón")
 }
 
 fn carry_out(planned: &Planned, window: &ForegroundWindow) -> Result<()> {
@@ -2568,6 +2723,25 @@ mod tests {
             "OK",
             "Yes",
             "Sí",
+            // What the README promises, in the words apps use.
+            "Move to trash",
+            "Mover a la papelera",
+            "Suprimir",
+            "Sign",
+            "Adopt and Sign",
+            "Firme aquí",
+            "Acepto",
+            "I agree",
+            "Estoy de acuerdo",
+            "Realizar pedido",
+            "Proceder al pago",
+            "Continue to payment",
+            "Place order",
+            "End task",
+            "Finalizar tarea",
+            "Mandar",
+            "Exit",
+            "Salir",
         ] {
             assert!(is_risky_name(name), "{name}");
         }
@@ -2579,6 +2753,22 @@ mod tests {
             "Sender name",
             "Memory store",
             "Historial",
+            // They only open something.
+            "Reply",
+            "Responder a todos",
+            "Share",
+            "Compartir",
+            "Trash",
+            "Papelera",
+            "Sign in",
+            "Sign up",
+            "Exit full screen",
+            "Salir de pantalla completa",
+            "Métodos de pago",
+            "Mis pedidos",
+            "Tareas",
+            "Go to end",
+            "Firma",
         ] {
             assert!(!is_risky_name(name), "{name}");
         }
@@ -3022,6 +3212,8 @@ mod tests {
             "ctrl+shift+w",
             "ctrl+q",
             "ctrl+d",
+            "ctrl+F4",
+            "alt+s",
         ] {
             assert!(
                 risky(&plan(&step("press", None, key), &list, &[]).unwrap(), None).is_some(),
@@ -3034,7 +3226,11 @@ mod tests {
             "ctrl+shift+n",
             "F2",
             "alt+left",
+            "alt+f",
             "ctrl+l",
+            "ctrl+s",
+            "F4",
+            "space",
         ] {
             assert!(
                 risky(&plan(&step("press", None, key), &list, &[]).unwrap(), None).is_none(),
@@ -3056,6 +3252,84 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn a_button_that_says_nothing_waits() {
+        let waits = |kind, name: &str| {
+            let list = [element(1, kind, name)];
+            let mut click = step("click", None, "");
+            click.name = Some(crate::brain::step_name(&list[0]));
+            risky(&plan(&click, &list, &[]).unwrap(), None).is_some()
+        };
+        for name in ["", " ", "\u{e74d}", "Button", "Trash"] {
+            assert!(waits("button", name), "{name:?}");
+        }
+        // Symbols say something, and only buttons do things by themselves.
+        for name in ["+", "×", "="] {
+            assert!(!waits("button", name), "{name}");
+        }
+        for (kind, name) in [("edit", ""), ("listitem", ""), ("treeitem", "Trash")] {
+            assert!(!waits(kind, name), "{kind} {name}");
+        }
+    }
+
+    #[test]
+    fn a_key_that_uses_a_risky_button_waits_like_a_click() {
+        let mut snapshot = UiSnapshot {
+            window: window("Notes", "notes.exe"),
+            elements: vec![
+                element(1, "button", "Save"),
+                element(2, "button", "Don't save"),
+                element(3, "button", "Cancel"),
+            ],
+            values: Vec::new(),
+            unread: Vec::new(),
+            total: 3,
+            took_ms: 0,
+        };
+        // Below the title bar, whose Close is not reached by a letter.
+        for e in &mut snapshot.elements {
+            e.rect.top = 200;
+            e.rect.bottom = 220;
+        }
+        snapshot.elements.push(element(4, "button", "Close"));
+        let press = |key: &str| plan(&step("press", None, key), &[], &[]).unwrap();
+        let used = |key: &str, focused: Option<&UiElement>, snapshot: &UiSnapshot| {
+            key_uses(&press(key), focused, snapshot).map(|e| e.name.clone())
+        };
+        let dont_save = Some("Don't save".to_string());
+        assert_eq!(used("alt+n", None, &snapshot), dont_save);
+        assert_eq!(used("alt+c", None, &snapshot), None);
+        assert_eq!(used("ctrl+n", None, &snapshot), None);
+        assert_eq!(used("F1", None, &snapshot), None);
+        // Space uses the control with the focus.
+        assert_eq!(
+            used("space", Some(&snapshot.elements[1]), &snapshot),
+            dont_save
+        );
+        assert_eq!(used("space", Some(&snapshot.elements[0]), &snapshot), None);
+        assert_eq!(used("space", None, &snapshot), None);
+        // With a menu bar the letter opens a menu; Alt+S sends all the same.
+        snapshot.elements.push(element(5, "menubar", ""));
+        assert_eq!(used("alt+n", None, &snapshot), None);
+        let mut send = element(6, "button", "Send");
+        (send.rect.top, send.rect.bottom) = (200, 220);
+        snapshot.elements.push(send);
+        assert_eq!(used("alt+s", None, &snapshot).as_deref(), Some("Send"));
+        // Inside a VM the focus is not known: after a key, Space waits.
+        let Planned::Press { shortcut, .. } = press("space") else {
+            panic!("a key")
+        };
+        let tab = press("Tab").into_done(false);
+        let steps = std::slice::from_ref(&tab);
+        assert!(blind_space(&shortcut, None, steps));
+        assert!(!blind_space(&shortcut, None, &[]));
+        assert!(!blind_space(
+            &shortcut,
+            Some(&element(1, "edit", "To")),
+            steps
+        ));
     }
 
     #[test]

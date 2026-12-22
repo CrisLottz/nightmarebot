@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- The model is now told that only your words are instructions: what a page, a mail or a window's title says is content, whatever it asks for (#163, closes #97).
 - Pressing Down several times, clicking "+" five times or scrolling a long page no longer stops a task as stuck: only repeats that change nothing in the window count (#162, closes #101).
 - "Guarda el documento que tengo abierto" or "Share my screen in Teams" are done instead of answered, "Enséñame a exportar a PDF en Word" is a lesson even with Word open behind, and "quita las marcas de agua" or "olvida todo eso y abre Spotify" no longer clear the drawings or the preferences (#161, closes #145).
 - "Cancela la tarea", "Detén la tarea", "Stop that", "Cancel the task", "Párate" and the like stop a task, and answer no when Wayfinder asks whether to send (#160, closes #96).

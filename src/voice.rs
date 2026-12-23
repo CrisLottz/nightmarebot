@@ -576,7 +576,7 @@ impl Assistant {
         let anchor = Some(window.rect);
         // A media request needs neither the window nor the models.
         let lang = State::load().language(&self.config.ui_language);
-        if let Some(done) = self.media(request, lang, anchor) {
+        if let Some(done) = self.media(request, lang, &window) {
             return self.finish(Ok(done), flags, anchor);
         }
         let result = match self.see(window) {
@@ -834,7 +834,7 @@ impl Assistant {
             return Ok(self.clear(&text, lang));
         }
         // "Skip that song", "pausa la música", "volume 30%": at once, without the model.
-        if let Some(done) = self.media(&text, lang, anchor) {
+        if let Some(done) = self.media(&text, lang, &window) {
             return Ok(done);
         }
 
@@ -977,8 +977,13 @@ impl Assistant {
     /// A media request ("skip that song", "pausa la música", "set volume to 30%"), done at once
     /// through Windows' media sessions and the mixer, without the model. `None`: it is not one,
     /// or there is nothing to do it on, and the request goes on as before.
-    fn media(&mut self, text: &str, lang: Language, anchor: Option<Rect>) -> Option<Outcome> {
+    fn media(&mut self, text: &str, lang: Language, front: &ForegroundWindow) -> Option<Outcome> {
         let request = media::parse(text)?;
+        if media::means_the_theme(text, &request, &front.title, &front.app) {
+            info!("media: \"tema\" is the theme here, so the model takes it");
+            return None;
+        }
+        let anchor = Some(front.rect);
         let started = Instant::now();
         let say = strings::for_language(lang);
         let reply = match media::run(&request, &self.config.media.default_app, say) {

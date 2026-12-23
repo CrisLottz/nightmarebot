@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- "Cambia el tema" with a settings window in front changes the theme, not the song, and "play" alone no longer opens a player when there is none (#236, closes #184).
 - "Close the tab" works by voice: Wayfinder says which tab or window it will close and a plain "yes" closes it, with no click needed (#234, closes #223).
 - Controls that share a name are numbered for the model ("Close Tab (3 of 3)"), so "the third one" is the third and not the first (#233, closes #225).
 - "Open a new tab" opens one tab, not two: the model is told what its last steps changed in the window (#232, closes #228).

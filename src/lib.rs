@@ -49,6 +49,7 @@ pub mod tts;
 pub mod uia;
 pub mod voice;
 pub mod wake;
+pub mod window_commands;
 
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,

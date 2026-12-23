@@ -710,7 +710,7 @@ impl Gate for AppGate {
 }
 
 /// How long a risky step waits for the user.
-const CONFIRM_LIMIT: Duration = Duration::from_secs(60);
+pub(crate) const CONFIRM_LIMIT: Duration = Duration::from_secs(60);
 
 /// Where the pointer is now: moving it farther than `TAKE_OVER_PIXELS` from here pauses the run.
 fn remember_origin() {

@@ -231,7 +231,8 @@ impl Overlay {
 
     /// Shows the status pill under `anchor` (the window being worked on), or at the bottom of the
     /// screen. Listening, Loading and Thinking stay until replaced; Answer and Error hide by
-    /// themselves after a time that grows with the text.
+    /// themselves after a time that grows with the text. Confirm stays as long as Wayfinder
+    /// waits for the user, and so does the ring on what they have to click.
     pub fn status(&self, status: Status, text: &str, anchor: Option<Rect>) {
         self.send(Command::Status {
             status,
@@ -353,6 +354,8 @@ struct PillState {
     anchor: Option<Rect>,
     since: Instant,
     until: Option<Instant>,
+    /// The user has something to do or to answer: the rings stay too (see `waits_for_user`).
+    waits: bool,
 }
 
 struct Ui {
@@ -621,13 +624,16 @@ impl Ui {
                 text,
                 anchor,
             } => {
-                let until = (!status.animated()).then(|| now + reading_time(&text));
+                let until = time_on_screen(status, &text).map(|time| now + time);
+                let waits =
+                    waits_for_user(status, self.pill_state.as_ref().is_some_and(|p| p.waits));
                 self.pill_state = Some(PillState {
                     status,
                     text,
                     anchor,
                     since: now,
                     until,
+                    waits,
                 });
                 self.draw_pill();
             }
@@ -721,10 +727,11 @@ impl Ui {
                 self.draw_cursor();
             }
         }
+        let waits = self.pill_state.as_ref().is_some_and(|p| p.waits);
         let mut i = 0;
         while i < self.points.len() {
             let point = &mut self.points[i];
-            if now >= point.until {
+            if now >= point.until && !waits {
                 let gone = self.points.remove(i);
                 self.rings[gone.layer].hide();
                 continue;
@@ -1363,6 +1370,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
+/// The longest a caption that waits for the user stays: longer than any wait, which ends by
+/// replacing it. Only a caption that nobody replaced is taken down by this.
+const WAITING_LIMIT: Duration = Duration::from_secs(120);
+
+/// How long a caption stays on screen by itself. `None`: until it is replaced.
+fn time_on_screen(status: Status, text: &str) -> Option<Duration> {
+    match status {
+        Status::Confirm => Some(WAITING_LIMIT),
+        s if s.animated() => None,
+        _ => Some(reading_time(text)),
+    }
+}
+
+/// Whether Wayfinder waits for the user while this caption shows: for a click, a key or the end
+/// of a pause, or for the answer to what the caption before asked (`waited`), which it listens
+/// for. The ring stays meanwhile, however long `point_seconds` is.
+fn waits_for_user(status: Status, waited: bool) -> bool {
+    status == Status::Confirm || (status == Status::Listening && waited)
+}
+
 /// How long an answer stays on screen: enough to read it.
 fn reading_time(text: &str) -> Duration {
     Duration::from_secs_f32((2.5 + text.chars().count() as f32 * 0.06).clamp(4.0, 15.0))
@@ -1677,6 +1704,25 @@ mod tests {
         assert_eq!(place_pill((300, 40), Some(&tall), &WORK, 10).bottom, 1030);
         let none = place_pill((300, 40), None, &WORK, 10);
         assert_eq!((none.left, none.bottom), (810, 1010));
+    }
+
+    #[test]
+    fn what_waits_for_the_user_stays_as_long_as_the_wait() {
+        let shown = time_on_screen(Status::Confirm, "Ok").unwrap();
+        assert!(shown > crate::app::CONFIRM_LIMIT);
+        assert!(shown > crate::agent::PAUSE_LIMIT);
+        assert_eq!(time_on_screen(Status::Thinking, "Ok"), None);
+        assert_eq!(
+            time_on_screen(Status::Answer, "Ok"),
+            Some(reading_time("Ok"))
+        );
+        // The ring stays while the user has something to click, or to answer about it…
+        assert!(waits_for_user(Status::Confirm, false));
+        assert!(waits_for_user(Status::Listening, true));
+        // …but not for a new request, nor once Wayfinder goes on.
+        assert!(!waits_for_user(Status::Listening, false));
+        assert!(!waits_for_user(Status::Acting, true));
+        assert!(!waits_for_user(Status::Answer, true));
     }
 
     #[test]

@@ -34,7 +34,8 @@ use windows::Win32::UI::Accessibility::{
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW,
     GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsWindow, IsWindowVisible, WS_EX_TOOLWINDOW, WindowFromPoint,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, WINDOW_EX_STYLE, WS_EX_LAYERED,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WindowFromPoint,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -65,6 +66,15 @@ impl Rect {
             && other.left < self.right
             && self.top < other.bottom
             && other.top < self.bottom
+    }
+    /// The part of it inside `area` (empty when they do not meet).
+    pub fn within(&self, area: &Rect) -> Rect {
+        Rect {
+            left: self.left.max(area.left),
+            top: self.top.max(area.top),
+            right: self.right.min(area.right),
+            bottom: self.bottom.min(area.bottom),
+        }
     }
 }
 
@@ -224,6 +234,81 @@ pub fn open_windows(max: usize) -> Vec<ForegroundWindow> {
         .collect()
 }
 
+/// A window that shows on screen, whatever it is.
+#[derive(Debug, Clone)]
+pub struct Shown {
+    pub window: ForegroundWindow,
+    /// Nothing behind it shows through, as far as Windows tells: a layered window may be
+    /// transparent, and so may a small one that Windows keeps no picture of.
+    pub covers: bool,
+    /// Clicks and looks go through it: an overlay, like Wayfinder's own.
+    pub see_through: bool,
+}
+
+/// Every top-level window that shows on screen, front first: besides those of `open_windows`,
+/// dialogs, tool windows, menus and windows without a title, which a picture of the screen shows
+/// just the same.
+pub fn shown_windows() -> Vec<Shown> {
+    unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> BOOL {
+        unsafe {
+            let found = &mut *(data.0 as *mut Vec<HWND>);
+            if IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() && !is_cloaked(hwnd) {
+                found.push(hwnd);
+            }
+            BOOL(1)
+        }
+    }
+    let mut found: Vec<HWND> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(visit), LPARAM(&mut found as *mut Vec<HWND> as isize));
+    }
+    found
+        .into_iter()
+        .filter_map(|hwnd| {
+            let window = describe(hwnd).ok().filter(|w| !w.rect.is_empty())?;
+            let style = WINDOW_EX_STYLE(unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32);
+            Some(Shown {
+                window,
+                covers: covers(style, unsafe { is_switchable(hwnd) }),
+                see_through: style.contains(WS_EX_TRANSPARENT),
+            })
+        })
+        .collect()
+}
+
+/// Whether a window with this extended style hides what is behind it. One that Windows keeps no
+/// picture of (`WS_EX_NOREDIRECTIONBITMAP`) draws itself, all of it or not: an app's window does,
+/// a helper window may be there and show nothing.
+fn covers(style: WINDOW_EX_STYLE, switchable: bool) -> bool {
+    !style.contains(WS_EX_LAYERED)
+        && !style.contains(WS_EX_TRANSPARENT)
+        && (switchable || !style.contains(WS_EX_NOREDIRECTIONBITMAP))
+}
+
+/// The windows that own a window of this PC, the nearest first: a dialog's title says little of
+/// whose it is, and its owner's title and process tell.
+pub fn owners(window: &ForegroundWindow) -> Vec<ForegroundWindow> {
+    /// Longer than any chain of dialogs.
+    const MOST: usize = 8;
+    let mut found = Vec::new();
+    if window.vm.is_some() {
+        return found; // its handle is the VM's
+    }
+    let mut hwnd = HWND(window.hwnd as *mut _);
+    while found.len() < MOST
+        && let Ok(owner) = unsafe { GetWindow(hwnd, GW_OWNER) }
+        && !owner.is_invalid()
+    {
+        hwnd = owner;
+        if let Ok(owner) = describe(owner) {
+            found.push(owner);
+        } else {
+            break;
+        }
+    }
+    found
+}
+
 /// Shell windows that are always "open" but are not something to switch to.
 const SHELL_CLASSES: &[&str] = &[
     "Progman",
@@ -243,10 +328,22 @@ unsafe fn is_switchable(hwnd: HWND) -> bool {
         if GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0 {
             return false;
         }
-        // A cloaked window is drawn by no one: a Store app suspended in the background, a window
-        // on another virtual desktop.
-        let mut cloaked = 0u32;
-        if DwmGetWindowAttribute(
+        if is_cloaked(hwnd) {
+            return false;
+        }
+        let mut class = [0u16; 64];
+        let len = GetClassNameW(hwnd, &mut class);
+        let class = String::from_utf16_lossy(&class[..len.max(0) as usize]);
+        !SHELL_CLASSES.contains(&class.as_str())
+    }
+}
+
+/// A cloaked window is drawn by no one: a Store app suspended in the background, a window on
+/// another virtual desktop.
+unsafe fn is_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    unsafe {
+        DwmGetWindowAttribute(
             hwnd,
             DWMWA_CLOAKED,
             &mut cloaked as *mut u32 as *mut _,
@@ -254,13 +351,6 @@ unsafe fn is_switchable(hwnd: HWND) -> bool {
         )
         .is_ok()
             && cloaked != 0
-        {
-            return false;
-        }
-        let mut class = [0u16; 64];
-        let len = GetClassNameW(hwnd, &mut class);
-        let class = String::from_utf16_lossy(&class[..len.max(0) as usize]);
-        !SHELL_CLASSES.contains(&class.as_str())
     }
 }
 
@@ -1049,6 +1139,17 @@ mod tests {
             },
             offscreen: false,
         }
+    }
+
+    #[test]
+    fn only_a_solid_window_covers_what_is_behind_it() {
+        assert!(covers(WINDOW_EX_STYLE(0), true));
+        assert!(covers(WS_EX_TOOLWINDOW, false));
+        assert!(!covers(WS_EX_LAYERED, true));
+        assert!(!covers(WS_EX_LAYERED | WS_EX_TRANSPARENT, false));
+        // Drawn by the app itself: its main window is there, a helper window may show nothing.
+        assert!(covers(WS_EX_NOREDIRECTIONBITMAP, true));
+        assert!(!covers(WS_EX_NOREDIRECTIONBITMAP, false));
     }
 
     const WINDOW: Rect = Rect {

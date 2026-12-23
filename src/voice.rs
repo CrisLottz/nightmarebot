@@ -342,9 +342,20 @@ fn local_for(config: &Config, model: &ModelChoice) -> ModelChoice {
     config.local_model(model).unwrap_or_else(|| model.clone())
 }
 
-/// Whether a window is on the `private` list of the settings.
+/// Whether a window is in the `private` list of the settings, by its own names or by those of the
+/// windows that own it.
+fn is_listed_private(journal: &Journal, window: &ForegroundWindow) -> bool {
+    is_named(window, &uia::owners(window), &|t, p| {
+        journal.is_private(t, p)
+    })
+}
+
+/// Whether a window is private: it is in that list, or it is a VM's window seen from outside, when
+/// nobody says what the VM shows. This is the one rule for all of it: only a model on this PC sees
+/// a private window, only a voice on this PC says anything about it, nothing is learned from it,
+/// and the journal leaves its details out.
 fn is_private(journal: &Journal, window: &ForegroundWindow) -> bool {
-    window.names().iter().any(|(t, p)| journal.is_private(t, p))
+    guest::is_vm_window(window) || is_listed_private(journal, window)
 }
 
 /// Notes in `saw` (see `Assistant::saw_private`) that `window`, which is looked at now, is private.
@@ -363,10 +374,11 @@ fn off_limits(
     local: bool,
     window: &ForegroundWindow,
 ) -> Option<String> {
-    let names = window.names();
-    if names.iter().any(|(t, p)| config.is_blocked(t, p)) {
+    if is_named(window, &uia::owners(window), &|t, p| {
+        config.is_blocked(t, p)
+    }) {
         Some(say.blocked.to_string())
-    } else if !local && names.iter().any(|(t, p)| journal.is_private(t, p)) {
+    } else if !local && is_private(journal, window) {
         Some(say.private_on_cloud.to_string())
     } else {
         None
@@ -1183,21 +1195,38 @@ impl Assistant {
         let mut read = Vec::new();
         let mut listed = Vec::new();
         let mut kept_out = 0;
+        let (config, journal, saw) = (&self.config, &self.journal, &self.saw_private);
+        let blocked = |w: &ForegroundWindow| {
+            note_private(journal, saw, w);
+            off_limits(config, journal, say, local, w)
+        };
+        // A cloud model is shown nothing private: of a VM's window, only what its agent vouches for.
+        let showing = |w: &ForegroundWindow| {
+            let showing = self.showing(w, local);
+            if local && showing != Showing::Nothing {
+                note_private(journal, saw, w);
+            }
+            showing
+        };
         let others = uia::open_windows(SCREEN_LISTED + SCREEN_WINDOWS)
             .into_iter()
             .filter(|w| w.hwnd != window.hwnd);
-        for (i, w) in std::iter::once(window.clone()).chain(others).enumerate() {
-            if i > 0 && (self.blocked(&w) || (!local && self.is_private(&w))) {
+        for (i, mut w) in std::iter::once(window.clone()).chain(others).enumerate() {
+            if i > 0 && showing(&w) == Showing::Nothing {
                 kept_out += 1;
                 continue;
             }
-            note_private(&self.journal, &self.saw_private, &w);
             let minimized = w.rect.left <= -32000;
             let vm = i > 0 && guest::is_vm_window(&w);
             if read.len() < SCREEN_WINDOWS && !minimized && !vm {
-                match screen::snapshot(&w, WORDS_ELEMENTS) {
+                match screen::read(&mut w, WORDS_ELEMENTS, &blocked) {
                     Ok(s) => {
                         read.push(s);
+                        continue;
+                    }
+                    // A tab that went to another page since it was listed.
+                    Err(e) if e.is::<OffLimits>() => {
+                        kept_out += 1;
                         continue;
                     }
                     Err(e) => info!(
@@ -1217,11 +1246,11 @@ impl Assistant {
             return self.explain(request, lang, window, flags);
         }
         // Every monitor, with what blocked windows (and private ones, for Claude) show of
-        // themselves painted black.
-        let open: Vec<(uia::Rect, bool)> = uia::open_windows(64)
+        // themselves painted black: every window that shows, dialogs and tool windows too, not
+        // only those listed above.
+        let open: Vec<(uia::Rect, bool)> = uia::shown_windows()
             .iter()
-            .filter(|w| w.rect.left > -32000)
-            .map(|w| (w.rect, self.blocked(w) || (!local && self.is_private(w))))
+            .flat_map(|w| painted(w.window.rect, w.covers, showing(&w.window)))
             .collect();
         let pngs: Vec<Vec<u8>> = capture::monitors()
             .into_iter()
@@ -1497,9 +1526,8 @@ impl Assistant {
             screenshot_max_side: self.config.screenshot_max_side,
         };
         let started = Instant::now();
-        let config = &self.config;
-        let journal = &self.journal;
         // Claude never sees a private window, even one the task opens or comes to.
+        let (config, journal) = (&self.config, &self.journal);
         let blocked = |w: &ForegroundWindow| off_limits(config, journal, say, local, w);
         let report = agent::run(
             &brain,
@@ -1561,6 +1589,7 @@ impl Assistant {
         let anchor = screen::current(&task_window).map(|w| w.rect).or(anchor);
         // It may end in a window it opened and did not look at.
         if let Some(w) = agent::window_in_front() {
+            let w = self.see(w.clone()).unwrap_or(w);
             note_private(&self.journal, &self.saw_private, &w);
         }
         let private = self.saw_private.get();
@@ -1628,7 +1657,7 @@ impl Assistant {
         phase(Phase::Thinking);
         flags.paused.store(false, Ordering::Relaxed);
         self.heard = Some(said.clone());
-        let window = agent::window_in_front().unwrap_or(window);
+        let window = self.see(agent::window_in_front().unwrap_or(window))?;
         if self.blocked(&window) {
             return Ok(Outcome::Blocked);
         }
@@ -1879,14 +1908,14 @@ impl Assistant {
         }
     }
 
+    /// Whether a window is one of those never read, by its own names or by those of the windows
+    /// that own it.
     fn blocked(&self, window: &ForegroundWindow) -> bool {
-        window
-            .names()
-            .iter()
-            .any(|(t, p)| self.config.is_blocked(t, p))
+        is_named(window, &uia::owners(window), &|t, p| {
+            self.config.is_blocked(t, p)
+        })
     }
 
-    /// Whether the journal keeps only "work (detail left out)" for this window.
     /// The model that answers about a window: the chosen one, except that a Claude model never
     /// sees a private window, which the local model answers instead. The second value says
     /// whether that is the local model (whose server may still be loading).
@@ -1965,8 +1994,31 @@ impl Assistant {
         Ok(())
     }
 
+    /// See the function of the same name.
     fn is_private(&self, window: &ForegroundWindow) -> bool {
         is_private(&self.journal, window)
+    }
+
+    /// What a picture of the screen may show of a window, `local` being whether a model on this
+    /// PC looks at it. For a VM's window its agent says what is in front inside.
+    fn showing(&self, window: &ForegroundWindow, local: bool) -> Showing {
+        if self.blocked(window) || (!local && is_listed_private(&self.journal, window)) {
+            return Showing::Nothing;
+        }
+        if !guest::is_vm_window(window) {
+            return Showing::Whole;
+        }
+        let inside = self
+            .vms
+            .as_ref()
+            .and_then(|hub| hub.for_title(&window.title))
+            .and_then(|link| guest::front(&link, window).ok())
+            .map(|w| Inside {
+                rect: w.rect,
+                blocked: self.blocked(&w),
+                private: self.is_private(&w),
+            });
+        vm_showing(window.rect, inside, local)
     }
 
     /// A VM's window is read through the Wayfinder agent inside the VM (see `guest`): the window
@@ -2412,6 +2464,62 @@ fn app_name(process: &str) -> String {
         .to_string()
 }
 
+/// Whether a setting such as `blocked_windows` names a window: by its own title or process, or by
+/// those of a window that owns it, since a dialog's title ("Save as") does not say whose it is.
+fn is_named(
+    window: &ForegroundWindow,
+    owners: &[ForegroundWindow],
+    listed: &dyn Fn(&str, &str) -> bool,
+) -> bool {
+    std::iter::once(window).chain(owners).any(|w| {
+        w.names()
+            .iter()
+            .any(|(title, process)| listed(title, process))
+    })
+}
+
+/// What a picture of the screen may show of a window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Showing {
+    Whole,
+    /// Only this rectangle of it.
+    Part(Rect),
+    Nothing,
+}
+
+/// What the agent inside a VM says of the window in front there.
+struct Inside {
+    /// Where it shows on this PC's screen.
+    rect: Rect,
+    blocked: bool,
+    private: bool,
+}
+
+/// What a picture may show of a VM's window at `host`, whose own title says little of what the
+/// VM shows. A blocked window in front inside hides the VM from any model. A cloud model (not
+/// `local`) sees only the window the agent vouches for, not what else is on the VM's screen.
+fn vm_showing(host: Rect, inside: Option<Inside>, local: bool) -> Showing {
+    match inside {
+        Some(inside) if inside.blocked => Showing::Nothing,
+        _ if local => Showing::Whole,
+        Some(inside) if !inside.private => Showing::Part(inside.rect.within(&host)),
+        _ => Showing::Nothing,
+    }
+}
+
+/// How a window is laid on the picture of the screen, front first (see
+/// `capture::monitor_without`). One that lets what is behind it show through (`covers` is false)
+/// leaves the picture as it is, unless it is hidden itself.
+fn painted(rect: Rect, covers: bool, showing: Showing) -> Vec<(Rect, bool)> {
+    match showing {
+        Showing::Nothing => vec![(rect, true)],
+        Showing::Part(part) if covers => vec![(part, false), (rect, true)],
+        Showing::Part(_) => vec![(rect, true)],
+        Showing::Whole if covers => vec![(rect, false)],
+        Showing::Whole => Vec::new(),
+    }
+}
+
 /// What a window may be called in a request: its app ("notepad", "chrome") first, then the end
 /// of its title ("Bloc de notas", "Google Chrome").
 fn window_labels(window: &ForegroundWindow) -> Vec<String> {
@@ -2503,6 +2611,93 @@ mod tests {
             answered(PREFERENCES, None),
             "a request about the preferences"
         );
+    }
+
+    #[test]
+    fn a_vm_without_its_agent_is_private_in_everything() {
+        let journal = Journal::new(crate::config::JournalConfig {
+            private: vec!["Bank".into()],
+            ..Default::default()
+        });
+        let config = Config::default();
+        let say = strings::for_language(Language::English);
+        let seen = |window: &ForegroundWindow| {
+            let saw = Cell::new(false);
+            note_private(&journal, &saw, window);
+            let cloud = off_limits(&config, &journal, say, false, window);
+            assert_eq!(cloud.is_some(), saw.get(), "one rule for both");
+            assert_eq!(off_limits(&config, &journal, say, true, window), None);
+            saw.get()
+        };
+        assert!(seen(&window("My Bank - Browser", "browser.exe")));
+        assert!(!seen(&window("Notes", "notes.exe")));
+        let vm = window("WORK on HOST - Virtual Machine Connection", "vmconnect.exe");
+        assert!(seen(&vm));
+        assert!(!is_listed_private(&journal, &vm), "its agent may vouch");
+    }
+
+    #[test]
+    fn a_dialog_is_as_blocked_as_the_window_that_owns_it() {
+        let listed = |title: &str, _: &str| title.contains("Bank");
+        let dialog = window("Save as", "browser.exe");
+        let owner = window("My Bank - Browser", "browser.exe");
+        assert!(!is_named(&dialog, &[], &listed));
+        assert!(is_named(&dialog, std::slice::from_ref(&owner), &listed));
+        assert!(is_named(&owner, &[], &listed));
+    }
+
+    #[test]
+    fn a_vm_shows_a_cloud_model_only_the_window_its_agent_vouches_for() {
+        let r = |l, t, rr, b| Rect {
+            left: l,
+            top: t,
+            right: rr,
+            bottom: b,
+        };
+        let host = r(0, 0, 100, 100);
+        let inside = |blocked, private| {
+            Some(Inside {
+                rect: r(10, 10, 50, 140),
+                blocked,
+                private,
+            })
+        };
+        // No agent, or one that says the window in front is private: nothing goes to the cloud.
+        assert_eq!(vm_showing(host, None, false), Showing::Nothing);
+        assert_eq!(
+            vm_showing(host, inside(false, true), false),
+            Showing::Nothing
+        );
+        assert_eq!(
+            vm_showing(host, inside(false, false), false),
+            Showing::Part(r(10, 10, 50, 100))
+        );
+        // A model on this PC sees it all, unless what is in front is blocked.
+        assert_eq!(vm_showing(host, None, true), Showing::Whole);
+        assert_eq!(vm_showing(host, inside(false, true), true), Showing::Whole);
+        assert_eq!(
+            vm_showing(host, inside(true, false), true),
+            Showing::Nothing
+        );
+    }
+
+    #[test]
+    fn a_window_that_shows_through_never_uncovers_a_hidden_one() {
+        let r = Rect {
+            left: 0,
+            top: 0,
+            right: 10,
+            bottom: 10,
+        };
+        let part = Rect { right: 5, ..r };
+        assert_eq!(painted(r, true, Showing::Whole), [(r, false)]);
+        assert!(painted(r, false, Showing::Whole).is_empty());
+        assert_eq!(painted(r, false, Showing::Nothing), [(r, true)]);
+        assert_eq!(
+            painted(r, true, Showing::Part(part)),
+            [(part, false), (r, true)]
+        );
+        assert_eq!(painted(r, false, Showing::Part(part)), [(r, true)]);
     }
 
     #[test]

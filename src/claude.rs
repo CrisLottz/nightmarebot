@@ -25,7 +25,7 @@ use anthropic::types::messages::{
     Base64ImageSource, Base64ImageSourceMediaType, ContentBlockParam, EffortLevel, ImageBlockParam,
     JsonOutputFormat, Message, MessageCreateParams, MessageParam, OutputConfig, StopReason,
     ThinkingConfigAdaptive, ThinkingConfigBetweenTools, ThinkingConfigDisabled,
-    ThinkingConfigParam, Usage,
+    ThinkingConfigEnabled, ThinkingConfigParam, Usage,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use log::info;
@@ -181,18 +181,8 @@ impl Claude {
                 other => bail!("a part of the question Claude does not take: {other:?}"),
             }
         }
-        // Thinking off answers fastest; a task that asks for thinking gets the adaptive kind.
-        let quick = Quick::for_model(&self.model);
-        let (thinking, low_effort) = if think {
-            (ThinkingConfigAdaptive::new().into(), false)
-        } else {
-            quick.thinking()
-        };
-        let room = if think || quick == Quick::ThinkLittle {
-            4096
-        } else {
-            1024
-        };
+        // Thinking off answers fastest; a task that asks for thinking gets it.
+        let (thinking, low_effort, room) = Quick::for_model(&self.model).ask(think);
         let mut output = OutputConfig::new().format(JsonOutputFormat::new(for_claude(schema)));
         if low_effort {
             output = output.effort(EffortLevel::Low);
@@ -234,6 +224,10 @@ impl Claude {
             Some(StopReason::EndTurn) => Ok(message.text()),
             Some(StopReason::Refusal) => bail!("Claude declined to answer"),
             Some(StopReason::MaxTokens) => bail!("Claude's answer was cut off"),
+            // Newer than the SDK's list. What came with it is to be thrown away.
+            Some(reason) if reason.as_str() == "schema_enforcement_failed" => {
+                bail!("Claude's answer did not have the form asked for: try again")
+            }
             other => bail!("Claude stopped early: {other:?}"),
         }
     }
@@ -243,7 +237,7 @@ impl Claude {
 fn cost(model: &str, prices: Prices, input: u64, written: u64, read: u64, output: u64) -> f64 {
     let mut prices = prices;
     // Claude Haiku 5.5 costs five times as much for a prompt over 100,000 tokens.
-    if model.starts_with("claude-haiku-5-5") && input + written + read > 100_000 {
+    if is_model(model, HAIKU) && input + written + read > 100_000 {
         prices = Prices {
             input: prices.input * 5.0,
             output: prices.output * 5.0,
@@ -507,47 +501,80 @@ pub(crate) fn most_input_tokens(system: &str, parts: &[Value], schema: &str) -> 
 /// How a model answers without thinking, which differs between models.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Quick {
-    /// `thinking: disabled` (Claude Haiku 5.5, Claude Sonnet 5).
+    /// `thinking: disabled`, at low effort.
     Off,
+    /// `thinking: disabled`, for a model that does not take an effort. It thinks only within a
+    /// budget, too.
+    OffPlain,
     /// `thinking: between_tools`: Claude Sonnet 5.5 refuses `disabled` and takes this instead.
     BetweenTools,
-    /// Claude Opus 5.5 and Claude Fable cannot turn thinking off: adaptive at low effort.
+    /// A model that cannot turn thinking off, or one Wayfinder does not know: adaptive at low
+    /// effort, which all the newer ones take. (`disabled` is an error there, and so every
+    /// question would be.)
     ThinkLittle,
+}
+
+/// What Wayfinder knows of each model: how to ask it not to think, and its prices in US$ per
+/// million tokens, in and out.
+const MODELS: &[(&str, Quick, f64, f64)] = &[
+    ("claude-opus-5-6", Quick::ThinkLittle, 4.0, 20.0),
+    ("claude-opus-5-5", Quick::ThinkLittle, 4.0, 20.0),
+    ("claude-opus-5", Quick::Off, 5.0, 25.0),
+    ("claude-opus-4-8", Quick::Off, 5.0, 25.0),
+    ("claude-opus-4-7", Quick::Off, 5.0, 25.0),
+    ("claude-opus-4-6", Quick::Off, 5.0, 25.0),
+    ("claude-sonnet-5-6", Quick::ThinkLittle, 2.0, 10.0),
+    ("claude-sonnet-5-5", Quick::BetweenTools, 2.0, 10.0),
+    ("claude-sonnet-5", Quick::Off, 2.0, 10.0),
+    ("claude-sonnet-4-6", Quick::Off, 3.0, 15.0),
+    // Five times as much for a prompt over 100,000 tokens (see `cost`).
+    (HAIKU, Quick::Off, 0.10, 0.50),
+    ("claude-haiku-4-5", Quick::OffPlain, 1.0, 5.0),
+    ("claude-fable-5-2", Quick::ThinkLittle, 8.0, 40.0),
+    ("claude-fable-5-1", Quick::ThinkLittle, 10.0, 50.0),
+    ("claude-fable-5", Quick::ThinkLittle, 10.0, 50.0),
+];
+const HAIKU: &str = "claude-haiku-5-5";
+
+/// Whether `model` is `id` itself or a dated version of it (`claude-haiku-4-5-20251001`), and not
+/// another model whose name starts the same (`claude-opus-5` and `claude-opus-5-6`).
+fn is_model(model: &str, id: &str) -> bool {
+    match model.strip_prefix(id) {
+        Some("") => true,
+        Some(rest) => rest
+            .strip_prefix('-')
+            .is_some_and(|date| date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit())),
+        None => false,
+    }
 }
 
 impl Quick {
     fn for_model(model: &str) -> Self {
-        if model.starts_with("claude-sonnet-5-5") {
-            Quick::BetweenTools
-        } else if model.starts_with("claude-opus-5-5") || model.starts_with("claude-fable") {
-            Quick::ThinkLittle
-        } else {
-            Quick::Off
-        }
+        MODELS
+            .iter()
+            .find(|(id, ..)| is_model(model, id))
+            .map_or(Quick::ThinkLittle, |(_, quick, ..)| *quick)
     }
 
-    /// The thinking setting to send, and whether to ask for low effort.
-    fn thinking(self) -> (ThinkingConfigParam, bool) {
+    /// How a question is asked: the thinking setting, whether to ask for low effort, and the room
+    /// for the answer in tokens. What the model thinks takes from that room too.
+    fn ask(self, think: bool) -> (ThinkingConfigParam, bool, i64) {
         match self {
+            // Within half the room, so the answer has the other half.
+            Quick::OffPlain if think => (ThinkingConfigEnabled::new(2048).into(), false, 4096),
+            _ if think => (ThinkingConfigAdaptive::new().into(), false, 8192),
             // Low effort: terser answers, which is all a step needs.
-            Quick::Off => (ThinkingConfigDisabled::new().into(), true),
-            Quick::BetweenTools => (ThinkingConfigBetweenTools::new().into(), false),
-            Quick::ThinkLittle => (ThinkingConfigAdaptive::new().into(), true),
+            Quick::Off => (ThinkingConfigDisabled::new().into(), true, 1024),
+            Quick::OffPlain => (ThinkingConfigDisabled::new().into(), false, 1024),
+            Quick::BetweenTools => (ThinkingConfigBetweenTools::new().into(), false, 1024),
+            Quick::ThinkLittle => (ThinkingConfigAdaptive::new().into(), true, 4096),
         }
     }
 }
 
 /// The prices Wayfinder knows, in US$ per million tokens (prompts up to 100,000 tokens).
 pub fn known_prices(model: &str) -> Option<Prices> {
-    let (input, output) = if model.starts_with("claude-haiku-5-5") {
-        (0.10, 0.50)
-    } else if model.starts_with("claude-sonnet-5") {
-        (2.0, 10.0)
-    } else if model.starts_with("claude-opus-5-5") {
-        (4.0, 20.0)
-    } else {
-        return None;
-    };
+    let (.., input, output) = *MODELS.iter().find(|(id, ..)| is_model(model, id))?;
     Some(Prices { input, output })
 }
 
@@ -730,17 +757,70 @@ mod tests {
 
     #[test]
     fn each_model_is_asked_not_to_think_in_the_way_it_takes() {
-        assert_eq!(Quick::for_model("claude-haiku-5-5"), Quick::Off);
-        assert_eq!(Quick::for_model("claude-sonnet-5"), Quick::Off);
-        assert_eq!(Quick::for_model("claude-sonnet-5-5"), Quick::BetweenTools);
-        assert_eq!(Quick::for_model("claude-opus-5-5"), Quick::ThinkLittle);
-        assert_eq!(Quick::for_model("claude-fable-5-2"), Quick::ThinkLittle);
-        assert!(
-            Quick::ThinkLittle.thinking().1,
-            "low effort when it cannot stop thinking"
+        for (model, quick) in [
+            ("claude-haiku-5-5", Quick::Off),
+            ("claude-sonnet-5", Quick::Off),
+            ("claude-opus-5", Quick::Off),
+            ("claude-opus-4-8", Quick::Off),
+            ("claude-haiku-4-5-20251001", Quick::OffPlain),
+            ("claude-sonnet-5-5", Quick::BetweenTools),
+            ("claude-sonnet-5-6", Quick::ThinkLittle),
+            ("claude-opus-5-5", Quick::ThinkLittle),
+            ("claude-opus-5-6", Quick::ThinkLittle),
+            ("claude-fable-5-2", Quick::ThinkLittle),
+            // Not known: the setting all the newer ones take.
+            ("claude-mythos-5-2", Quick::ThinkLittle),
+            ("claude-opus-6", Quick::ThinkLittle),
+            ("claude-sonnet-5-7", Quick::ThinkLittle),
+        ] {
+            assert_eq!(Quick::for_model(model), quick, "{model}");
+        }
+    }
+
+    /// The question as it is sent: thinking, effort and room.
+    fn sent(model: &str, think: bool) -> Value {
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let keep = bodies.clone();
+        let url = crate::stub::serve(move |asked, out| {
+            keep.lock().unwrap().push(asked.body.clone());
+            crate::stub::json(out, 200, ANSWER);
+        });
+        let client = anthropic::Client::builder()
+            .api_key("not a real key")
+            .base_url(url)
+            .max_retries(0)
+            .build()
+            .unwrap();
+        let prices = known_prices(model).unwrap();
+        let folder = crate::stub::folder(&format!("sent-{model}-{think}"));
+        let ledger = Ledger(folder.join("spend.json"));
+        let claude = Claude::with(client, None, model, prices, 5.0, ledger).unwrap();
+        let hi = [json!({ "type": "text", "text": "hi" })];
+        claude
+            .ask("system", &hi, "{}", think, &AtomicBool::new(false))
+            .unwrap();
+        let body: Value = serde_json::from_str(&bodies.lock().unwrap()[0]).unwrap();
+        json!([
+            body["thinking"]["type"],
+            body["output_config"]["effort"],
+            body["max_tokens"]
+        ])
+    }
+
+    #[test]
+    fn thinking_goes_as_each_model_takes_it_and_leaves_room_for_the_answer() {
+        let quick = |model| sent(model, false);
+        assert_eq!(quick("claude-haiku-5-5"), json!(["disabled", "low", 1024]));
+        assert_eq!(quick("claude-haiku-4-5"), json!(["disabled", null, 1024]));
+        assert_eq!(
+            quick("claude-sonnet-5-5"),
+            json!(["between_tools", null, 1024])
         );
-        assert!(!Quick::BetweenTools.thinking().1);
-        assert!(Quick::Off.thinking().1, "low effort for terse steps");
+        assert_eq!(quick("claude-sonnet-5-6"), json!(["adaptive", "low", 4096]));
+        assert_eq!(quick("claude-opus-5-6"), json!(["adaptive", "low", 4096]));
+        let think = |model| sent(model, true);
+        assert_eq!(think("claude-opus-5-6"), json!(["adaptive", null, 8192]));
+        assert_eq!(think("claude-haiku-4-5"), json!(["enabled", null, 4096]));
     }
     use serde_json::json;
 
@@ -977,9 +1057,26 @@ mod tests {
 
     #[test]
     fn prices_are_known_for_the_current_models() {
-        assert_eq!(known_prices("claude-haiku-5-5").unwrap().input, 0.10);
-        assert_eq!(known_prices("claude-sonnet-5-5").unwrap().output, 10.0);
-        assert!(known_prices("claude-something-else").is_none());
+        let known = |model| known_prices(model).map(|p| (p.input, p.output));
+        assert_eq!(known("claude-haiku-5-5"), Some((0.10, 0.50)));
+        assert_eq!(known("claude-haiku-4-5-20251001"), Some((1.0, 5.0)));
+        assert_eq!(known("claude-sonnet-5-6"), Some((2.0, 10.0)));
+        assert_eq!(known("claude-opus-5-6"), Some((4.0, 20.0)));
+        assert_eq!(known("claude-opus-5"), Some((5.0, 25.0)));
+        assert_eq!(known("claude-fable-5-2"), Some((8.0, 40.0)));
+        assert_eq!(known("claude-fable-5"), Some((10.0, 50.0)));
+        // A model of another version is not the one its name starts with.
+        assert_eq!(known("claude-opus-5-7"), None);
+        assert_eq!(known("claude-sonnet-5-preview"), None);
+        assert_eq!(known("claude-something-else"), None);
+    }
+
+    #[test]
+    fn a_long_prompt_costs_claude_haiku_5_5_five_times_as_much() {
+        let of = |model, input| cost(model, known_prices(model).unwrap(), input, 0, 0, 1000);
+        assert!(near(of("claude-haiku-5-5", 100_000), 0.0105));
+        assert!(near(of("claude-haiku-5-5", 200_000), 0.1025));
+        assert!(near(of("claude-haiku-4-5", 200_000), 0.205));
     }
 
     #[test]

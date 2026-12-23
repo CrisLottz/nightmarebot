@@ -3,6 +3,9 @@
 *.bin
 *.onnx
 *.wav
+# The voice detector, and the recording its test hears.
+!/vad/*.onnx
+!/vad/*.wav
 /config.toml
 /scratch
 __pycache__/

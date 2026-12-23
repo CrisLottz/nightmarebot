@@ -368,6 +368,12 @@ fn hosted_app(frame: HWND, frame_pid: u32) -> Option<String> {
 }
 
 pub(crate) fn process_name(pid: u32) -> Result<String> {
+    let path = process_path(pid)?;
+    Ok(path.rsplit('\\').next().unwrap_or(&path).to_string())
+}
+
+/// The program a process runs, with its folder.
+pub(crate) fn process_path(pid: u32) -> Result<String> {
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?;
         let mut buf = [0u16; 1024];
@@ -380,8 +386,7 @@ pub(crate) fn process_name(pid: u32) -> Result<String> {
         );
         let _ = windows::Win32::Foundation::CloseHandle(handle);
         result?;
-        let path = String::from_utf16_lossy(&buf[..size as usize]);
-        Ok(path.rsplit('\\').next().unwrap_or(&path).to_string())
+        Ok(String::from_utf16_lossy(&buf[..size as usize]))
     }
 }
 

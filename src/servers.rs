@@ -3,10 +3,14 @@
 //! They stay loaded between requests so answers are fast, and stop after `idle_unload_minutes`
 //! without use to give the VRAM and RAM back. Both run inside a Windows job object that is
 //! closed when Wayfinder exits, so they can never outlive it, even after a crash.
+//!
+//! They receive screenshots and what the microphone hears, so a port already in use is looked at
+//! first: a server of the same program (another Wayfinder's, or one started by hand) is used as it
+//! is, for as long as it is there, and anything else is an error.
 
 use std::fs::File;
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -14,7 +18,14 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use log::{info, warn};
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, NO_ERROR};
+use windows::Win32::NetworkManagement::IpHelper::{
+    GetExtendedTcpTable, TCP_TABLE_OWNER_PID_LISTENER,
+};
+use windows::Win32::Networking::WinSock::AF_INET;
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
@@ -23,6 +34,7 @@ use windows::Win32::System::JobObjects::{
 use windows::core::PCWSTR;
 
 use crate::config::{Config, FlashAttention, ModelChoice, data_dir};
+use crate::uia;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const READY_TIMEOUT: Duration = Duration::from_secs(180);
@@ -37,9 +49,9 @@ pub struct Server {
     child: Option<Child>,
     /// When the running child was started; `None` once it has answered its health check.
     loading_since: Option<Instant>,
-    /// A server on the port that Wayfinder did not start (one started by hand): used as it is,
+    /// The process of a server on the port that this Wayfinder did not start: used as it is,
     /// never stopped.
-    adopted: bool,
+    adopted: Option<u32>,
 }
 
 impl Server {
@@ -143,7 +155,7 @@ impl Server {
             health_path: "/health",
             child: None,
             loading_since: None,
-            adopted: false,
+            adopted: None,
         }
     }
 
@@ -157,8 +169,14 @@ impl Server {
     }
 
     pub fn is_running(&mut self) -> bool {
-        if self.adopted {
-            return true;
+        if let Some(pid) = self.adopted {
+            // Nothing tells when it closes, so each request looks.
+            if listener(self.port) == Some(pid) {
+                return true;
+            }
+            info!("the {} started elsewhere is gone", self.name);
+            self.adopted = None;
+            self.loading_since = None;
         }
         match &mut self.child {
             Some(child) => matches!(child.try_wait(), Ok(None)),
@@ -183,13 +201,17 @@ impl Server {
         if self.is_running() {
             return Ok(());
         }
-        if healthy(&self.base_url(), self.health_path) {
+        if let Some(pid) = listener(self.port) {
+            if !self.is_its_program(pid) {
+                bail!("{}", self.port_taken(pid));
+            }
             warn!(
                 "a {} that Wayfinder did not start is already on port {}: using it as it is",
                 self.name, self.port
             );
-            self.adopted = true;
-            self.loading_since = None;
+            self.adopted = Some(pid);
+            // It may be loading still.
+            self.loading_since = (!healthy(&self.base_url(), self.health_path)).then(Instant::now);
             return Ok(());
         }
         let log_dir = data_dir()?.join("logs");
@@ -236,6 +258,17 @@ impl Server {
                 );
             }
             if healthy(&self.base_url(), self.health_path) {
+                // Another program may have taken the port while this one was starting. One that is
+                // not in the table (it listens on IPv6 and answers here too) is not this one.
+                let pid = listener(self.port).unwrap_or(0);
+                if let Some(child) = &self.child
+                    && pid != child.id()
+                    && parent(pid) != Some(child.id())
+                {
+                    let taken = self.port_taken(pid);
+                    self.stop();
+                    bail!("{taken}");
+                }
                 info!(
                     "{} ready in {:.1} s",
                     self.name,
@@ -256,12 +289,32 @@ impl Server {
 
     pub fn stop(&mut self) {
         self.loading_since = None;
-        self.adopted = false;
+        self.adopted = None;
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
             info!("{} stopped", self.name);
         }
+    }
+}
+
+impl Server {
+    /// Whether process `pid` runs this server's program. Python in a virtual environment starts
+    /// the real one as a child, so its parent counts too.
+    fn is_its_program(&self, pid: u32) -> bool {
+        let is =
+            |pid| uia::process_path(pid).is_ok_and(|path| same_file(Path::new(&path), &self.exe));
+        is(pid) || parent(pid).is_some_and(is)
+    }
+
+    fn port_taken(&self, pid: u32) -> String {
+        format!(
+            "port {}, which {} needs, is taken by {}: close it, or set another port in the \
+             settings",
+            self.port,
+            self.name,
+            uia::process_name(pid).unwrap_or_else(|_| "another program".into())
+        )
     }
 }
 
@@ -278,6 +331,70 @@ fn healthy(base: &str, path: &str) -> bool {
         .build()
         .into();
     matches!(agent.get(format!("{base}{path}")).call(), Ok(r) if r.status() == 200)
+}
+
+/// Whether both paths are the same file, however they are written.
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy()),
+        _ => false,
+    }
+}
+
+/// The process that answers on `port` of 127.0.0.1, from Windows' table of listening ports, which
+/// any program may read.
+fn listener(port: u16) -> Option<u32> {
+    // A count, then that many rows. Rows can be added between asking for its size and reading it.
+    let mut table: Vec<u32> = Vec::new();
+    for _ in 0..4 {
+        let mut size = (table.len() * size_of::<u32>()) as u32;
+        let status = unsafe {
+            GetExtendedTcpTable(
+                Some(table.as_mut_ptr() as *mut _),
+                &mut size,
+                false,
+                u32::from(AF_INET.0),
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            )
+        };
+        if status == NO_ERROR.0 {
+            break;
+        }
+        table = vec![0; (size as usize).div_ceil(size_of::<u32>()) + 64];
+    }
+    // Each row (MIB_TCPROW_OWNER_PID): state, address, port, the other end's address and port, and
+    // the process. Addresses and ports are in network order. A program on this address answers
+    // before one on all of them.
+    const HERE: u32 = u32::from_ne_bytes([127, 0, 0, 1]);
+    let (count, rows) = table.split_first()?;
+    let (rows, _) = rows.as_chunks::<6>();
+    rows.iter()
+        .take(*count as usize)
+        .filter(|[_, address, at, ..]| {
+            u16::from_be(*at as u16) == port && (*address == HERE || *address == 0)
+        })
+        .max_by_key(|[_, address, ..]| *address == HERE)
+        .map(|[.., pid]| *pid)
+}
+
+/// The process that started process `pid`.
+fn parent(pid: u32) -> Option<u32> {
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let all = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let mut more = Process32FirstW(all, &mut entry).is_ok();
+        while more && entry.th32ProcessID != pid {
+            more = Process32NextW(all, &mut entry).is_ok();
+        }
+        let _ = CloseHandle(all);
+        more.then_some(entry.th32ParentProcessID)
+    }
 }
 
 /// Both servers plus the idle clock that unloads them.
@@ -419,6 +536,87 @@ fn assign(job: HANDLE, child: &Child) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
+
+    /// A server of this test's own program on `port`: whatever listens there in this process is
+    /// taken for one of its kind.
+    fn of_this_program(port: u16) -> Server {
+        Server::new(
+            "test-server",
+            std::env::current_exe().unwrap(),
+            Vec::new(),
+            port,
+        )
+    }
+
+    /// A program that only waits, started by this process.
+    fn waiting() -> Child {
+        Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    #[test]
+    fn the_program_on_a_port_is_found() {
+        let open = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = open.local_addr().unwrap().port();
+        assert_eq!(listener(port), Some(std::process::id()));
+        drop(open);
+        assert_eq!(listener(port), None);
+        let everywhere = TcpListener::bind("0.0.0.0:0").unwrap();
+        let port = everywhere.local_addr().unwrap().port();
+        assert_eq!(listener(port), Some(std::process::id()));
+
+        let mut child = waiting();
+        assert_eq!(parent(child.id()), Some(std::process::id()));
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn a_server_of_the_same_program_is_used_while_it_is_there() {
+        let url = crate::stub::serve(|_, out| crate::stub::json(out, 200, "{}"));
+        let port = url.rsplit(':').next().unwrap().parse().unwrap();
+        let mut server = of_this_program(port);
+        server.ensure_running().unwrap();
+        assert!(server.is_ready() && server.child.is_none());
+
+        // It closes: the next request finds out.
+        let open = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut server = of_this_program(open.local_addr().unwrap().port());
+        server.adopted = Some(std::process::id());
+        assert!(server.is_running());
+        drop(open);
+        assert!(!server.is_running() && server.adopted.is_none());
+    }
+
+    #[test]
+    fn another_program_on_the_port_gets_nothing() {
+        let asked = std::sync::Arc::new(AtomicBool::new(false));
+        let seen = asked.clone();
+        let url = crate::stub::serve(move |_, out| {
+            seen.store(true, Ordering::Relaxed);
+            crate::stub::json(out, 200, "{}");
+        });
+        let port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
+        let mut server = of_this_program(port);
+        server.exe = PathBuf::from(r"C:\Windows\System32\where.exe");
+        let error = server.ensure_running().unwrap_err().to_string();
+        assert!(error.contains(&port.to_string()), "{error}");
+        assert!(error.contains("is taken by"), "{error}");
+        assert!(server.child.is_none() && server.adopted.is_none());
+        assert!(!asked.load(Ordering::Relaxed));
+
+        // It took the port while Wayfinder's own (here, a program that only waits) was starting.
+        let mut server = of_this_program(port);
+        server.child = Some(waiting());
+        server.loading_since = Some(Instant::now());
+        let error = server.ensure_running().unwrap_err().to_string();
+        assert!(error.contains("is taken by"), "{error}");
+        assert!(server.child.is_none());
+    }
 
     #[test]
     fn the_audio_context_covers_the_longest_request() {

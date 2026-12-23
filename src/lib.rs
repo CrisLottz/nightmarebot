@@ -36,6 +36,8 @@ pub mod settings_window;
 pub mod setup;
 pub mod speech;
 pub mod strings;
+#[cfg(test)]
+mod stub;
 pub mod teach;
 pub mod text;
 pub mod tts;

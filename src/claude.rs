@@ -10,6 +10,7 @@
 //! That count is worked out from the token counts the API returns; the account's own prepaid
 //! balance is the limit that cannot be passed.
 
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -193,7 +194,7 @@ impl Claude {
 
     /// Adds an answer to the month's count; returns the month's total.
     fn record(&self, cost: f64, usage: &Usage) -> f64 {
-        record_spend(
+        Ledger::open().add(
             cost,
             usage.input_tokens.max(0) as u64,
             usage.output_tokens.max(0) as u64,
@@ -201,20 +202,71 @@ impl Claude {
     }
 }
 
-/// Adds a paid answer (Claude's, or a paid endpoint's) to the month's count; returns the
-/// month's total. Requests from the tray and the terminal must not add to it at once.
-pub(crate) fn record_spend(cost: f64, input_tokens: u64, output_tokens: u64) -> f64 {
-    static LEDGER: Mutex<()> = Mutex::new(());
-    let _one_at_a_time = LEDGER.lock();
-    let mut spend = Spend::load();
-    spend.usd += cost;
-    spend.requests += 1;
-    spend.input_tokens += input_tokens;
-    spend.output_tokens += output_tokens;
-    if let Err(e) = spend.save() {
-        log::warn!("could not save what the paid models cost: {e:#}");
+/// Where what the paid models cost is kept, `claude_spend.json`; another file in the tests.
+#[derive(Debug, Clone)]
+pub(crate) struct Ledger(pub(crate) PathBuf);
+
+impl Ledger {
+    pub(crate) fn open() -> Self {
+        Self(data_dir().unwrap_or_default().join("claude_spend.json"))
     }
-    spend.usd
+
+    /// The count of the month under way.
+    pub(crate) fn load(&self) -> Spend {
+        let month = Stamp::now().month();
+        let saved: Option<Spend> = std::fs::read_to_string(&self.0)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok());
+        match saved {
+            Some(spend) if spend.month == month => spend,
+            _ => Spend {
+                month,
+                ..Spend::default()
+            },
+        }
+    }
+
+    /// Adds a paid answer (Claude's, or a paid endpoint's) to the month's count; returns the
+    /// month's total. Requests from the tray and the terminal must not add to it at once.
+    pub(crate) fn add(&self, cost: f64, input_tokens: u64, output_tokens: u64) -> f64 {
+        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+        let _one_at_a_time = ONE_AT_A_TIME.lock();
+        let mut spend = self.load();
+        spend.usd += cost;
+        spend.requests += 1;
+        spend.input_tokens += input_tokens;
+        spend.output_tokens += output_tokens;
+        if let Err(e) = self.save(&spend) {
+            log::warn!("could not save what the paid models cost: {e:#}");
+        }
+        spend.usd
+    }
+
+    fn save(&self, spend: &Spend) -> Result<()> {
+        if let Some(dir) = self.0.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(&self.0, serde_json::to_string_pretty(spend)?)?;
+        Ok(())
+    }
+}
+
+/// The most tokens one picture takes, on the models that see it at full size.
+const PICTURE_TOKENS: u64 = 4_784;
+
+/// The most tokens a question can take, for when nothing says how many it took: one for every
+/// two bytes of its text (they are three or four letters long in most), and a whole picture's
+/// for each picture.
+pub(crate) fn most_input_tokens(system: &str, parts: &[Value], schema: &str) -> u64 {
+    let mut text = system.len() + schema.len();
+    let mut pictures = 0;
+    for part in parts {
+        match part["text"].as_str() {
+            Some(t) => text += t.len(),
+            None => pictures += 1,
+        }
+    }
+    text as u64 / 2 + pictures * PICTURE_TOKENS
 }
 
 /// How a model answers without thinking, which differs between models.
@@ -278,28 +330,7 @@ pub struct Spend {
 
 impl Spend {
     pub fn load() -> Self {
-        let month = Stamp::now().month();
-        let saved: Option<Spend> = data_dir()
-            .ok()
-            .and_then(|dir| std::fs::read_to_string(dir.join("claude_spend.json")).ok())
-            .and_then(|text| serde_json::from_str(&text).ok());
-        match saved {
-            Some(spend) if spend.month == month => spend,
-            _ => Self {
-                month,
-                ..Self::default()
-            },
-        }
-    }
-
-    fn save(&self) -> Result<()> {
-        let dir = data_dir()?;
-        std::fs::create_dir_all(&dir)?;
-        std::fs::write(
-            dir.join("claude_spend.json"),
-            serde_json::to_string_pretty(self)?,
-        )?;
-        Ok(())
+        Ledger::open().load()
     }
 }
 
@@ -350,6 +381,10 @@ pub fn stored_key() -> Option<String> {
 
 /// A secret kept in the Windows Credential Manager under `target`, if there is one.
 pub(crate) fn read_credential(target: &str) -> Option<String> {
+    // The tests run on the user's own PC: they never look at the keys kept there.
+    if cfg!(test) {
+        return None;
+    }
     let target = HSTRING::from(target);
     let mut credential: *mut CREDENTIALW = std::ptr::null_mut();
     unsafe {

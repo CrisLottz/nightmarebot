@@ -46,6 +46,7 @@ use wry::raw_window_handle::{
 use wry::{NewWindowResponse, Theme, WebContext, WebViewBuilder, WebViewBuilderExtWindows};
 
 use crate::config::{CaptionStyle, Config, State, data_dir, default_path};
+use crate::logged;
 use crate::settings;
 use crate::setup;
 
@@ -303,7 +304,8 @@ fn respond(config_path: &Path, request: &Request<Vec<u8>>) -> Response<Cow<'stat
     match result {
         Ok(value) => reply(200, "application/json", value.to_string().into_bytes()),
         Err(e) => {
-            warn!("settings: {e:#}");
+            // What cannot be read of what was typed there is quoted.
+            warn!("settings: {}", logged::unquoted(&format!("{e:#}")));
             let error = json!({ "error": format!("{e:#}") });
             reply(400, "application/json", error.to_string().into_bytes())
         }

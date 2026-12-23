@@ -440,7 +440,7 @@ pub(crate) fn launch(program: &str, arguments: Option<&str>) -> Result<()> {
         // ShellExecute's own convention: more than 32 means it started.
         if done.0 as usize <= 32 {
             bail!(
-                "Windows could not start {program} (error {})",
+                "Windows could not start \"{program}\" (error {})",
                 done.0 as usize
             );
         }

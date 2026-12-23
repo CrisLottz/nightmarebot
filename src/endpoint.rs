@@ -193,8 +193,9 @@ impl Endpoint {
                 let error = error_text(&value);
                 if self.refuse(&error) {
                     info!(
-                        "{}: asking again without what it refused ({error})",
-                        self.name
+                        "{}: asking again without what it refused ({})",
+                        self.name,
+                        crate::logged::unquoted(&error)
                     );
                     continue;
                 }

@@ -54,7 +54,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, GUID};
 
 use crate::uia::{self, ForegroundWindow, Rect, UiElement, UiSnapshot};
-use crate::{act, capture};
+use crate::{act, capture, logged};
 
 /// Wayfinder's Hyper-V socket service.
 pub const SERVICE: GUID = GUID::from_u128(0x137aa761_b6fc_45a7_94dc_631c8d7c486e);
@@ -146,6 +146,39 @@ pub enum Request {
     Drag { window: i64, from: Rect, to: Rect },
     /// A real left click at a point of a window.
     Click { window: i64, x: i32, y: i32 },
+}
+
+impl Request {
+    /// What is asked, for the log: the action, the kind of control and lengths, never what is
+    /// typed nor a name (see `logged`).
+    fn for_log(&self) -> String {
+        match self {
+            Request::Front => "the front window".into(),
+            Request::Snapshot { .. } => "reading a window".into(),
+            Request::Picture { .. } => "a picture of a window".into(),
+            Request::Use {
+                kind, text: None, ..
+            } => format!("using a {kind}"),
+            Request::Use {
+                kind,
+                text: Some(text),
+                ..
+            } => format!("putting {} into {kind}", logged::length(text)),
+            Request::Press { key, .. } if act::shortcut(key).is_some() => {
+                format!("pressing {}", key.trim())
+            }
+            Request::Press { key, .. } => format!("pressing a key ({})", logged::length(key)),
+            Request::Where { .. } => "where a window is".into(),
+            Request::At { .. } => "the control under a point".into(),
+            Request::Open { app } => format!("opening an app ({})", logged::length(app)),
+            Request::Keys { text, .. } => format!("typing {}", logged::length(text)),
+            Request::Scroll { down, .. } => {
+                format!("scrolling {}", if *down { "down" } else { "up" })
+            }
+            Request::Drag { .. } => "a drag".into(),
+            Request::Click { .. } => "a click at a point".into(),
+        }
+    }
 }
 
 /// What the guest answers.
@@ -512,7 +545,7 @@ fn accept_guests(listener: &Socket, links: &Mutex<Vec<Arc<Link>>>, stopping: &At
                 "the agent in {computer} speaks version {protocol}, this Wayfinder {PROTOCOL}: \
                  install the same version in the VM"
             ),
-            Ok(other) => warn!("a VM said {other:?} instead of hello"),
+            Ok(_) => warn!("a VM said something else instead of hello"),
             Err(e) => warn!("a VM connected and said nothing: {e:#}"),
         }
     }
@@ -1081,22 +1114,17 @@ fn answer(socket: &mut Socket) -> Result<()> {
     loop {
         let request: Request = socket.receive()?;
         let started = Instant::now();
-        let label = format!("{request:?}");
+        let label = request.for_log();
         let reply = handle(request).unwrap_or_else(|e| Reply::Failed {
             why: format!("{e:#}"),
         });
         if let Reply::Failed { why } = &reply {
-            warn!("{} failed: {why}", short(&label));
+            warn!("{label} failed: {}", logged::unquoted(why));
         } else {
-            log::debug!("{} in {} ms", short(&label), started.elapsed().as_millis());
+            log::debug!("{label} in {} ms", started.elapsed().as_millis());
         }
         socket.send(&reply)?;
     }
-}
-
-fn short(text: &str) -> &str {
-    let end = text.char_indices().nth(60).map_or(text.len(), |(i, _)| i);
-    &text[..end]
 }
 
 fn guest_window(w: &ForegroundWindow) -> GuestWindow {
@@ -1478,6 +1506,61 @@ mod tests {
             })
             .contains("front")
         );
+    }
+
+    #[test]
+    fn the_guests_log_never_holds_what_is_typed_or_a_name() {
+        let secret = "see you at 8";
+        let place = rect(0, 0, 10, 10);
+        for (request, logged) in [
+            (
+                Request::Use {
+                    window: 7,
+                    kind: "edit".into(),
+                    name: secret.into(),
+                    rect: place,
+                    text: Some(secret.into()),
+                },
+                "putting 12 characters into edit",
+            ),
+            (
+                Request::Use {
+                    window: 7,
+                    kind: "listitem".into(),
+                    name: secret.into(),
+                    rect: place,
+                    text: None,
+                },
+                "using a listitem",
+            ),
+            (
+                Request::Keys {
+                    window: 7,
+                    text: secret.into(),
+                },
+                "typing 12 characters",
+            ),
+            (
+                Request::Press {
+                    window: 7,
+                    key: "ctrl+s".into(),
+                },
+                "pressing ctrl+s",
+            ),
+            (
+                Request::Press {
+                    window: 7,
+                    key: secret.into(),
+                },
+                "pressing a key (12 characters)",
+            ),
+            (
+                Request::Open { app: secret.into() },
+                "opening an app (12 characters)",
+            ),
+        ] {
+            assert_eq!(request.for_log(), logged);
+        }
     }
 
     #[test]

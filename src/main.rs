@@ -36,7 +36,9 @@ fn main() {
         logger.target(env_logger::Target::Pipe(Box::new(file)));
     }
     logger.init();
-    std::panic::set_hook(Box::new(|info| log::error!("panic: {info}")));
+    std::panic::set_hook(Box::new(|info| {
+        log::error!("{}", wayfinder::logged::panic(info))
+    }));
     wayfinder::dpi_aware();
 
     let args: Vec<String> = std::env::args().skip(1).collect();

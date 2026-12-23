@@ -69,7 +69,9 @@ fn run(loopback: bool) {
         logger.target(env_logger::Target::Pipe(Box::new(file)));
     }
     logger.init();
-    std::panic::set_hook(Box::new(|info| log::error!("panic: {info}")));
+    std::panic::set_hook(Box::new(|info| {
+        log::error!("{}", wayfinder::logged::panic(info))
+    }));
     wayfinder::dpi_aware();
 
     // `--quit` (or `--install` of a newer copy) sets this event.

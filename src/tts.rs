@@ -39,6 +39,7 @@ use windows::core::{HSTRING, PCWSTR};
 
 use crate::brain::Language;
 use crate::config::{self, VoiceConfig};
+use crate::logged;
 use crate::servers::Running;
 
 /// The Kokoro server's script, written next to the data on first use.
@@ -788,7 +789,10 @@ impl Speaker {
                             ready.push((voice, first, wav));
                         }
                         Err(e) => {
-                            warn!("could not make a reply ahead of time: {e:#}");
+                            warn!(
+                                "could not make a reply ahead of time: {}",
+                                logged::unquoted(&format!("{e:#}"))
+                            );
                             set_aside(&voice, &kokoro, &e);
                         }
                     }
@@ -900,7 +904,11 @@ fn speak_replies(rx: Receiver<Say>) {
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    warn!("could not say the reply with {way:?}: {e:#}");
+                    // A voice's server may say what it could not say.
+                    warn!(
+                        "could not say the reply with {way:?}: {}",
+                        logged::unquoted(&format!("{e:#}"))
+                    );
                     loading |= e.is::<StillLoading>();
                     if let (Way::Kokoro(voice), Some(server)) = (&way, &kokoro) {
                         set_aside(voice, server, &e);
@@ -944,7 +952,10 @@ fn speak_replies(rx: Receiver<Say>) {
                 Ok(None) => break,
                 // The caption shows all of it.
                 Err(e) => {
-                    warn!("could not say the rest of the reply: {e:#}");
+                    warn!(
+                        "could not say the rest of the reply: {}",
+                        logged::unquoted(&format!("{e:#}"))
+                    );
                     break;
                 }
             };

@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- The log no longer holds what you say, type or send, nor the names of controls and windows' titles: it keeps the action, the kind of control, the timings and how each request ended (#210, closes #122).
 - The wake word starts working by itself when your headset connects, or the network comes back, after Wayfinder has started (#209, closes #147).
 - "Wayfinder, skip that song" in one breath keeps its first words, a quick "yes" after the tone is heard with the wake word off too, and with a Bluetooth headset the hotkey listens at once when the wake word is on (#208, closes #109).
 - When the voice you picked does not work (no internet for an online one, or Kokoro not set up on this PC), a voice that does speaks instead and the caption says so one time, instead of a late caption and silence (#207, closes #110).

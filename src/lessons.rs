@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::clock::Stamp;
 use crate::config::data_dir;
+use crate::logged;
 use crate::uia::UiElement;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,6 +122,8 @@ impl Lessons {
         let items = match read {
             Ok(items) => items,
             Err(e) => {
+                // What is wrong in the file may be told with a piece of it.
+                let why = logged::unquoted(&format!("{e:#}"));
                 let aside = (1..)
                     .map(|n| path.with_extension(format!("damaged-{n}.json")))
                     .find(|p| !p.exists())
@@ -128,11 +131,11 @@ impl Lessons {
                 let kept = std::fs::rename(&path, &aside);
                 match &kept {
                     Ok(()) => log::warn!(
-                        "the lessons could not be read ({e:#}): kept as {}, and learning starts over",
+                        "the lessons could not be read ({why}): kept as {}, and learning starts over",
                         aside.display()
                     ),
-                    Err(why) => log::warn!(
-                        "the lessons could not be read ({e:#}) or put aside ({why}): what is \
+                    Err(e) => log::warn!(
+                        "the lessons could not be read ({why}) or put aside ({e}): what is \
                          learned now is not saved"
                     ),
                 }

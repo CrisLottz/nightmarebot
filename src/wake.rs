@@ -9,8 +9,9 @@
 //! - Words: a small network per name over the last 16 embeddings (1.3 s), trained by
 //!   `train/wake.py` from synthetic voices and, optionally, your own recordings. "Wayfinder" is
 //!   built in; others are `<data dir>\wake\<name>.json`.
-//! - When a name is heard, what you say next goes to the request from this same stream: you can
-//!   say "Wayfinder, where is the history?" in one breath.
+//! - When a name is heard, what you say next goes to the request from this same stream, with the
+//!   second and a half before it was heard: you can say "Wayfinder, where is the history?" in one
+//!   breath.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -452,9 +453,10 @@ pub struct Shared {
     /// Shift during a task: the listener opens a tap at once, so nothing said is lost while the
     /// task finishes its step.
     wanted: AtomicBool,
-    /// The listener let the microphone go while media plays (see `wait_out_media`): a request
-    /// opens it itself.
-    released: AtomicBool,
+    /// The listener holds the microphone and sound comes from it: a request reads it from there.
+    /// Otherwise (no names listened for, a microphone that went away, or let go while media
+    /// plays, see `wait_out_media`) the request opens it itself.
+    listening: AtomicBool,
     tap: Mutex<Tap>,
 }
 
@@ -468,8 +470,16 @@ struct Tap {
     unclaimed: Duration,
     rate: u32,
     floor_db: Option<f32>,
+    /// The sound just before a heard name was known to be one: the name, and what was said right
+    /// after it. Empty when the tap was not opened by a name.
+    before: Vec<f32>,
     samples: Vec<f32>,
 }
+
+/// How much sound from before a name is heard is kept with it. A name is known up to 0.3 s after
+/// its end, when the request may have begun, and Whisper writes a request better with the whole
+/// name than with a piece of it.
+const KEPT_BEFORE: Duration = Duration::from_millis(1500);
 
 /// How long a heard name waits for its request to take the sound.
 const TAP_UNCLAIMED: Duration = Duration::from_secs(3);
@@ -482,6 +492,8 @@ const TAP_LIMIT: Duration = Duration::from_secs(60);
 pub struct TapInfo {
     pub rate: u32,
     pub floor_db: Option<f32>,
+    /// The sound with the name that opened it (see `Tap::before`).
+    pub before: Vec<f32>,
 }
 
 impl Shared {
@@ -503,16 +515,21 @@ impl Shared {
         self.recording.load(Ordering::Relaxed)
     }
 
-    /// Whether the listener let the microphone go while media plays.
-    pub fn released(&self) -> bool {
-        self.released.load(Ordering::Relaxed)
+    /// Whether the listener holds a microphone that works (see `listening`).
+    pub fn listening(&self) -> bool {
+        self.listening.load(Ordering::Relaxed)
+    }
+
+    fn set_listening(&self, listening: bool) {
+        self.listening.store(listening, Ordering::Relaxed);
     }
 
     /// Waits until a tap asked for with `want_tap` is open (at most `limit`): the listener opens
-    /// it with the next sound it reads. Returns at once when none was asked for.
+    /// it with the next sound it reads. Returns at once when none was asked for, or when nobody
+    /// listens for names.
     pub fn wait_for_tap(&self, limit: Duration) {
-        let started = std::time::Instant::now();
-        while started.elapsed() < limit && self.wanted.load(Ordering::Relaxed) {
+        let started = Instant::now();
+        while started.elapsed() < limit && self.listening() && self.wanted.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -532,7 +549,33 @@ impl Shared {
         Some(TapInfo {
             rate: tap.rate,
             floor_db: tap.floor_db,
+            before: std::mem::take(&mut tap.before),
         })
+    }
+
+    /// The sound for a request, or an answer, that starts now: from the name that called it; or,
+    /// asked for another way while the listener holds the microphone, from now on, instead of
+    /// opening the microphone a second time. Waits at most `limit` for a tap asked for; one that
+    /// cannot be used is closed, so the listener goes back to hearing the name.
+    pub fn tap_from_now(&self, limit: Duration) -> Option<TapInfo> {
+        if let Some(info) = self.asked_tap(limit) {
+            return Some(info);
+        }
+        if !self.listening() {
+            return None;
+        }
+        self.want_tap();
+        self.asked_tap(limit)
+    }
+
+    /// The sound kept since it was asked for, or since a name was heard (see `tap_from_now`).
+    pub fn asked_tap(&self, limit: Duration) -> Option<TapInfo> {
+        self.wait_for_tap(limit);
+        let info = self.take_tap();
+        if info.is_none() {
+            self.close_tap();
+        }
+        info
     }
 
     /// The sound since the last call, at the tap's rate.
@@ -548,7 +591,7 @@ impl Shared {
         *tap = Tap::default();
     }
 
-    fn open_tap(&self, rate: u32, floor_db: Option<f32>, unclaimed: Duration) {
+    fn open_tap(&self, rate: u32, floor_db: Option<f32>, unclaimed: Duration, before: Vec<f32>) {
         let mut tap = self.tap.lock().unwrap();
         // Already open and not yet taken (the name, then Shift or the task asking for it): it
         // keeps what it holds, since the user may have begun to talk, and waits longer.
@@ -568,6 +611,7 @@ impl Shared {
             unclaimed,
             rate,
             floor_db,
+            before,
             samples: Vec::with_capacity(rate as usize * 8),
         };
     }
@@ -624,6 +668,7 @@ impl Listener {
                         log::error!("wake word: {e:#}");
                         on_error(format!("{e:#}"));
                     }
+                    shared.set_listening(false);
                     shared.close_tap();
                 })?
         };
@@ -676,7 +721,7 @@ fn wait_out_media(
     recorder: Recorder,
 ) -> Option<Recorder> {
     drop(recorder);
-    shared.released.store(true, Ordering::Relaxed);
+    shared.set_listening(false);
     log::info!("media is playing: the microphone is let go until it stops");
     let mut checked_at = Instant::now();
     let mut warned = false;
@@ -688,7 +733,6 @@ fn wait_out_media(
         checked_at = Instant::now();
         match Recorder::start(microphone) {
             Ok(recorder) => {
-                shared.released.store(false, Ordering::Relaxed);
                 // A Shift asked for while it was let go was answered by the request's own
                 // microphone.
                 shared.wanted.store(false, Ordering::Relaxed);
@@ -702,8 +746,13 @@ fn wait_out_media(
             Err(_) => {}
         }
     }
-    shared.released.store(false, Ordering::Relaxed);
     None
+}
+
+/// Adds `raw` to the sound kept, and drops the oldest over `most` samples.
+fn keep_last(kept: &mut VecDeque<f32>, raw: &[f32], most: usize) {
+    kept.extend(raw);
+    kept.drain(..kept.len().saturating_sub(most));
 }
 
 fn listen(
@@ -728,12 +777,15 @@ fn listen(
     let mut checked_at = Instant::now();
     let mut media_at = Instant::now();
     let mut lost = false;
+    // The last sound given to the detector (see `KEPT_BEFORE`).
+    let mut before = VecDeque::new();
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(40));
         let raw = recorder.drain();
         let now = Instant::now();
         if !raw.is_empty() {
             sound_at = now;
+            shared.set_listening(true);
             if lost {
                 log::info!("the microphone is back: {}", recorder.name());
                 lost = false;
@@ -744,6 +796,9 @@ fn listen(
         if now.duration_since(checked_at) >= MIC_CHECK {
             checked_at = now;
             let silent = now.duration_since(sound_at) >= MIC_SILENT;
+            if silent {
+                shared.set_listening(false);
+            }
             if silent && !lost {
                 log::warn!("no sound from the microphone; opening it again until it is back");
                 lost = true;
@@ -760,6 +815,7 @@ fn listen(
                         resampler = Resampler::new(rate);
                         room = Vad::new(rate, Duration::from_secs(1));
                         detector.reset();
+                        before.clear();
                         continue;
                     }
                     Err(e) if switch => log::warn!("could not open the other microphone: {e:#}"),
@@ -778,6 +834,7 @@ fn listen(
                 resampler = Resampler::new(rate);
                 room = Vad::new(rate, Duration::from_secs(1));
                 detector.reset();
+                before.clear();
                 sound_at = Instant::now();
                 continue;
             }
@@ -787,17 +844,24 @@ fn listen(
         }
         room.feed(&raw);
         if shared.wanted.load(Ordering::Relaxed) {
-            shared.open_tap(rate, room.floor_db(), SHIFT_UNCLAIMED);
+            shared.open_tap(rate, room.floor_db(), SHIFT_UNCLAIMED, Vec::new());
             shared.wanted.store(false, Ordering::Relaxed);
         }
         if shared.feed_tap(&raw) {
+            before.clear();
             continue;
         }
         if shared.deaf() {
+            before.clear();
             detector.reset();
             resampler.reset();
             continue;
         }
+        keep_last(
+            &mut before,
+            &raw,
+            (KEPT_BEFORE.as_secs_f32() * rate as f32) as usize,
+        );
         let sound = resampler.push(&raw);
         if let Some(heard) = detector.feed(&sound, |_| {})? {
             log::info!(
@@ -805,7 +869,8 @@ fn listen(
                 detector.words[heard.word].phrase,
                 heard.score
             );
-            shared.open_tap(rate, room.floor_db(), TAP_UNCLAIMED);
+            let with_name = std::mem::take(&mut before).into();
+            shared.open_tap(rate, room.floor_db(), TAP_UNCLAIMED, with_name);
             detector.reset();
             resampler.reset();
             room = Vad::new(rate, Duration::from_secs(1)).with_floor(room.floor_db());
@@ -864,9 +929,133 @@ pub fn strip_name<'a>(text: &'a str, phrases: &[String]) -> &'a str {
     text
 }
 
+/// `strip_name` for a recording known to hold the name, from when it was heard: Whisper may have
+/// written it in another way ("Guayfinder, skip that song"), or a word said before it ("Oye,
+/// Wayfinder…"). Everything up to the name goes; a text without anything like it is left as it is.
+pub fn strip_called<'a>(text: &'a str, phrases: &[String]) -> &'a str {
+    let exact = strip_name(text, phrases);
+    if exact.len() < text.trim_start().len() {
+        return exact;
+    }
+    let words: Vec<(usize, &str)> = text
+        .split_whitespace()
+        .map(|w| (w.as_ptr() as usize - text.as_ptr() as usize + w.len(), w))
+        .collect();
+    let mut best: Option<(usize, usize)> = None;
+    for from in 0..words.len().min(3) {
+        let mut said = String::new();
+        for &(end, word) in words[from..].iter().take(4) {
+            said.push_str(&plain(word));
+            for target in phrases.iter().map(|p| plain(p)) {
+                // A short name is too close to other words ("Nova", "nota") for any mistake.
+                let letters = target.chars().count();
+                let allowed = if letters < 6 { 0 } else { letters / 3 };
+                let wrong = distance(&said, &target);
+                if wrong <= allowed && best.is_none_or(|(w, _)| wrong < w) {
+                    best = Some((wrong, end));
+                }
+            }
+        }
+    }
+    let end = best.map_or(0, |(_, end)| end);
+    text[end..].trim_start_matches(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | '.' | '!' | '?' | ':' | ';' | '-')
+    })
+}
+
+/// How many letters must be added, dropped or changed to make one word of the other.
+fn distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.chars().enumerate() {
+        let mut before = row[0];
+        row[0] = i + 1;
+        for (j, y) in b.iter().enumerate() {
+            let changed = before + usize::from(x != *y);
+            before = row[j + 1];
+            row[j + 1] = changed.min(before + 1).min(row[j] + 1);
+        }
+    }
+    row[b.len()]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_brings_what_was_said_before_it_was_known() {
+        let mut kept = VecDeque::new();
+        keep_last(&mut kept, &[1.0, 2.0], 3);
+        keep_last(&mut kept, &[3.0, 4.0], 3);
+        assert_eq!(kept, [2.0, 3.0, 4.0]);
+
+        let shared = Shared::default();
+        shared.open_tap(16_000, None, TAP_UNCLAIMED, kept.into());
+        assert!(shared.feed_tap(&[5.0]));
+        // The task asks for the sound too: the same tap, with its beginning.
+        shared.open_tap(16_000, None, SHIFT_UNCLAIMED, Vec::new());
+        assert_eq!(shared.take_tap().unwrap().before, [2.0, 3.0, 4.0]);
+        assert_eq!(shared.drain(), [5.0], "apart from the sound since");
+    }
+
+    /// The hotkey while the listener holds the microphone: the request reads the listener's sound.
+    #[test]
+    fn a_request_by_hand_reads_the_listeners_microphone() {
+        let shared = Arc::new(Shared::default());
+        // Nobody listens for names: the request opens the microphone itself, at once.
+        let started = Instant::now();
+        assert!(shared.tap_from_now(Duration::from_secs(5)).is_none());
+        // Nor is a sound that was asked for (Shift, the answer to a question) waited for.
+        shared.want_tap();
+        assert!(shared.asked_tap(Duration::from_secs(5)).is_none());
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        shared.set_listening(true);
+        let listener = {
+            let shared = shared.clone();
+            std::thread::spawn(move || {
+                while !shared.wanted.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                shared.open_tap(48_000, Some(-60.0), SHIFT_UNCLAIMED, Vec::new());
+                shared.wanted.store(false, Ordering::Relaxed);
+            })
+        };
+        let info = shared.tap_from_now(Duration::from_secs(5)).unwrap();
+        listener.join().unwrap();
+        assert_eq!((info.rate, info.floor_db), (48_000, Some(-60.0)));
+        assert!(info.before.is_empty(), "there was no name");
+        shared.close_tap();
+
+        // A microphone that stopped sending sound: not waited for long, and the name is heard
+        // again after.
+        assert!(shared.tap_from_now(Duration::from_millis(30)).is_none());
+        assert!(!shared.wanted.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_name_whisper_wrote_another_way_is_taken_off() {
+        let names = vec!["Wayfinder".to_string(), "Nova".to_string()];
+        for (heard, request) in [
+            ("Wayfinder, skip that song", "skip that song"),
+            ("Guayfinder, salta esa canción", "salta esa canción"),
+            ("Wai fainder: ¿dónde está?", "¿dónde está?"),
+            ("Oye, Wayfinder, para.", "para."),
+            (
+                "Wayfinder, abre la carpeta Wayfinder",
+                "abre la carpeta Wayfinder",
+            ),
+            ("Wayfinder.", ""),
+            // Without anything like the name, all of it is the request.
+            ("Skip that song", "Skip that song"),
+            ("Nueva nota", "Nueva nota"),
+            ("Open my folder", "Open my folder"),
+            ("Find the settings window", "Find the settings window"),
+        ] {
+            assert_eq!(strip_called(heard, &names), request, "{heard}");
+        }
+    }
 
     #[test]
     fn a_tap_nobody_reads_is_not_opened_later() {
@@ -894,14 +1083,14 @@ mod tests {
     #[test]
     fn a_tap_not_yet_taken_keeps_its_sound_when_asked_again() {
         let shared = Shared::default();
-        shared.open_tap(16_000, None, Duration::from_secs(3));
+        shared.open_tap(16_000, None, Duration::from_secs(3), Vec::new());
         assert!(shared.feed_tap(&[0.5; 160]));
-        shared.open_tap(16_000, None, Duration::from_secs(15));
+        shared.open_tap(16_000, None, Duration::from_secs(15), Vec::new());
         assert_eq!(shared.tap.lock().unwrap().samples.len(), 160);
         assert!(shared.tap.lock().unwrap().unclaimed >= Duration::from_secs(15));
         // Once taken, asking again starts afresh.
         assert!(shared.take_tap().is_some());
-        shared.open_tap(16_000, None, Duration::from_secs(15));
+        shared.open_tap(16_000, None, Duration::from_secs(15), Vec::new());
         assert!(shared.tap.lock().unwrap().samples.is_empty());
     }
 
@@ -938,7 +1127,7 @@ mod tests {
     fn a_tap_waits_only_for_its_request() {
         let shared = Shared::default();
         assert!(shared.take_tap().is_none());
-        shared.open_tap(48_000, Some(-60.0), TAP_UNCLAIMED);
+        shared.open_tap(48_000, Some(-60.0), TAP_UNCLAIMED, Vec::new());
         assert!(shared.feed_tap(&[0.1, 0.2]));
         let info = shared.take_tap().unwrap();
         assert_eq!(info.rate, 48_000);

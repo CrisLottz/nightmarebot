@@ -201,7 +201,7 @@ api_model = "qwen3-vl:8b"
 
 A question about what the window shows gets an answer in words instead: "what does this error mean?", "summarize this email", "how many files are selected?", "¿cuánto suma esta columna?", "léeme el asunto". See [Answers in words](#answers-in-words).
 
-The microphone is opened when you press the hotkey and closed as soon as you stop talking, so the Windows microphone indicator shows exactly when Wayfinder hears you (with the wake word on, it stays open: see below). The models load on the first request (about 20 s) and stay loaded; after that a spoken request takes about 3 s from the end of your sentence to the ring.
+The microphone is opened when you press the hotkey and closed as soon as you stop talking, so the Windows microphone indicator shows exactly when Wayfinder hears you (with the wake word on, it stays open, and the hotkey uses it as it is: see below). The models load on the first request (about 20 s) and stay loaded; after that a spoken request takes about 3 s from the end of your sentence to the ring.
 
 The icon's menu:
 
@@ -374,7 +374,7 @@ When a task finishes, the steps that worked are kept as a lesson, without the wr
 
 With `enabled = true` under `[wake]` in the settings, say "Wayfinder" and then your request, in one breath or after a pause: "Wayfinder, ¿dónde veo el historial?". What you say after the name goes to the request exactly as if you had pressed the hotkey; "Wayfinder, hazlo…" does the task.
 
-**Only the name is listened for.** While the wake word is on, the microphone stays open (the Windows indicator stays on) and its sound goes to one place: a small network that knows one word. It keeps the last two seconds in memory to score them every 80 ms. Nothing is written, sent or transcribed until it hears the name. The icon's menu turns it off for as long as you like.
+**Only the name is listened for.** While the wake word is on, the microphone stays open (the Windows indicator stays on) and its sound goes to one place: a small network that knows one word. It keeps the last two seconds in memory to score them every 80 ms. Nothing is written, sent or transcribed until it hears the name; then the last second and a half goes to Whisper with your request, so one said in the same breath keeps its first words. The icon's menu turns it off for as long as you like.
 
 **Bluetooth headphones.** A Bluetooth headset can only send its microphone in its hands-free mode, which plays everything in call quality: mono and muffled. While the wake word holds the microphone open, so does your music. **Listen for my name while music plays**, in the icon's menu and the settings, is on by default. Turn it off and Wayfinder lets the microphone go whenever something plays (Windows' media sessions say so), so the headset goes back to stereo; it listens for its name again as soon as nothing plays. Meanwhile the hotkey calls it: the headset takes about a second to switch, so a short tone tells you when to speak. The settings window warns you when the microphone it uses is a hands-free one. A separate microphone (USB, wired, the laptop's) avoids all of this.
 

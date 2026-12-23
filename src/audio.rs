@@ -351,8 +351,7 @@ impl Vad {
         let mut state = self.state();
         while self.pending.len() >= self.frame {
             let frame: Vec<f32> = self.pending.drain(..self.frame).collect();
-            let rms = (frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32).sqrt();
-            let db = 20.0 * (rms + 1e-9).log10();
+            let db = level_db(&frame);
             let floor = *self.floor_db.get_or_insert(db);
             let speech = db > (floor + 10.0).max(-50.0);
             if speech {
@@ -390,6 +389,26 @@ impl Vad {
             Some(_) => Voice::Speaking,
         }
     }
+}
+
+/// How loud a frame is, in dBFS.
+fn level_db(frame: &[f32]) -> f32 {
+    let rms = (frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32).sqrt();
+    20.0 * (rms + 1e-9).log10()
+}
+
+/// How much of a recording (at `RATE`) is over its own quiet parts, as speech is over the room:
+/// 10 dB over the level that a tenth of it stays under.
+pub fn voiced(samples: &[f32]) -> Duration {
+    const FRAME: usize = (RATE / 50) as usize;
+    let frames = samples.as_chunks::<FRAME>().0;
+    let levels: Vec<f32> = frames.iter().map(|f| level_db(f)).collect();
+    let mut sorted = levels.clone();
+    sorted.sort_by(f32::total_cmp);
+    // Digital silence is no room to compare with.
+    let quiet = sorted.get(sorted.len() / 10).map_or(0.0, |l| l.max(-70.0));
+    let over = levels.iter().filter(|&&l| l > quiet + 10.0).count();
+    Duration::from_millis(20) * over as u32
 }
 
 /// Resamples mono audio to 16 kHz: an 8th-order Butterworth low-pass at 7 kHz against
@@ -698,6 +717,20 @@ mod tests {
         let rate = 16_000;
         let mut vad = Vad::new(rate, Duration::from_millis(900));
         assert_eq!(vad.feed(&noise(rate, 3.0, 0.002)), Voice::Waiting);
+    }
+
+    #[test]
+    fn the_sound_over_the_room_is_measured() {
+        let mut request = noise(RATE, 0.5, 0.001);
+        request.extend(tone(300.0, RATE, 1.0, 0.1));
+        request.extend(noise(RATE, 0.9, 0.001));
+        assert!(voiced(&request).abs_diff(Duration::from_secs(1)) < Duration::from_millis(50));
+        let mut click = noise(RATE, 0.5, 0.001);
+        click.extend(tone(300.0, RATE, 0.06, 0.1));
+        click.extend(noise(RATE, 0.9, 0.001));
+        assert!(voiced(&click) < Duration::from_millis(120));
+        assert_eq!(voiced(&noise(RATE, 2.0, 0.002)), Duration::ZERO);
+        assert_eq!(voiced(&[]), Duration::ZERO);
     }
 
     #[test]

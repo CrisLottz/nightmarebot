@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- With several VMs, a request goes to the agent of the VM in front; if that VM has no agent, or nothing tells which VM it is, Wayfinder says so instead of acting in another one (#212, closes #124).
 - Pictures of the screen now also hide the dialogs, tool windows and untitled windows of a blocked or private app, and a model in the cloud no longer sees a VM's window unless the agent inside says that what is in front is not private (#211, closes #123).
 - The log no longer holds what you say, type or send, nor the names of controls and windows' titles: it keeps the action, the kind of control, the timings and how each request ended (#210, closes #122).
 - The wake word starts working by itself when your headset connects, or the network comes back, after Wayfinder has started (#209, closes #147).

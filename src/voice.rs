@@ -2008,16 +2008,16 @@ impl Assistant {
         if !guest::is_vm_window(window) {
             return Showing::Whole;
         }
-        let inside = self
-            .vms
-            .as_ref()
-            .and_then(|hub| hub.for_title(&window.title))
-            .and_then(|link| guest::front(&link, window).ok())
-            .map(|w| Inside {
-                rect: w.rect,
-                blocked: self.blocked(&w),
-                private: self.is_private(&w),
-            });
+        let agent = self.vms.as_ref().map(|hub| hub.agent_in(window));
+        let inside = match agent {
+            Some(guest::AgentIn::Connected(link)) => guest::front(&link, window).ok(),
+            _ => None,
+        };
+        let inside = inside.map(|w| Inside {
+            rect: w.rect,
+            blocked: self.blocked(&w),
+            private: self.is_private(&w),
+        });
         vm_showing(window.rect, inside, local)
     }
 
@@ -2027,12 +2027,13 @@ impl Assistant {
         if !self.config.vm.enabled || !guest::is_vm_window(&window) {
             return Ok(window);
         }
-        match self
+        let ui = strings::interface(&self.config.ui_language);
+        let agent = self
             .vms
             .as_ref()
-            .and_then(|hub| hub.for_title(&window.title))
-        {
-            Some(link) => {
+            .map_or(guest::AgentIn::Missing, |hub| hub.agent_in(&window));
+        match agent {
+            guest::AgentIn::Connected(link) => {
                 let inside = guest::front(&link, &window)?;
                 info!(
                     "in the VM {}: {} at {:?}",
@@ -2040,7 +2041,8 @@ impl Assistant {
                 );
                 Ok(inside)
             }
-            None => anyhow::bail!("{}", strings::interface(&self.config.ui_language).no_guest),
+            guest::AgentIn::Missing => anyhow::bail!("{}", ui.no_guest),
+            guest::AgentIn::Unclear => anyhow::bail!("{}", ui.which_guest),
         }
     }
 

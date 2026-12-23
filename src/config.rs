@@ -495,6 +495,13 @@ impl Config {
         Ok(())
     }
 
+    /// Whether any model in the menu is paid by use: its cost is counted against the limit.
+    pub fn has_paid_model(&self) -> bool {
+        self.model_choices()
+            .iter()
+            .any(|m| m.is_claude() || m.prices().is_some_and(|p| p.input + p.output > 0.0))
+    }
+
     /// Whether a window must be left alone, by its title or its process file name.
     pub fn is_blocked(&self, title: &str, process: &str) -> bool {
         let title = title.to_lowercase();
@@ -538,6 +545,8 @@ pub struct State {
     /// "Finish without checking" was turned on in the menu: a task may end right after its last
     /// step, without reading the window again to see that it worked.
     pub finish_unchecked: bool,
+    /// The month (`2026-12`) the user was told in that the paid models were near its limit.
+    pub cost_told: String,
     /// How the caption under the window looks, picked in the menu.
     pub caption_style: CaptionStyle,
     /// How big the caption is, picked in the menu.

@@ -155,6 +155,7 @@ const T = {
     defaults: "Restaurar predeterminados",
     defaultsHelp: "Vuelve cada ajuste a su valor de fábrica, menos lo que depende de este PC o protege tu privacidad: los programas, los modelos y sus rutas, los nombres a los que responde, las ventanas bloqueadas y privadas, el registro de sesiones, el límite de gasto y el modelo elegido. Nada se escribe hasta que pulses Guardar.",
     defaultsLoaded: "Predeterminados cargados: revísalos y pulsa Guardar.",
+    spent: "Este mes van US${usd}.",
     keyStored: "Guardada en el Administrador de credenciales de Windows.", keyMissing: "No hay ninguna guardada.",
     handsFree: "Es el micrófono de unos audífonos Bluetooth: mientras está abierto, suenan en calidad de llamada. Para música en estéreo, apaga «Escuchar mi nombre mientras suena música».",
     keyHow: "Se guarda o se cambia con", modelsAdd: "Añadir modelo", unnamed: "Sin nombre", online: "en línea",
@@ -184,6 +185,7 @@ const T = {
     defaults: "Restore defaults",
     defaultsHelp: "Sets every setting back to how it comes, except what belongs to this PC or keeps you private: the programs, the models and their paths, the names it answers to, the blocked and private windows, the session log, the spending limit and the chosen model. Nothing is written until you press Save.",
     defaultsLoaded: "Defaults loaded: check them and press Save.",
+    spent: "US${usd} used this month.",
     keyStored: "Stored in the Windows Credential Manager.", keyMissing: "None is stored.",
     handsFree: "This is a Bluetooth headset's microphone: while it is open, the headset plays in call quality. For stereo music, turn off \"Listen for my name while music plays\".",
     keyHow: "Store or change it with", modelsAdd: "Add a model", unnamed: "Unnamed", online: "online",
@@ -554,7 +556,10 @@ function field(path, kind, opts) {
         if (Number.isFinite(v)) set(v);
       } });
       n.value = value;
-      return row(path, n);
+      const r = row(path, n);
+      if (path === "config.claude.monthly_limit_usd" && typeof S.spent === "number")
+        r.firstChild.append(el("div", { class: "help" }, t.spent.replace("{usd}", S.spent.toFixed(2))));
+      return r;
     }
     case "toggle": {
       const on = path === "autostart" ? cur.autostart : Boolean(value) !== Boolean(opts.invert);

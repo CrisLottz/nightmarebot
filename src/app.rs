@@ -53,6 +53,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::agent::{Confirmation, Gate};
+use crate::claude::Spend;
 use crate::config::{self, CaptionSize, CaptionStyle, Config, Pace, State, data_dir};
 use crate::overlay::{self, Overlay, Remote};
 use crate::strings::{self, Strings};
@@ -1318,6 +1319,12 @@ fn show_menu(hwnd: HWND) {
             item(models, MF_STRING | check, ID_MODEL + i, &choice.name);
         }
         item(menu, MF_POPUP, models.0 as usize, ui.model);
+        if config.has_paid_model()
+            && let Ok(spend) = Spend::load()
+        {
+            let text = spend.fill_in(ui.cost_this_month, config.claude.monthly_limit_usd);
+            item(menu, MF_STRING | MF_GRAYED, 0, &text);
+        }
         let state = State::load();
         let language = state.language(&config.ui_language);
         for (i, code) in SPEECH_CHOICES.iter().enumerate() {
@@ -1899,6 +1906,7 @@ fn work(
         match job {
             Job::Ask(window, mode) => {
                 ask(&mut assistant, window, &flags, mode);
+                tell_of_the_cost(&assistant.config);
                 if assistant.awaiting_click() {
                     unsafe {
                         let _ = PostMessageW(Some(main_hwnd()), WM_WATCH, WPARAM(0), LPARAM(0));
@@ -1921,6 +1929,29 @@ fn work(
         warn!("journal digest: {e:#}");
     }
     assistant.servers.unload();
+}
+
+/// Tells the user, once a month, that the paid models are near the month's limit.
+fn tell_of_the_cost(config: &Config) {
+    if !config.has_paid_model() {
+        return;
+    }
+    let limit = config.claude.monthly_limit_usd;
+    let Ok(spend) = Spend::load() else { return };
+    let state = State::load();
+    if !spend.is_near(limit) || state.cost_told == spend.month {
+        return;
+    }
+    let ui = strings::interface(&config.ui_language);
+    balloon(&config.name, &spend.fill_in(ui.cost_near_limit, limit));
+    if let Err(e) = (State {
+        cost_told: spend.month,
+        ..state
+    })
+    .save()
+    {
+        warn!("could not save that the cost was told: {e:#}");
+    }
 }
 
 fn ask(assistant: &mut Assistant, window: ForegroundWindow, flags: &Flags, mode: Mode) {

@@ -59,6 +59,7 @@ pub fn snapshot(config_path: &Path) -> Result<Value> {
         "handsFree": crate::audio::is_hands_free(&config.microphone),
         "autostart": crate::autostart::is_enabled(),
         "apiKey": crate::claude::stored_key().is_some(),
+        "spent": crate::claude::Spend::load().ok().map(|s| s.usd),
         "lang": lang,
         "glass": state.caption_style == CaptionStyle::Glass,
         "path": config_path.display().to_string(),

@@ -605,9 +605,23 @@ pub struct Spend {
     pub output_tokens: u64,
 }
 
+/// The part of the month's limit from which the user is told.
+const NEAR_LIMIT: f64 = 0.8;
+
 impl Spend {
     pub fn load() -> Result<Self> {
         Ledger::open().load()
+    }
+
+    /// Whether what was spent is near `limit`, or past it.
+    pub fn is_near(&self, limit: f64) -> bool {
+        limit > 0.0 && self.usd >= limit * NEAR_LIMIT
+    }
+
+    /// `text` with what was spent and the limit in it.
+    pub fn fill_in(&self, text: &str, limit: f64) -> String {
+        text.replace("{usd}", &format!("{:.2}", self.usd))
+            .replace("{limit}", &format!("{limit:.2}"))
     }
 }
 
@@ -1019,6 +1033,21 @@ mod tests {
         assert!(error.to_string().contains("did not answer"), "{error}");
         assert_eq!(asked.load(Ordering::Relaxed), 1);
         assert!(near(spent(&claude).usd, 0.5), "{:?}", spent(&claude));
+    }
+
+    #[test]
+    fn the_user_is_told_from_four_fifths_of_the_limit() {
+        let spend = |usd| Spend {
+            usd,
+            ..Spend::default()
+        };
+        assert!(!spend(3.99).is_near(5.0));
+        assert!(spend(4.0).is_near(5.0) && spend(6.0).is_near(5.0));
+        assert!(!spend(0.0).is_near(0.0), "no paid model may be used");
+        assert_eq!(
+            spend(0.416).fill_in("{usd} of {limit}", 5.0),
+            "0.42 of 5.00"
+        );
     }
 
     #[test]

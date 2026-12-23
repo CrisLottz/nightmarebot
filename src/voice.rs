@@ -704,7 +704,7 @@ impl Assistant {
         if flags.cancelled() {
             return Ok(Outcome::Cancelled);
         }
-        if speech::is_noise(&heard.text) {
+        if speech::is_noise(&heard.text, heard.silent) {
             return Ok(Outcome::NothingHeard);
         }
         self.route(heard.text, lang, window, flags, phase, mode)
@@ -2002,7 +2002,7 @@ impl Assistant {
         let text = speech::without_repeats(&heard.text);
         // Called by name during a pause: the name is how, not what.
         let text = wake::strip_name(&text, &self.config.wake.words).to_string();
-        (!speech::is_noise(&text)).then_some(text)
+        (!speech::is_noise(&text, heard.silent)).then_some(text)
     }
 
     fn show(&self, status: Status, text: &str, anchor: Option<Rect>) {

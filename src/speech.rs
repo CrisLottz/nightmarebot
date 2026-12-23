@@ -17,6 +17,9 @@ pub struct Heard {
     pub text: String,
     /// The language Whisper detected, as it names it: "spanish", "english"…
     pub language: String,
+    /// Nothing was said, by Whisper's own estimate or by how little sound there was: the text is
+    /// then likely one of the lines Whisper makes up (see `is_noise`).
+    pub silent: bool,
     pub took: Duration,
 }
 
@@ -185,6 +188,7 @@ pub fn transcribe(
     Ok(Heard {
         text,
         language: reply.language,
+        silent,
         took: started.elapsed(),
     })
 }
@@ -209,29 +213,84 @@ pub fn clean(text: &str) -> String {
 /// clips with these lines, so it "hears" them in a quiet room.
 const NOISE: &[&str] = &[
     "gracias",
+    "muchas gracias",
     "gracias por ver",
     "gracias por ver el video",
-    "muchas gracias",
+    "gracias por ver el vídeo",
+    "gracias por ver este video",
+    "gracias por ver este vídeo",
+    "muchas gracias por ver el video",
+    "muchas gracias por ver el vídeo",
     "subtítulos realizados por la comunidad de amara.org",
     "subtítulos por la comunidad de amara.org",
-    "gracias por ver el vídeo",
     "suscríbete",
+    "suscríbete al canal",
+    "suscríbete a mi canal",
+    "no olvides suscribirte",
+    "no olvides suscribirte al canal",
+    "nos vemos en el próximo video",
+    "nos vemos en el próximo vídeo",
+    "hasta la próxima",
     "música",
     "bye",
+    "bye bye",
     "thanks",
     "thank you",
+    "thank you very much",
+    "thank you so much",
     "thanks for watching",
     "thank you for watching",
+    "thank you so much for watching",
+    "thank you very much for watching",
+    "subtitles by the amara.org community",
+    "subscribe",
+    "please subscribe",
+    "subscribe to my channel",
+    "please subscribe to my channel",
+    "don't forget to subscribe",
+    "see you next time",
+    "see you in the next video",
     "you",
 ];
 
-/// Whether a transcript is not a request: empty, a lone sound, or a known silence line.
-pub fn is_noise(text: &str) -> bool {
-    let t = text
-        .trim()
-        .trim_end_matches(['.', '!', '?', '…', ' '])
-        .to_lowercase();
-    t.chars().filter(|c| c.is_alphanumeric()).count() < 2 || NOISE.contains(&t.as_str())
+/// How the lines of `NOISE`, and others like them, begin. Someone may say these ("suscríbete a
+/// este canal"), so they count only when nothing seems to have been said.
+const NOISE_STARTS: &[&str] = &[
+    "gracias por",
+    "muchas gracias por",
+    "subtítulos",
+    "subtitulado por",
+    "traducido por",
+    "suscríbete",
+    "no olvides suscribirte",
+    "nos vemos en",
+    "thanks for",
+    "thank you",
+    "subtitles by",
+    "captions by",
+    "transcribed by",
+    "translated by",
+    "subscribe",
+    "please subscribe",
+    "don't forget to",
+    "see you",
+];
+
+/// Whether a transcript is not a request: empty, a lone sound, or lines Whisper makes up on
+/// silence. `silent`: nothing seems to have been said (see `Heard::silent`), so a line that only
+/// begins like those is one too.
+pub fn is_noise(text: &str, silent: bool) -> bool {
+    // By their words: "¡Suscríbete!" is "suscríbete".
+    let is_line = |sentence: &str| {
+        let said = words(sentence);
+        said.is_empty()
+            || NOISE.iter().any(|line| words(line) == said)
+            || (silent && NOISE_STARTS.iter().any(|s| said.starts_with(&words(s))))
+    };
+    text.chars().filter(|c| c.is_alphanumeric()).count() < 2
+        || is_line(text)
+        // "¡Gracias por ver el video! ¡Suscríbete!"
+        || text.split_inclusive(['.', '!', '?', '…']).all(is_line)
 }
 
 /// Whisper sometimes loops at the end of a request, saying a sentence or a few words again and
@@ -389,11 +448,46 @@ mod tests {
 
     #[test]
     fn silence_lines_are_not_requests() {
-        assert!(is_noise(""));
-        assert!(is_noise(" Gracias por ver el video. "));
-        assert!(is_noise("Thank you."));
-        assert!(!is_noise("¿Dónde está el historial?"));
-        assert!(!is_noise("gracias, ahora abre el menú"));
+        for text in [
+            "",
+            " Gracias por ver el video. ",
+            "Thank you.",
+            "¡Gracias por ver el video!",
+            "¡Suscríbete!",
+            "¡Suscríbete al canal!",
+            "¡Gracias por ver el video! ¡Suscríbete!",
+            "Subtítulos realizados por la comunidad de Amara.org",
+            "Subtitles by the Amara.org community",
+            "Thank you so much for watching!",
+            "Don't forget to subscribe.",
+            "- Thank you.",
+        ] {
+            assert!(is_noise(text, false), "{text}");
+        }
+        for text in [
+            "¿Dónde está el historial?",
+            "gracias, ahora abre el menú",
+            "Gracias. Ahora abre el menú.",
+            "Sí",
+            "Para",
+        ] {
+            assert!(!is_noise(text, false), "{text}");
+            assert!(!is_noise(text, true), "{text}");
+        }
+    }
+
+    /// Lines that only begin like those are dropped when nothing seems to have been said.
+    #[test]
+    fn whisper_saying_that_nothing_was_said_drops_more_lines() {
+        for text in [
+            "¡Suscríbete a este canal!",
+            "Subtítulos por María José Bustamante",
+            "Thank you for joining us today.",
+            "Gracias por acompañarnos, nos vemos en la próxima clase.",
+        ] {
+            assert!(!is_noise(text, false), "{text}");
+            assert!(is_noise(text, true), "{text}");
+        }
     }
 
     #[test]

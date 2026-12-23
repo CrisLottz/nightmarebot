@@ -1639,11 +1639,21 @@ fn as_listed(text: &str) -> Option<(Option<&str>, &str)> {
 /// In a row of a list the rest of a long name is not what a click does but what the row holds (a
 /// mail and its first lines), where "ok" and "si" are everywhere: what is listed is enough there.
 fn what_it_does(element: &UiElement) -> &str {
-    match element.kind {
-        "listitem" | "treeitem" | "row" | "text" => &element.name,
-        _ => element.whole_name(),
+    if holds_content(element) {
+        &element.name
+    } else {
+        element.whole_name()
     }
 }
+
+/// Whether a control's name is what it holds, more than what a click on it does.
+fn holds_content(element: &UiElement) -> bool {
+    matches!(element.kind, "listitem" | "treeitem" | "row" | "text")
+}
+
+/// The words of `RISKY_WORDS` that say yes. In a row of a list they are what somebody wrote ("ok,
+/// see you there"), unless the row says nothing else.
+const YES_WORDS: &[&str] = &["ok", "yes", "si"];
 
 /// Whether a step is left to the user, and what confirms it: a click on the control, or the key.
 /// `focus_is_text` says whether the keyboard focus is in a text (`uia::focus_is_text`); it is asked
@@ -2739,6 +2749,12 @@ const RISKY_LABEL_WORDS: &[&str] = &[
 ];
 
 pub fn is_risky_name(name: &str) -> bool {
+    has_risky_words(name, false)
+}
+
+/// Whether a name says that its control does something hard to undo. In `content` (see
+/// `holds_content`) a yes counts only alone.
+fn has_risky_words(name: &str, content: bool) -> bool {
     let plain: String = name
         .to_lowercase()
         .chars()
@@ -2760,7 +2776,10 @@ pub fn is_risky_name(name: &str) -> bool {
         .filter(|w| !w.is_empty())
         .collect();
     let has = |some: &[&str]| words.iter().any(|w| some.contains(w));
-    has(RISKY_WORDS)
+    let yes_is_said = content && words.len() > 1;
+    words
+        .iter()
+        .any(|w| RISKY_WORDS.contains(w) && !(yes_is_said && YES_WORDS.contains(w)))
         || matches!(words[..], [only] if RISKY_ALONE.contains(&only))
         || RISKY_TOGETHER.iter().any(|(does, what)| has(does) && has(what))
         // "Sign", "Adopt and sign", but not "Sign in" or "Sign up".
@@ -2775,7 +2794,7 @@ pub fn is_risky_name(name: &str) -> bool {
 fn is_risky_control(element: &UiElement) -> bool {
     let name = what_it_does(element);
     let button = matches!(element.kind, "button" | "splitbutton");
-    is_risky_name(name)
+    has_risky_words(name, holds_content(element))
         || (button && (says_nothing(name) || RISKY_DROPS.contains(&apps::plain(name).trim())))
 }
 
@@ -3524,6 +3543,20 @@ mod tests {
         ] {
             assert!(!is_risky_name(name), "{name}");
         }
+    }
+
+    #[test]
+    fn a_yes_somebody_wrote_does_not_keep_a_row_from_opening() {
+        let risky = |kind, name| is_risky_control(&element(1, kind, name));
+        for kind in ["listitem", "treeitem", "row", "text"] {
+            assert!(!risky(kind, "Ana: ok, see you there"), "{kind}");
+            assert!(!risky(kind, "Re: Sí, mañana a las 3"), "{kind}");
+            // A list can be a menu, and a dialog's answer.
+            for name in ["OK", "Sí", "Delete", "Eliminar para todos", "Sign out"] {
+                assert!(risky(kind, name), "{kind} {name}");
+            }
+        }
+        assert!(risky("button", "OK, got it") && risky("menuitem", "Yes, all of them"));
     }
 
     #[test]

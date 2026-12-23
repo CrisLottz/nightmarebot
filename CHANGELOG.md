@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- Esc cuts a spoken answer short and hides its caption, instead of going to the app in front (#205, closes #108).
 - Saying the name, or pressing Shift, while Wayfinder is talking during a task or a lesson stops its voice at once, so it no longer hears itself (#204, closes #106).
 - What you say to Wayfinder just as a task finishes is your next request, instead of being lost and leaving it deaf to its name for up to 15 seconds (#203, closes #105).
 - Lines that speech recognition makes up in a quiet room, such as "¡Suscríbete al canal!" or "Thank you so much for watching!", no longer start a task or get added to one (#202, closes #104).

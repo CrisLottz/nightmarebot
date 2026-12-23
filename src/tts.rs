@@ -150,14 +150,16 @@ pub fn turn_tone() -> Vec<u8> {
 /// for an answer, so the microphone does not hear the question.
 pub fn wait_until_said(limit: Duration) {
     let started = Instant::now();
-    while started.elapsed() < limit {
-        let done = FINISHED.load(Ordering::SeqCst) >= ASKED.load(Ordering::SeqCst);
-        let ends = *SOUND_ENDS.lock().unwrap_or_else(|e| e.into_inner());
-        if done && ends.is_none_or(|e| Instant::now() >= e) {
-            return;
-        }
+    while speaking() && started.elapsed() < limit {
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// Whether a reply is being said, or made to be said.
+pub fn speaking() -> bool {
+    let ends = *SOUND_ENDS.lock().unwrap_or_else(|e| e.into_inner());
+    FINISHED.load(Ordering::SeqCst) < ASKED.load(Ordering::SeqCst)
+        || ends.is_some_and(|e| Instant::now() < e)
 }
 
 /// Plays a part of a reply, a WAV file held in memory, without waiting for it to end: when that
@@ -950,7 +952,9 @@ mod tests {
         let started = Instant::now();
         wait_until_said(Duration::from_millis(200));
         assert!(started.elapsed() >= Duration::from_millis(200));
+        assert!(speaking());
         stop();
+        assert!(!speaking());
         let started = Instant::now();
         wait_until_said(Duration::from_secs(30));
         assert!(started.elapsed() < Duration::from_secs(5));

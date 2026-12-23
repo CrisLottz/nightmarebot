@@ -5,7 +5,8 @@
 //!   Spanglish people use ("eskipea esa canción"). Every word has to belong to a media request,
 //!   so "pausa la descarga" or "play Patience by Tame Impala" are not one and go to the model.
 //!   A verb alone ("skip", "pausa") counts only while something plays: in an installer, "skip"
-//!   may mean its button.
+//!   may mean its button. So do words that mean other things too: "cambia el tema" may be the
+//!   theme. What is plainly something else ("sube el video a YouTube") never counts.
 //! - **Which player:** the one named ("pausa YouTube Music"), else the one playing, else the
 //!   one Windows saw last, else the default app of the settings (`[media] default_app`), opened
 //!   to play.
@@ -81,8 +82,9 @@ pub struct Request {
     pub action: Action,
     /// The player named in the request.
     pub player: Option<&'static Player>,
-    /// Only a verb ("skip", "pausa", "play"): a media request only while something plays (or,
-    /// for "play", while a player is there to play).
+    /// Only a verb ("skip", "pausa", "play"), or words that may be about something else ("cambia
+    /// el tema", "reinicia"): a media request only while something plays (or, for "play", while a
+    /// player is there to play).
     pub bare: bool,
 }
 
@@ -233,6 +235,14 @@ const NOUNS: &[&str] = &[
     "album",
     "disco",
 ];
+/// Those of `NOUNS` that are also something else on a screen: a theme or a topic, a video or a
+/// sound file, a list, a disk. They count as music with a verb that is only said of it ("pausa el
+/// video"), or while something plays.
+const VAGUE_NOUNS: &[&str] = &["tema", "video", "audio", "lista", "album", "disco"];
+/// Those of `NOUNS` that someone talks in, so they can be summarized.
+const SPOKEN: &[&str] = &["podcast", "episode", "episodio"];
+/// Those of `NOUNS` that have no volume: "baja la lista" scrolls it.
+const LISTS: &[&str] = &["playlist", "lista", "album", "disco"];
 const PLAY: &[&str] = &[
     "play",
     "resume",
@@ -265,6 +275,8 @@ const PLAY_WITH: &[&str] = &[
     "something",
     "algo",
 ];
+/// Those of `PLAY_WITH` that go on with what was playing.
+const GO_ON: &[&str] = &["dale", "sigue", "siguela", "continua", "continuala"];
 const PAUSE: &[&str] = &[
     "pause", "pausa", "pausala", "pausalo", "pausale", "pausar", "pausea",
 ];
@@ -378,6 +390,8 @@ const SHUFFLE: &[&str] = &[
     "revuelve",
     "revuelvela",
 ];
+/// Those of `SHUFFLE` that are only said of music.
+const SHUFFLE_ONLY: &[&str] = &["shuffle", "shufflea", "aleatorio", "aleatoria"];
 const REPEAT: &[&str] = &[
     "repeat",
     "repite",
@@ -479,6 +493,8 @@ const QUIETER: &[&str] = &[
     "bajo",
     "low",
 ];
+/// "Súbele a Spotify" is its volume; "sube el video a YouTube" is not.
+const VOLUME_OF: &[&str] = &["subele", "bajale", "aumentale"];
 /// "Set volume to 30", "sube el volumen al 50": the number is the level, not a step.
 const TO: &[&str] = &["to", "a", "al", "at", "en"];
 const VOLUME_WITH: &[&str] = &[
@@ -579,16 +595,23 @@ const NUMBERS: &[(&str, u32)] = &[
 ];
 /// Before a player's name: "pausa en Spotify", "el volumen de YouTube".
 const BEFORE_PLAYER: &[&str] = &["en", "on", "in", "de", "del", "of", "from", "con", "with"];
+/// Before the name of a player to go to, or to send something to: "vuelve a Spotify".
+const TOWARD_PLAYER: &[&str] = &["a", "al", "to"];
+/// Words that say a sentence with "resume" in it is Spanish.
+const SPANISH: &[&str] = &[
+    "el", "la", "los", "las", "este", "esta", "esto", "ese", "esa", "eso", "un", "una", "mi",
+];
 
 /// The media request in `text`, if it is one (see the module's notes).
 pub fn parse(text: &str) -> Option<Request> {
     let plain = apps::plain(text);
     let (player, rest) = named_player(&plain);
     let words: Vec<&str> = rest.split_whitespace().collect();
-    if words.is_empty() {
+    if words.is_empty() || asks_for_a_summary(text, &words) {
         return None;
     }
-    let (action, bare) = action(&words, player.is_some())?;
+    let toward = player.is_some() && words.last().is_some_and(|w| TOWARD_PLAYER.contains(w));
+    let (action, bare) = action(&words, player.is_some(), toward)?;
     Some(Request {
         action,
         player,
@@ -620,6 +643,18 @@ fn named_player(plain: &str) -> (Option<&'static Player>, String) {
     )
 }
 
+/// "Resume" is "play" in English and "summarize" in Spanish ("resume esto", "resume el video").
+/// Alone, or said of the music, it plays in both.
+fn asks_for_a_summary(text: &str, words: &[&str]) -> bool {
+    let music = |w: &&str| NOUNS.contains(w) && !VAGUE_NOUNS.contains(w) && !SPOKEN.contains(w);
+    words.contains(&"resume")
+        && !words.iter().any(music)
+        && text
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| SPANISH.contains(&w))
+}
+
 /// The number in the words and where it is: digits, or a number in words.
 fn number(words: &[&str]) -> Option<(u32, usize)> {
     words.iter().enumerate().find_map(|(i, w)| {
@@ -630,8 +665,9 @@ fn number(words: &[&str]) -> Option<(u32, usize)> {
     })
 }
 
-/// What the words ask for, and whether it is a verb alone.
-fn action(words: &[&str], named: bool) -> Option<(Action, bool)> {
+/// What the words ask for, and whether they may be about something else (see `Request::bare`).
+/// `named`: a player was named, and `toward`: as a place to go to ("vuelve a Spotify").
+fn action(words: &[&str], named: bool, toward: bool) -> Option<(Action, bool)> {
     let has = |list: &[&str]| words.iter().any(|w| list.contains(w));
     let is_number = |w: &str| w.parse::<u32>().is_ok() || NUMBERS.iter().any(|(n, _)| *n == w);
     let only = |lists: &[&[&str]]| {
@@ -644,6 +680,11 @@ fn action(words: &[&str], named: bool) -> Option<(Action, bool)> {
     };
     // What is played, or the player, said with the verb: not a verb alone.
     let what = has(NOUNS) || named;
+    // The same, in a word that is only about music.
+    let music = words
+        .iter()
+        .any(|w| NOUNS.contains(w) && !VAGUE_NOUNS.contains(w));
+    let sure = music || named;
     let number = number(words);
 
     // "Adelanta 30 segundos", "go back 10 seconds", "skip a minute".
@@ -661,9 +702,12 @@ fn action(words: &[&str], named: bool) -> Option<(Action, bool)> {
         return Some((Action::Seek(if back { -seconds } else { seconds }), false));
     }
 
-    // "Set volume to 30%", "sube el volumen", "baja Spotify", "mute".
-    let loudness = has(LOUDER) || has(QUIETER);
-    if (has(VOLUME) || has(MUTE) || has(UNMUTE) || (loudness && (what || has(&["turn"]))))
+    // "Set volume to 30%", "sube el volumen", "baja Spotify", "mute". "Mute me" is a call's
+    // microphone, and "sube el video a YouTube" and "baja la lista" are not about loudness.
+    let muting = (has(MUTE) || has(UNMUTE)) && !has(&["me"]);
+    let loudness = (has(LOUDER) || has(QUIETER))
+        && (has(&["turn"]) || has(VOLUME_OF) || (what && !toward && !has(LISTS)));
+    if (has(VOLUME) || muting || (loudness && (what || has(&["turn"]))))
         && only(&[VOLUME, MUTE, UNMUTE, LOUDER, QUIETER, TO, VOLUME_WITH])
     {
         let off = has(&["quita", "quitale", "off", "sin"]);
@@ -690,12 +734,17 @@ fn action(words: &[&str], named: bool) -> Option<(Action, bool)> {
         } else {
             return None;
         };
-        return Some((Action::Volume(level), false));
+        // "Baja el video" may be a download, unless something plays.
+        let clear =
+            named || has(VOLUME) || muting || has(&["turn", "music", "musica"]) || has(VOLUME_OF);
+        return Some((Action::Volume(level), !clear));
     }
 
     // "What's playing?", "¿qué canción es esta?", "who sings this".
     if has(ASK) && has(NOW) && only(&[ASK, NOW, NOW_WITH]) {
-        return Some((Action::NowPlaying, false));
+        // "¿Cuál es el tema?" may be asked of an email.
+        let clear = named || words.iter().any(|w| NOW.contains(w) && *w != "tema");
+        return Some((Action::NowPlaying, !clear));
     }
 
     // "Shuffle", "pon aleatorio", "quita el aleatorio".
@@ -707,7 +756,7 @@ fn action(words: &[&str], named: bool) -> Option<(Action, bool)> {
         } else {
             None
         };
-        return Some((Action::Shuffle(state), false));
+        return Some((Action::Shuffle(state), !(sure || has(SHUFFLE_ONLY))));
     }
 
     // "Repeat this song", "repite la lista", "repeat off". "Repite" alone may ask for an
@@ -728,46 +777,44 @@ fn action(words: &[&str], named: bool) -> Option<(Action, bool)> {
         return Some((Action::Repeat(mode), false));
     }
 
-    // "Play it again", "ponla desde el principio", "restart the song".
+    // "Play it again", "ponla desde el principio", "restart the song". "Reinicia" alone may be
+    // the computer.
     if has(RESTART)
         && (what || has(PLAY) || has(PLAY_WITH) || has(&["restart", "reinicia", "reiniciala"]))
         && only(&[RESTART, RESTART_WITH, PLAY, PLAY_WITH])
     {
-        return Some((Action::Restart, false));
+        let clear = music || has(PLAY) || has(&["ponla"]);
+        return Some((Action::Restart, !clear));
     }
 
     let verb = has(PLAY) || has(PLAY_WITH);
-    // "Go back one track", "pon la anterior".
+    // "Go back one track", "pon la anterior". "Vuelve a Spotify" goes to its window.
     if has(PREVIOUS) && only(&[PREVIOUS, PLAY, PLAY_WITH]) {
-        return (what || verb).then_some((Action::Previous, false));
+        return ((what || verb) && !toward).then_some((Action::Previous, !sure));
     }
-    // "Skip that song", "eskipea", "pon otra", "next song".
+    // "Skip that song", "eskipea", "pon otra", "next song". "Cambia a Spotify" goes to it.
     if (has(SKIP) || has(NEXT)) && only(&[SKIP, NEXT, PLAY, PLAY_WITH]) {
-        let backed = what || verb || (has(SKIP) && has(NEXT));
-        return if has(SKIP) {
-            Some((Action::Next, !backed))
-        } else {
-            backed.then_some((Action::Next, false))
-        };
+        return ((has(SKIP) || what || verb) && !toward).then_some((Action::Next, !sure));
     }
     // "Quita la pausa": play.
     if has(PAUSE) && has(&["quita", "quitale"]) && only(&[PAUSE, &["quita", "quitale"]]) {
         return Some((Action::Play, false));
     }
-    // "Pausa", "para la música".
+    // "Pausa", "para la música". "Quita la lista" may be any list.
     if (has(PAUSE) || has(STOP)) && only(&[PAUSE, STOP]) {
         return if has(PAUSE) {
             Some((Action::Pause, !what))
         } else {
-            what.then_some((Action::Pause, false))
+            what.then_some((Action::Pause, !sure))
         };
     }
-    // "Play", "dale play", "pon música".
+    // "Play", "dale play", "pon música". "Prende el video" may be a call's camera, and "pon el
+    // tema", the theme: with music playing there would be nothing to play either.
     if verb && only(&[PLAY, PLAY_WITH]) {
         return if has(PLAY) {
             Some((Action::Play, !what))
         } else {
-            what.then_some((Action::Play, false))
+            (sure || (what && has(GO_ON))).then_some((Action::Play, !sure))
         };
     }
     None
@@ -792,6 +839,9 @@ fn shown(text: impl Into<String>) -> Option<Reply> {
 /// plays, or a player that does not offer it), and the request goes to the model as before.
 pub fn run(request: &Request, default_app: &str, say: &Strings) -> Result<Option<Reply>> {
     if let Action::Volume(level) = request.action {
+        if request.bare && !anything_playing() {
+            return Ok(None);
+        }
         return volume(level, request.player, say);
     }
     let manager = Manager::RequestAsync()?
@@ -1166,7 +1216,7 @@ pub struct Search {
 
 /// Verbs that ask for something to be played, in plain words. "Pon" and "put on" also mean
 /// other things ("pon el texto en negrita"), so they count only with a player named, a word such
-/// as "la canción", or a player in front.
+/// as "la canción", or a player in front. "Toca" is also "tap" (see `taps`).
 const SEARCH_VERBS: &[&[&str]] = &[
     &["play"],
     &["put", "on"],
@@ -1195,6 +1245,44 @@ const SEARCH_NOUNS: &[&[&str]] = &[
     &["album"],
     &["disco"],
     &["playlist"],
+];
+/// What is on the screen by its place: "the second video", "el primer resultado". It is there
+/// to be used, not to look for.
+const PLACES: &[&str] = &[
+    "first",
+    "second",
+    "third",
+    "last",
+    "next",
+    "previous",
+    "top",
+    "other",
+    "primer",
+    "primero",
+    "primera",
+    "segundo",
+    "segunda",
+    "tercer",
+    "tercero",
+    "tercera",
+    "ultimo",
+    "ultima",
+    "siguiente",
+    "anterior",
+    "otro",
+    "otra",
+    "result",
+    "results",
+    "resultado",
+    "resultados",
+    "videos",
+    "here",
+    "aqui",
+];
+/// What is tapped: "toca el botón Guardar", "toca la opción de abajo".
+const TAPPED: &[&str] = &[
+    "boton", "enlace", "link", "icono", "opcion", "pestana", "casilla", "tecla", "campo", "menu",
+    "pantalla",
 ];
 /// Said before the request: courtesy and its name.
 const SEARCH_FILLERS: &[&str] = &[
@@ -1313,11 +1401,10 @@ pub fn search(text: &str, default_app: &str, front_process: &str) -> Option<Sear
         .filter(|(_, p)| *p != "by")
         .map(|(s, _)| *s)
         .collect();
-    // Nothing named, or only "the video", "la música": not a search.
-    if query.is_empty()
-        || words
-            .iter()
-            .all(|(_, p)| p.is_empty() || NOUNS.contains(p) || FILLERS.contains(p))
+    // Nothing named, or only "the video", "la música", "the second video": not a search.
+    if words.iter().all(|(_, p)| {
+        p.is_empty() || NOUNS.contains(p) || FILLERS.contains(p) || PLACES.contains(p)
+    }) || (verb[0] == "toca" && !noun && words.first().is_some_and(|(_, p)| taps(p)))
     {
         return None;
     }
@@ -1328,6 +1415,13 @@ pub fn search(text: &str, default_app: &str, front_process: &str) -> Option<Sear
         player,
         shuffle,
     })
+}
+
+/// Whether "toca" followed by this word is "tap": a control, or a button by its name, which in
+/// Spanish is a verb ("toca Guardar", "toca Cerrar sesión").
+fn taps(word: &str) -> bool {
+    let verb = ["ar", "er", "ir"].iter().any(|end| word.ends_with(end));
+    TAPPED.contains(&word) || (word.len() > 4 && verb)
 }
 
 /// The player whose name the words start with, and how many plain words it takes.
@@ -1455,9 +1549,32 @@ mod tests {
             "abre el bloc de notas y escribe hola",
             "put on the dark theme",
             "play Kanye West on VLC",
+            "Toca el botón Guardar",
+            "toca la opción de abajo",
+            "toca Aceptar",
         ] {
             assert_eq!(find(text, "notepad.exe"), None, "{text}");
         }
+        // What is on screen is not looked for, with a player in front either.
+        for text in [
+            "play the second video",
+            "play the first one",
+            "reproduce el primer resultado",
+            "pon el último video",
+            "toca el botón de play en Spotify",
+        ] {
+            assert_eq!(find(text, "Spotify.exe"), None, "{text}");
+        }
+        let spotify = |q: &str| Some((q.to_string(), "Spotify".to_string(), false));
+        assert_eq!(
+            find("play First Day of My Life", ""),
+            spotify("First Day of My Life")
+        );
+        assert_eq!(
+            find("toca la canción Without Me", ""),
+            spotify("Without Me")
+        );
+        assert_eq!(find("toca Duvet", ""), spotify("Duvet"));
         assert_eq!(
             encode("Duvet de bôa & co"),
             "Duvet%20de%20b%C3%B4a%20%26%20co"
@@ -1649,6 +1766,78 @@ mod tests {
             "Spotify",
         ] {
             assert_eq!(act(text), None, "{text}");
+        }
+    }
+
+    /// What is plainly not about music goes to the model, whatever plays.
+    #[test]
+    fn words_that_are_not_about_music_are_left_alone() {
+        for text in [
+            "Resume esto",
+            "resume este video",
+            "resume el podcast",
+            "resume mi lista",
+            "cambia a Spotify",
+            "vuelve a Spotify",
+            "go back to YouTube",
+            "regresa a YouTube Music",
+            "baja la lista",
+            "sube la lista",
+            "sube el video a YouTube",
+            "sube la canción a SoundCloud",
+            "mute me",
+            "unmute me",
+            "prende el video",
+            "start the video",
+            "pon el tema",
+        ] {
+            assert_eq!(parse(text), None, "{text}");
+        }
+    }
+
+    /// Words that may be about something else count only while something plays.
+    #[test]
+    fn doubtful_words_need_something_playing() {
+        for (text, action) in [
+            ("cambia el tema", Action::Next),
+            ("pon otra", Action::Next),
+            ("vuelve al tema", Action::Previous),
+            ("reinicia", Action::Restart),
+            ("restart", Action::Restart),
+            ("reinicia Spotify", Action::Restart),
+            ("quita la lista", Action::Pause),
+            ("quita el video", Action::Pause),
+            ("baja el video", Action::Volume(Volume::Down(10))),
+            ("¿cuál es el tema?", Action::NowPlaying),
+            ("mezcla la lista", Action::Shuffle(None)),
+            ("sigue el video", Action::Play),
+        ] {
+            let r = parse(text).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!((r.action, r.bare), (action, true), "{text}");
+        }
+        for (text, action) in [
+            ("cambia la canción", Action::Next),
+            ("next song", Action::Next),
+            ("la siguiente en Spotify", Action::Next),
+            ("vuelve a la canción anterior", Action::Previous),
+            ("restart the song", Action::Restart),
+            ("play it again", Action::Restart),
+            ("quita la música", Action::Pause),
+            ("pausa el video", Action::Pause),
+            ("play the video", Action::Play),
+            ("resume the music", Action::Play),
+            ("resume the video", Action::Play),
+            ("resume la música", Action::Play),
+            ("resume Spotify", Action::Play),
+            ("baja la música", Action::Volume(Volume::Down(10))),
+            ("súbele a Spotify", Action::Volume(Volume::Up(10))),
+            ("súbele al video", Action::Volume(Volume::Up(10))),
+            ("mute", Action::Volume(Volume::Mute)),
+            ("¿qué tema está sonando?", Action::NowPlaying),
+            ("pon aleatorio", Action::Shuffle(Some(true))),
+        ] {
+            let r = parse(text).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!((r.action, r.bare), (action, false), "{text}");
         }
     }
 

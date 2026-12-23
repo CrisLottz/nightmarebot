@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- Requests such as "cambia el tema", "vuelve a Spotify", "resume esto" or "toca el botón Guardar" are no longer taken as music commands when nothing about music was said and nothing is playing (#200, closes #102).
 - A request said over music or a TV ends about a second and a half after your voice does, instead of recording until the time limit (#199, closes #148).
 - With the wake word on, Wayfinder no longer keeps more and more sound in memory while the room is quiet (about 340 MB per hour), and it knows how noisy the room is now rather than long ago (#198, closes #146).
 - Requests that use the words of Whisper's own prompt, such as "open the calculator", "write a list" or a name from your vocabulary, are no longer thrown away as if nothing had been said (#197, closes #98).

@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- What you say to Wayfinder just as a task finishes is your next request, instead of being lost and leaving it deaf to its name for up to 15 seconds (#203, closes #105).
 - Lines that speech recognition makes up in a quiet room, such as "¡Suscríbete al canal!" or "Thank you so much for watching!", no longer start a task or get added to one (#202, closes #104).
 - "Baja más la música", "pon la música más baja" and "turn the volume down more" turn the volume down instead of up (#201, closes #103).
 - Requests such as "cambia el tema", "vuelve a Spotify", "resume esto" or "toca el botón Guardar" are no longer taken as music commands when nothing about music was said and nothing is playing (#200, closes #102).

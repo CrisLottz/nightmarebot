@@ -509,10 +509,10 @@ impl Shared {
     }
 
     /// Waits until a tap asked for with `want_tap` is open (at most `limit`): the listener opens
-    /// it with the next sound it reads.
+    /// it with the next sound it reads. Returns at once when none was asked for.
     pub fn wait_for_tap(&self, limit: Duration) {
         let started = std::time::Instant::now();
-        while started.elapsed() < limit && !self.tap.lock().unwrap().open {
+        while started.elapsed() < limit && self.wanted.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -540,8 +540,10 @@ impl Shared {
         std::mem::take(&mut self.tap.lock().unwrap().samples)
     }
 
-    /// The request is done with the sound (or there will be none).
+    /// The request is done with the sound (or there will be none). A tap asked for and not open
+    /// yet is not opened: with nobody to read it, the name would go unheard while it waits.
     pub fn close_tap(&self) {
+        self.wanted.store(false, Ordering::Relaxed);
         let mut tap = self.tap.lock().unwrap();
         *tap = Tap::default();
     }
@@ -784,8 +786,9 @@ fn listen(
             continue;
         }
         room.feed(&raw);
-        if shared.wanted.swap(false, Ordering::Relaxed) {
+        if shared.wanted.load(Ordering::Relaxed) {
             shared.open_tap(rate, room.floor_db(), SHIFT_UNCLAIMED);
+            shared.wanted.store(false, Ordering::Relaxed);
         }
         if shared.feed_tap(&raw) {
             continue;
@@ -864,6 +867,20 @@ pub fn strip_name<'a>(text: &'a str, phrases: &[String]) -> &'a str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tap_nobody_reads_is_not_opened_later() {
+        let shared = Shared::default();
+        shared.want_tap();
+        assert!(shared.wanted.load(Ordering::Relaxed));
+        shared.close_tap();
+        assert!(!shared.wanted.load(Ordering::Relaxed));
+        assert!(!shared.feed_tap(&[0.1; 160]), "the name can be heard again");
+        // Without one asked for there is nothing to wait for.
+        let started = Instant::now();
+        shared.wait_for_tap(Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
 
     #[test]
     fn the_name_is_heard_except_while_a_request_is_recorded() {

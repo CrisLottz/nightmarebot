@@ -455,6 +455,84 @@ pub fn said(text: &str) -> String {
     words[..words.len() - fillers_after(words)].join(" ")
 }
 
+/// What is asked about the last answer or task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Again {
+    /// Say it again.
+    Say,
+    /// Put it on the clipboard. `sure` is false for "copy that", which may be about the window.
+    Copy { sure: bool },
+    /// Tell the steps of the last task.
+    Steps,
+}
+
+/// "Repeat that", "copy your answer", "¿qué hiciste?".
+pub fn about_the_last(text: &str) -> Option<Again> {
+    const SAY: &[&str] = &[
+        "repeat that",
+        "repeat your answer",
+        "repeat answer",
+        "repeat what you said",
+        "say that again",
+        "say it again",
+        "say again",
+        "come again",
+        "what did you say",
+        "repite",
+        "repite eso",
+        "repiteme eso",
+        "repite lo que dijiste",
+        "repite tu respuesta",
+        "repite respuesta",
+        "que dijiste",
+        "como dijiste",
+        "dilo otra vez",
+        "dimelo otra vez",
+        "dilo de nuevo",
+    ];
+    const COPY: &[&str] = &[
+        "copy your answer",
+        "copy answer",
+        "copy that answer",
+        "copy what you said",
+        "copia tu respuesta",
+        "copia respuesta",
+        "copia esa respuesta",
+        "copiame respuesta",
+        "copia lo que dijiste",
+    ];
+    const COPY_THAT: &[&str] = &[
+        "copy that",
+        "copy it",
+        "copia eso",
+        "copialo",
+        "copiame eso",
+    ];
+    const STEPS: &[&str] = &[
+        "what did you do",
+        "what did you just do",
+        "what have you done",
+        "tell me what you did",
+        "que hiciste",
+        "que acabas de hacer",
+        "que fue lo que hiciste",
+        "dime que hiciste",
+    ];
+    let said = said(text);
+    let is = |list: &[&str]| list.contains(&said.as_str());
+    if is(SAY) {
+        Some(Again::Say)
+    } else if is(COPY) {
+        Some(Again::Copy { sure: true })
+    } else if is(COPY_THAT) {
+        Some(Again::Copy { sure: false })
+    } else if is(STEPS) {
+        Some(Again::Steps)
+    } else {
+        None
+    }
+}
+
 /// Whether `plain` starts with the words of `phrase` (whole words: "lee" is not "leer").
 fn starts_with_words(plain: &str, phrase: &str) -> bool {
     plain
@@ -1374,5 +1452,31 @@ mod tests {
             "«dame» is not «da» + a pronoun"
         );
         assert!(!is_command("Dame un resumen"));
+    }
+
+    #[test]
+    fn the_last_answer_is_asked_for_again() {
+        for (text, again) in [
+            ("Repeat that, please.", Again::Say),
+            ("¿Qué dijiste?", Again::Say),
+            ("Repite", Again::Say),
+            ("copia tu respuesta", Again::Copy { sure: true }),
+            ("Copy that", Again::Copy { sure: false }),
+            ("What did you just do?", Again::Steps),
+            ("oye, ¿qué hiciste?", Again::Steps),
+        ] {
+            assert_eq!(about_the_last(text), Some(again), "{text}");
+        }
+        for other in [
+            "repeat this song",
+            "repite la canción",
+            "repítela",
+            "copy the first row",
+            "copia el correo",
+            "what did you do with the file?",
+            "¿qué hiciste ayer?",
+        ] {
+            assert_eq!(about_the_last(other), None, "{other}");
+        }
     }
 }

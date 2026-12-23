@@ -319,6 +319,9 @@ The clock and the PC, the same way:
 | "Tell me in 10 minutes", "recuérdame en media hora que saque la ropa", "remind me to call Ana in an hour" | Rings and says it then, up to 24 hours later; a timer outlives a restart, and one that ended meanwhile rings at the next start |
 | "How much time is left?", "cancela el temporizador" | Tells what is left, or cancels every timer |
 | "Lock the PC", "bloquea la compu" | Locks Windows |
+| "Repeat that", "¿qué dijiste?" | Says the last answer again, up to 10 minutes later |
+| "Copy your answer", "copia eso" | Puts it on the clipboard |
+| "What did you do?", "¿qué hiciste?" | Tells the steps of the last task |
 
 Tabs and pages work in the browsers, File Explorer and Windows Terminal, whose shortcuts are known; in any other app, inside a VM for the window itself, or with more words in the request ("open a new tab and look for the weather"), the model does it. Closing is asked about first (see [Safety](#safety)).
 

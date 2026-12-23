@@ -98,7 +98,13 @@ pub const WINDOW: &str = "window";
 /// The same for the time, a timer or locking the PC.
 pub const CLOCK: &str = "clock";
 /// Places of what is done at once: neither kept in the conversation nor in the journal.
-const AT_ONCE: &[&str] = &[PREFERENCES, CLEARED, MEDIA, WINDOW, CLOCK];
+const AT_ONCE: &[&str] = &[PREFERENCES, CLEARED, MEDIA, WINDOW, CLOCK, AGAIN];
+/// The place of a request about the last answer or task ("repeat that", "copy that").
+pub const AGAIN: &str = "again";
+/// How long the last answer can be asked for again.
+const LAST_SAID_KEPT: Duration = Duration::from_secs(10 * 60);
+/// The most steps of a task told back: its last ones.
+const STEPS_TOLD: usize = 8;
 
 /// Set from other threads while a request runs.
 #[derive(Default)]
@@ -261,6 +267,16 @@ impl Outcome {
     }
 }
 
+/// The last answer or task, to repeat it, copy it or tell its steps. In memory only.
+struct LastSaid {
+    at: Instant,
+    reply: String,
+    lang: Language,
+    steps: Vec<DoneStep>,
+    /// It was about a private window: only a voice on this PC says it.
+    private: bool,
+}
+
 /// The last answer that pointed at an element: what a correction or a click refers to.
 #[derive(Debug, Clone)]
 struct Last {
@@ -324,6 +340,8 @@ pub struct Assistant {
     conversation: Conversation,
     /// What the next task is told besides the request (a player's search already open).
     task_notes: Vec<String>,
+    /// What was last answered or done, for "repeat that".
+    last_said: Option<LastSaid>,
     /// Says the answers out loud, on a thread of its own.
     speaker: tts::Speaker,
     /// The Claude client, made on the first request to a Claude model.
@@ -421,6 +439,7 @@ impl Assistant {
             told_private: false,
             conversation: Conversation::default(),
             task_notes: Vec::new(),
+            last_said: None,
             speaker: tts::Speaker::new(),
         }
     }
@@ -530,8 +549,75 @@ impl Assistant {
         self.conversation.add(app, &request, "", Kind::Cut, private);
     }
 
+    /// Keeps the answer, or the task's end and its steps, to be asked for again.
+    fn keep_said(&mut self, result: &Result<Outcome>, private: bool) {
+        let (reply, lang, steps) = match result {
+            Ok(Outcome::Answered {
+                reply,
+                language,
+                place,
+                ..
+            }) if !AT_ONCE.contains(&place.as_str()) => (reply, language, Vec::new()),
+            Ok(Outcome::Did {
+                ending: Ending::Done(reply) | Ending::Stopped(reply),
+                language,
+                steps,
+                ..
+            }) => (reply, language, steps.clone()),
+            _ => return,
+        };
+        self.last_said = Some(LastSaid {
+            at: Instant::now(),
+            reply: reply.clone(),
+            lang: *lang,
+            steps,
+            private: private || self.told_private,
+        });
+    }
+
+    /// Says the last answer again, copies it, or tells the steps of the last task. `None`: it is
+    /// not asked for, or there is nothing it can be about but the window.
+    fn again(&mut self, text: &str, lang: Language, anchor: Option<Rect>) -> Option<Outcome> {
+        let what = intent::about_the_last(text)?;
+        let say = strings::for_language(lang);
+        let last = self
+            .last_said
+            .as_ref()
+            .filter(|l| l.at.elapsed() < LAST_SAID_KEPT);
+        let Some(last) = last else {
+            if what == (intent::Again::Copy { sure: false }) {
+                return None;
+            }
+            let reply = say.nothing_to_repeat.to_string();
+            self.show_and_say(Status::Answer, &reply, &reply, anchor, lang);
+            return Some(Self::at_once(text, lang, reply, AGAIN));
+        };
+        let (reply, spoken_in) = match what {
+            intent::Again::Say => (last.reply.clone(), last.lang),
+            intent::Again::Copy { sure } => {
+                if !sure && !self.conversation.last_in_words() {
+                    return None;
+                }
+                if let Err(e) = crate::clipboard::set(&last.reply, last.private) {
+                    warn!("{e:#}");
+                    return None;
+                }
+                (say.copied.to_string(), lang)
+            }
+            // The last thing was an answer: that is all it did.
+            intent::Again::Steps if last.steps.is_empty() => (last.reply.clone(), last.lang),
+            intent::Again::Steps => (steps_told(&last.steps, say), lang),
+        };
+        if last.private {
+            self.saw_private.set(true);
+        }
+        self.show_and_say(Status::Answer, &reply, &reply, anchor, spoken_in);
+        Some(Self::at_once(text, lang, reply, AGAIN))
+    }
+
     /// Keeps an answered request in the conversation, for a follow-up.
     fn remember(&mut self, result: &Result<Outcome>, app: &str, private: bool) {
+        self.keep_said(result, private);
         let (request, reply, kind) = match result {
             Ok(Outcome::Answered { place, .. }) if AT_ONCE.contains(&place.as_str()) => {
                 return;
@@ -842,6 +928,10 @@ impl Assistant {
         let may_act = obey || mode == Mode::Do || agent::do_prefix(&text).is_some();
         // "¿Qué hora es?", "avísame en 10 minutos", "lock the PC": at once, without the model.
         if let Some(done) = self.clock(&text, lang, anchor, may_act) {
+            return Ok(done);
+        }
+        // "Repite eso", "copy your answer", "what did you do?": from memory.
+        if let Some(done) = self.again(&text, lang, anchor) {
             return Ok(done);
         }
         // "Skip that song", "pausa la música", "volume 30%": at once, without the model.
@@ -2580,6 +2670,26 @@ impl Drop for TapGuard {
 /// about the task, and there is nothing left to stop or go on with.
 fn next_request(said: Option<String>) -> Option<String> {
     said.filter(|s| !intent::is_stop(s) && !intent::is_go_on(s))
+}
+
+/// The last steps of a task, as they are told to the user.
+fn steps_told(steps: &[DoneStep], say: &Strings) -> String {
+    let from = steps.len().saturating_sub(STEPS_TOLD);
+    let mut told: Vec<String> = Vec::new();
+    for s in &steps[from..] {
+        let name = short(&s.name, 60);
+        let what = if s.action == "press" || name.is_empty() {
+            name
+        } else {
+            format!("«{name}»")
+        };
+        let step = (say.step_done)(&s.action).replace("{what}", &what);
+        // Scrolling three times is told once.
+        if told.last() != Some(&step) {
+            told.push(step);
+        }
+    }
+    told.join(", ")
 }
 
 /// The steps of a task for the journal: controls by name, content by kind, never typed text.

@@ -16,6 +16,7 @@ pub mod brain;
 pub mod cancel;
 pub mod capture;
 pub mod claude;
+pub mod clipboard;
 pub mod clock;
 pub mod config;
 pub mod conversation;

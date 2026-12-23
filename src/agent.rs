@@ -1023,6 +1023,8 @@ fn interrupted(flags: &Flags, teach: bool, queue: &mut VecDeque<Step>) -> bool {
     let stop =
         (!teach && flags.paused.load(Ordering::Relaxed)) || flags.interject.load(Ordering::Relaxed);
     if stop {
+        // The step is in the log already, as chosen.
+        info!("that step is not done: the user took over or has something to say");
         queue.clear();
     }
     stop

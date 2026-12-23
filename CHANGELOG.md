@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- "Open File Explorer" with the desktop in front opens a window, instead of taking the desktop for one (#245, closes #194).
 - "New tab", "next tab", "go back", "minimiza", "ponla a la izquierda" and the like are done at once, without asking the model (#243, closes #134).
 - A small model on your PC now tells your voice from music, instead of the loudness alone: a request over music ends when you stop talking, and music by itself is seldom taken for one (#242, closes #181).
 - What plays goes down while you talk and back up after, so fewer lyrics end up in your request; `[media] lower_while_listening` turns it off (#241, closes #133).

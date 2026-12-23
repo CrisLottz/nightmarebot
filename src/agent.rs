@@ -2212,9 +2212,13 @@ pub(crate) const NEW_WINDOW_WAIT: Duration = Duration::from_secs(7);
 /// (`is_window_of`, and the apps every Windows has by their program). The desktop and the taskbar
 /// are File Explorer's program too, and none of its windows.
 fn shows_app(name: &str, window: &ForegroundWindow) -> bool {
-    let desktop = window.app.eq_ignore_ascii_case("explorer.exe")
-        && matches!(window.title.as_str(), "" | "Program Manager");
-    !desktop && (is_window_of(name, window) || apps::runs_as(name, &window.app))
+    !is_desktop(window) && (is_window_of(name, window) || apps::runs_as(name, &window.app))
+}
+
+/// Whether a window is the desktop or the taskbar.
+fn is_desktop(window: &ForegroundWindow) -> bool {
+    window.app.eq_ignore_ascii_case("explorer.exe")
+        && matches!(window.title.as_str(), "" | "Program Manager")
 }
 
 /// The frontmost window of an app among those `open`.
@@ -2299,10 +2303,10 @@ fn asks_for_a_new_one(request: &str) -> bool {
 
 /// Whether `window` is one of the app the Start menu calls `name`: its title is the name, or ends
 /// with it the way windows put their app last ("Untitled - Notepad"), or its program is named
-/// after it (`CalculatorApp.exe` for Calculator).
+/// after it (`CalculatorApp.exe` for Calculator). The desktop is not a File Explorer window.
 fn is_window_of(name: &str, window: &ForegroundWindow) -> bool {
     let name = apps::plain(name);
-    if name.is_empty() {
+    if name.is_empty() || is_desktop(window) {
         return false;
     }
     let title = apps::plain(&window.title);
@@ -3027,6 +3031,13 @@ mod tests {
 
     #[test]
     fn an_open_app_is_recognized_by_its_window() {
+        // The desktop is `explorer.exe` too, and opening File Explorer from it opens a window.
+        for name in ["File Explorer", "Explorer", "Program Manager"] {
+            let desktop = window("Program Manager", "explorer.exe");
+            assert!(!is_window_of(name, &desktop), "{name}");
+        }
+        let folder = window("Downloads - File Explorer", "explorer.exe");
+        assert!(is_window_of("File Explorer", &folder));
         assert!(is_window_of(
             "Notepad",
             &window("Untitled - Notepad", "Notepad.exe")

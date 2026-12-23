@@ -34,6 +34,7 @@ pub mod media;
 pub mod overlay;
 pub mod preferences;
 pub mod quieter;
+pub mod routines;
 pub mod screen;
 pub mod servers;
 pub mod settings;

@@ -2069,7 +2069,7 @@ fn key_uses<'a>(
 /// has the user's last key and its app comes forward, after the wake word it has nothing and the
 /// app opens behind. So the new window is looked for and brought forward the way a switch does
 /// it, and both ways of asking behave the same.
-fn open_app(
+pub(crate) fn open_app(
     app: &str,
     request: &str,
     from: &ForegroundWindow,

@@ -22,6 +22,7 @@ use anyhow::{Context, Result};
 use log::{info, warn};
 
 use crate::agent::{self, DoneStep, Ending, Gate, NoGate, Task};
+use crate::apps;
 use crate::audio::{self, Recorder, Vad, Voice};
 use crate::brain::{self, Brain, Language, Selected};
 use crate::cancel::unless_cancelled;
@@ -38,6 +39,7 @@ use crate::media;
 use crate::overlay::{Mark, Overlay, Status};
 use crate::preferences;
 use crate::quieter::Quieter;
+use crate::routines::{self, Routine};
 use crate::screen::{self, OffLimits};
 use crate::servers::Servers;
 use crate::speech;
@@ -107,6 +109,7 @@ const AT_ONCE: &[&str] = &[
     AGAIN,
     PRIVACY,
     DICTATION,
+    ROUTINE,
 ];
 /// The place of a request about the last answer or task ("repeat that", "copy that").
 pub const AGAIN: &str = "again";
@@ -114,6 +117,8 @@ pub const AGAIN: &str = "again";
 pub const PRIVACY: &str = "privacy";
 /// The place of a text typed as it was said.
 pub const DICTATION: &str = "dictation";
+/// The place of a request about the routines, or of one that only opened apps.
+pub const ROUTINE: &str = "routine";
 /// Terminals: what has the keyboard in them is no text box for Windows, and takes text.
 const TERMINALS: &[&str] = &[
     "windowsterminal.exe",
@@ -364,6 +369,8 @@ pub struct Assistant {
     task_notes: Vec<String>,
     /// What was last answered or done, for "repeat that".
     last_said: Option<LastSaid>,
+    /// A routine is being done: what it says does not call another one.
+    in_routine: bool,
     /// Says the answers out loud, on a thread of its own.
     speaker: tts::Speaker,
     /// The Claude client, made on the first request to a Claude model.
@@ -462,6 +469,7 @@ impl Assistant {
             conversation: Conversation::default(),
             task_notes: Vec::new(),
             last_said: None,
+            in_routine: false,
             speaker: tts::Speaker::new(),
         }
     }
@@ -942,12 +950,27 @@ impl Assistant {
         if let Some(command) = preferences::command(&text) {
             return self.preference(command, &text, lang, anchor);
         }
+        // "Cuando diga modo trabajo, abre…", "¿qué rutinas tengo?".
+        if let Some(command) = routines::command(&text) {
+            return self.routines(command, &text, lang, anchor);
+        }
         // "Borra los dibujos" (before commands: "borra" is one).
         if intent::wants_clear(&text) {
             return Ok(self.clear(&text, lang));
         }
         let obey = !State::load().obey_off;
         let may_act = obey || mode == Mode::Do || agent::do_prefix(&text).is_some();
+        // "Modo trabajo": what it stands for is done.
+        if may_act && !self.in_routine {
+            let asked = agent::do_prefix(&text);
+            let asked = asked.as_deref().unwrap_or(&text);
+            if let Some(routine) = routines::called(asked, &routines::load()) {
+                self.in_routine = true;
+                let done = self.run_routine(routine, &text, lang, window, flags, phase);
+                self.in_routine = false;
+                return done;
+            }
+        }
         // "¿Qué hora es?", "avísame en 10 minutos", "lock the PC": at once, without the model.
         if let Some(done) = self.clock(&text, lang, anchor, may_act) {
             return Ok(done);
@@ -1123,6 +1146,93 @@ impl Assistant {
             from_memory: false,
             correction: false,
         }
+    }
+
+    /// Keeps a routine, forgets one, or tells them.
+    fn routines(
+        &mut self,
+        command: routines::Command,
+        text: &str,
+        lang: Language,
+        anchor: Option<Rect>,
+    ) -> Result<Outcome> {
+        let say = strings::for_language(lang);
+        let reply = match command {
+            routines::Command::Add(routine) if !routines::is_free(&routine.name) => {
+                say.routine_name_taken.replace("{name}", &routine.name)
+            }
+            routines::Command::Add(routine) => {
+                routines::save(&routine)?;
+                info!("a routine was kept");
+                say.routine_kept.replace("{name}", &routine.name)
+            }
+            routines::Command::Forget(name) => {
+                let done = if routines::forget(&name)? {
+                    say.routine_forgotten
+                } else {
+                    say.no_routine
+                };
+                done.replace("{name}", &name)
+            }
+            routines::Command::List => {
+                let all: Vec<String> = routines::load()
+                    .into_iter()
+                    .map(|r| format!("{}: {}", r.name, r.does))
+                    .collect();
+                if all.is_empty() {
+                    say.no_routines.to_string()
+                } else {
+                    all.join(". ")
+                }
+            }
+        };
+        self.show_and_say(Status::Answer, &reply, &reply, anchor, lang);
+        Ok(Self::answered(text, lang, reply, ROUTINE))
+    }
+
+    /// Does a routine: opens its apps when that is all it is; anything else, as if it had been
+    /// said.
+    fn run_routine(
+        &mut self,
+        routine: &Routine,
+        text: &str,
+        lang: Language,
+        window: ForegroundWindow,
+        flags: &Flags,
+        phase: &dyn Fn(Phase),
+    ) -> Result<Outcome> {
+        info!("a routine is called");
+        // Each one has to be an app here: else the model does all of it.
+        let names = routines::apps_of(&routine.does).filter(|names| {
+            window.vm.is_none()
+                && names
+                    .iter()
+                    .all(|n| apps::is_settings(n) || matches!(apps::find(n), Ok(Some(_))))
+        });
+        let Some(names) = names else {
+            return self.route(routine.does.clone(), lang, window, flags, phase, Mode::Do);
+        };
+        phase(Phase::Doing);
+        let say = strings::for_language(lang);
+        let doing = format!("{}: {}", say.doing, routine.does);
+        self.show(Status::Acting, &doing, Some(window.rect));
+        let (config, journal) = (&self.config, &self.journal);
+        // Nothing of a private app is read here: it is only opened.
+        let blocked = |w: &ForegroundWindow| off_limits(config, journal, say, true, w);
+        let mut front = window;
+        for name in &names {
+            if flags.cancelled() {
+                return Ok(Outcome::Cancelled);
+            }
+            front = agent::open_app(name, &routine.does, &front, flags, &blocked, say)
+                .map_err(|why| anyhow::anyhow!(why))?;
+        }
+        if flags.cancelled() {
+            return Ok(Outcome::Cancelled);
+        }
+        let reply = say.routine_done.replace("{name}", &routine.name);
+        self.show(Status::Answer, &reply, Some(front.rect));
+        Ok(Self::answered(text, lang, reply, ROUTINE))
     }
 
     /// Types what was said where the keyboard is, or what is said next when `first` is empty. Never

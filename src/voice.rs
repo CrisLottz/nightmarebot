@@ -98,11 +98,31 @@ pub const WINDOW: &str = "window";
 /// The same for the time, a timer or locking the PC.
 pub const CLOCK: &str = "clock";
 /// Places of what is done at once: neither kept in the conversation nor in the journal.
-const AT_ONCE: &[&str] = &[PREFERENCES, CLEARED, MEDIA, WINDOW, CLOCK, AGAIN, PRIVACY];
+const AT_ONCE: &[&str] = &[
+    PREFERENCES,
+    CLEARED,
+    MEDIA,
+    WINDOW,
+    CLOCK,
+    AGAIN,
+    PRIVACY,
+    DICTATION,
+];
 /// The place of a request about the last answer or task ("repeat that", "copy that").
 pub const AGAIN: &str = "again";
 /// The place of a request that keeps a window away from Wayfinder.
 pub const PRIVACY: &str = "privacy";
+/// The place of a text typed as it was said.
+pub const DICTATION: &str = "dictation";
+/// Terminals: what has the keyboard in them is no text box for Windows, and takes text.
+const TERMINALS: &[&str] = &[
+    "windowsterminal.exe",
+    "conhost.exe",
+    "openconsole.exe",
+    "cmd.exe",
+    "powershell.exe",
+    "pwsh.exe",
+];
 /// How long the last answer can be asked for again.
 const LAST_SAID_KEPT: Duration = Duration::from_secs(10 * 60);
 /// The most steps of a task told back: its last ones.
@@ -946,6 +966,10 @@ impl Assistant {
         if self.blocked(&window) {
             return Ok(Outcome::Blocked);
         }
+        // "Dicta: nos vemos a las 5": typed as it was said, without the model.
+        if may_act && let Some(first) = intent::dictation(&text) {
+            return self.dictate(first, &text, lang, &window, flags, phase);
+        }
         // "Esta ventana es privada", "never read this window".
         if let Some(keep) = intent::keeps_away(&text) {
             return self.keep_away(keep, &text, lang, &window);
@@ -1099,6 +1123,57 @@ impl Assistant {
             from_memory: false,
             correction: false,
         }
+    }
+
+    /// Types what was said where the keyboard is, or what is said next when `first` is empty. Never
+    /// Enter, which could send it, and never into a password field.
+    fn dictate(
+        &mut self,
+        first: String,
+        request: &str,
+        lang: Language,
+        window: &ForegroundWindow,
+        flags: &Flags,
+        phase: &dyn Fn(Phase),
+    ) -> Result<Outcome> {
+        let say = strings::for_language(lang);
+        let anchor = Some(window.rect);
+        // Inside a VM its agent looks at the field itself.
+        let terminal = TERMINALS.contains(&window.app.to_lowercase().as_str());
+        if window.vm.is_none() && !terminal && !uia::focus_takes_text() {
+            self.show_and_say(Status::Error, say.no_field, say.no_field, anchor, lang);
+            return Ok(Self::answered(
+                request,
+                lang,
+                say.no_field.into(),
+                DICTATION,
+            ));
+        }
+        let mut text = first;
+        if text.is_empty() {
+            let whisper = self.servers.whisper.base_url();
+            phase(Phase::Listening);
+            let opened = self.turn_to_answer(flags, anchor, say.dictate_now);
+            let heard = self.interjection(flags, &whisper, opened);
+            phase(Phase::Thinking);
+            if flags.cancelled() {
+                return Ok(Outcome::Cancelled);
+            }
+            let Some(heard) = heard else {
+                return Ok(Outcome::NothingHeard);
+            };
+            text = heard;
+        }
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        screen::keys(window, &text)?;
+        info!("dictated: {}", logged::length(&text));
+        self.show(Status::Answer, say.dictated, anchor);
+        Ok(Self::answered(
+            request,
+            lang,
+            say.dictated.into(),
+            DICTATION,
+        ))
     }
 
     /// Adds the window in front to the settings' private windows, or to those never read.
@@ -1803,7 +1878,7 @@ impl Assistant {
                     self.show(Status::Listening, say.say_yes_or_no, anchor);
                     None
                 } else {
-                    self.turn_to_answer(flags, anchor, say)
+                    self.turn_to_answer(flags, anchor, say.say_yes_or_no)
                 };
                 if let Some(answer) = self.interjection(flags, url, opened) {
                     // The name said before the answer ("Wayfinder, sí") asked to talk: this was it.
@@ -2463,12 +2538,7 @@ impl Assistant {
     /// The moment the user may answer: a short tone, and the caption says so. The microphone is
     /// open before the tone, so a quick answer is not lost: the listener's, which keeps the sound
     /// from here on, or, when it has none (the wake word is off), one opened here.
-    fn turn_to_answer(
-        &self,
-        flags: &Flags,
-        anchor: Option<Rect>,
-        say: &strings::Strings,
-    ) -> Option<Opened> {
+    fn turn_to_answer(&self, flags: &Flags, anchor: Option<Rect>, caption: &str) -> Option<Opened> {
         let listener = self.wake.as_ref().filter(|w| w.listening());
         let mut opened = None;
         if let Some(wake) = listener {
@@ -2482,7 +2552,7 @@ impl Assistant {
                 Err(e) => warn!("could not open the microphone for the answer: {e:#}"),
             }
         }
-        self.show(Status::Listening, say.say_yes_or_no, anchor);
+        self.show(Status::Listening, caption, anchor);
         if let Some(wake) = listener {
             wake.wait_for_tap(TAP_OPENS);
         }

@@ -309,6 +309,8 @@ pub struct Vad {
     started_at: Option<usize>,
     seen: usize,
     end_frames: u32,
+    /// The request is over: it stays so, whatever comes after.
+    done: bool,
 }
 
 impl Vad {
@@ -324,6 +326,7 @@ impl Vad {
             started_at: None,
             seen: 0,
             end_frames: (end_silence.as_secs_f32() * 50.0).round().max(1.0) as u32,
+            done: false,
         }
     }
 
@@ -346,9 +349,10 @@ impl Vad {
         self
     }
 
+    /// Takes the sound that came since the last call. Once `Done` it says so for good, and still
+    /// follows the room: the wake word's listener keeps one only to know its noise level.
     pub fn feed(&mut self, samples: &[f32]) -> Voice {
         self.pending.extend_from_slice(samples);
-        let mut state = self.state();
         while self.pending.len() >= self.frame {
             let frame: Vec<f32> = self.pending.drain(..self.frame).collect();
             let db = level_db(&frame);
@@ -374,18 +378,15 @@ impl Vad {
                 }
             }
             self.seen += self.frame;
-            state = self.state();
-            if state == Voice::Done {
-                break;
-            }
+            self.done |= self.started_at.is_some() && self.silence_run >= self.end_frames;
         }
-        state
+        self.state()
     }
 
     fn state(&self) -> Voice {
         match self.started_at {
             None => Voice::Waiting,
-            Some(_) if self.silence_run >= self.end_frames => Voice::Done,
+            Some(_) if self.done => Voice::Done,
             Some(_) => Voice::Speaking,
         }
     }
@@ -710,6 +711,22 @@ mod tests {
         assert_eq!(last, Voice::Done);
         let start = vad.speech_start().unwrap() as f32 / rate as f32;
         assert!((0.45..0.55).contains(&start), "speech started at {start} s");
+    }
+
+    #[test]
+    fn the_room_is_followed_long_after_a_request_without_piling_up() {
+        let rate = 16_000;
+        let mut vad = Vad::new(rate, Duration::from_secs(1));
+        vad.feed(&noise(rate, 0.5, 0.001));
+        vad.feed(&tone(300.0, rate, 0.5, 0.3));
+        assert_eq!(vad.feed(&noise(rate, 1.2, 0.001)), Voice::Done);
+        let before = vad.floor_db().unwrap();
+        // A minute of a slightly louder room, as the listener hears it: a piece every 40 ms or so.
+        for piece in noise(rate, 60.0, 0.0025).chunks(700) {
+            assert_eq!(vad.feed(piece), Voice::Done);
+            assert!(vad.pending.len() < vad.frame, "{} left", vad.pending.len());
+        }
+        assert!(vad.floor_db().unwrap() > before + 5.0);
     }
 
     #[test]

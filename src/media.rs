@@ -654,6 +654,39 @@ fn asks_for_a_summary(text: &str, words: &[&str]) -> bool {
             .any(|w| SPANISH.contains(&w))
 }
 
+/// Words in the title of a window where "tema" is how things look: settings of any app.
+const LOOKS: &[&str] = &[
+    "settings",
+    "configuracion",
+    "ajustes",
+    "preferences",
+    "preferencias",
+    "options",
+    "opciones",
+    "personalization",
+    "personalizacion",
+    "appearance",
+    "apariencia",
+    "theme",
+    "themes",
+    "temas",
+];
+
+/// Whether "cambia el tema" is said of the colours and not of the song: `request` could be about
+/// something else, "tema" is all it names, and a settings window is in front (its title and its
+/// app's process).
+pub fn means_the_theme(text: &str, request: &Request, title: &str, app: &str) -> bool {
+    let plain = apps::plain(text);
+    let of_looks = |title: &str| {
+        apps::plain(title)
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| LOOKS.contains(&w))
+    };
+    request.bare
+        && plain.split_whitespace().any(|w| w == "tema")
+        && (app.eq_ignore_ascii_case("SystemSettings.exe") || of_looks(title))
+}
+
 /// The number in the words and where it is: digits, or a number in words.
 fn number(words: &[&str]) -> Option<(u32, usize)> {
     words.iter().enumerate().find_map(|(i, w)| {
@@ -874,8 +907,9 @@ pub fn run(request: &Request, default_app: &str, say: &Strings) -> Result<Option
         .context("reading Windows' media sessions")?;
     let Some(session) = pick(&manager, request.player)? else {
         return match (request.action, request.player) {
-            (Action::Play, player) => open_and_play(&manager, player, default_app, say),
+            // "Play" alone, with no player there to play: it may be a button in front.
             (_, _) if request.bare => Ok(None),
+            (Action::Play, player) => open_and_play(&manager, player, default_app, say),
             (_, Some(player)) => Ok(shown(say.media_not_open.replace("{app}", &player.name))),
             (_, None) => Ok(shown(say.media_nothing)),
         };
@@ -1521,6 +1555,28 @@ mod tests {
 
     fn find(text: &str, front: &str) -> Option<(String, String, bool)> {
         search(text, "Spotify", front).map(|s| (s.query, s.player.name.clone(), s.shuffle))
+    }
+
+    #[test]
+    fn the_theme_is_not_the_song_in_a_settings_window() {
+        let theme = |text: &str, title: &str, app: &str| {
+            means_the_theme(text, &parse(text).unwrap(), title, app)
+        };
+        assert!(theme(
+            "cambia el tema",
+            "Configuración",
+            "SystemSettings.exe"
+        ));
+        assert!(theme("Cambia el tema.", "Settings - Notes", "notes.exe"));
+        assert!(!theme("cambia el tema", "Weather - Browser", "chrome.exe"));
+        // Plainly about the music, whatever is in front.
+        for text in [
+            "cambia la canción",
+            "pausa el tema",
+            "cambia el tema en Spotify",
+        ] {
+            assert!(!theme(text, "Settings", "SystemSettings.exe"), "{text}");
+        }
     }
 
     #[test]

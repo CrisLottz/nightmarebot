@@ -32,6 +32,7 @@ pub mod logged;
 pub mod media;
 pub mod overlay;
 pub mod preferences;
+pub mod quieter;
 pub mod screen;
 pub mod servers;
 pub mod settings;

@@ -73,12 +73,15 @@ pub struct MediaConfig {
     /// The player "play music" opens when nothing is there to play: a name Wayfinder knows
     /// (Spotify, YouTube Music, Apple Music…) or a Start menu app.
     pub default_app: String,
+    /// Turn down what plays while the user talks, and back up after.
+    pub lower_while_listening: bool,
 }
 
 impl Default for MediaConfig {
     fn default() -> Self {
         Self {
             default_app: "Spotify".into(),
+            lower_while_listening: true,
         }
     }
 }

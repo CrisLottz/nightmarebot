@@ -119,6 +119,8 @@ enabled = false
 # Windows' media controls. "Play music" opens this player when nothing is there to play.
 [media]
 default_app = "Spotify"
+# Turn down what plays while you talk, and back up after.
+lower_while_listening = true
 
 # Saying the answers out loud. The icon's menu turns it off and on.
 # engine = "windows": the voices installed in Windows (Settings → Time & language → Speech): nothing

@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use log::{info, warn};
+use ureq::config::ConfigBuilder;
+use ureq::typestate::AgentScope;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, NO_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, TCP_TABLE_OWNER_PID_LISTENER,
@@ -324,8 +326,15 @@ impl Drop for Server {
     }
 }
 
+/// How requests to a server on this PC start: never through a proxy. ureq takes one from
+/// `HTTP_PROXY` and its like for every address, this PC's own too: a remote proxy cannot reach
+/// it, and one here would see the screenshots and the audio.
+pub(crate) fn local_agent() -> ConfigBuilder<AgentScope> {
+    ureq::Agent::config_builder().proxy(None)
+}
+
 fn healthy(base: &str, path: &str) -> bool {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let agent: ureq::Agent = local_agent()
         .timeout_global(Some(Duration::from_millis(800)))
         .http_status_as_error(false)
         .build()
@@ -556,6 +565,84 @@ mod tests {
             .stdout(Stdio::null())
             .spawn()
             .unwrap()
+    }
+
+    #[test]
+    fn servers_on_this_pc_are_not_asked_through_a_proxy() {
+        // ureq reads the proxy from the environment: this test's program runs again with one set
+        // where nothing listens, for the test below alone.
+        let nowhere = "http://127.0.0.1:1";
+        let run = Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact"])
+            .arg("servers::tests::asks_each_server_with_a_proxy_set")
+            .env("ALL_PROXY", nowhere)
+            .env("HTTP_PROXY", nowhere)
+            .env("HTTPS_PROXY", nowhere)
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&run.stdout);
+        assert!(run.status.success(), "{said}");
+        assert!(said.contains("1 passed"), "{said}");
+    }
+
+    #[test]
+    #[ignore = "run by the test above, with a proxy set"]
+    fn asks_each_server_with_a_proxy_set() {
+        let reply = r#"{"reply":"ok"}"#;
+        let url = crate::stub::serve(move |asked, out| {
+            let body = if asked.head.starts_with("post /v1/chat/completions") {
+                serde_json::json!({ "choices": [{ "message": { "content": reply } }] }).to_string()
+            } else if asked.head.starts_with("post /inference") {
+                r#"{"text":"hello there","language":"english"}"#.to_string()
+            } else {
+                "{}".to_string()
+            };
+            crate::stub::json(out, 200, &body);
+        });
+        assert!(ureq::get(&url).call().is_err(), "the proxy is not set");
+        assert!(healthy(&url, "/health"));
+        let english = crate::brain::Language::English;
+        let heard = crate::speech::transcribe(&url, b"", &[], english).unwrap();
+        assert_eq!(heard.text, "hello there");
+        assert!(crate::tts::kokoro_wav(&url, "hello", english, "", 1.0).is_ok());
+        let window = crate::uia::ForegroundWindow {
+            hwnd: 1,
+            title: "Notes".into(),
+            process: "notes.exe".into(),
+            app: "notes.exe".into(),
+            rect: crate::uia::Rect {
+                left: 0,
+                top: 0,
+                right: 1,
+                bottom: 1,
+            },
+            vm: None,
+        };
+        let snapshot = crate::uia::UiSnapshot {
+            values: Vec::new(),
+            unread: Vec::new(),
+            window,
+            total: 0,
+            took_ms: 0,
+            elements: Vec::new(),
+        };
+        let words = crate::brain::Brain::new(url.clone(), "Wayfinder")
+            .answer_in_words("Read it", english, &snapshot, None, &[])
+            .unwrap();
+        assert_eq!(words.reply, "ok");
+        let endpoint = ModelChoice {
+            name: "Here".into(),
+            base_url: format!("{url}/v1"),
+            api_model: "m".into(),
+            ..ModelChoice::default()
+        };
+        let answer = crate::endpoint::Endpoint::new(&endpoint, 5.0)
+            .unwrap()
+            .ask("s", &[], "{}", 100)
+            .unwrap();
+        assert_eq!(answer, reply);
     }
 
     #[test]

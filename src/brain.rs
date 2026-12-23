@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 
 use crate::claude::Claude;
 use crate::endpoint::{self, Endpoint};
+use crate::servers;
 use crate::uia::UiSnapshot;
 
 const SYSTEM: &str = "You are {name}, a desktop assistant that shows the user where things \
@@ -304,7 +305,7 @@ struct PointReply {
 impl Brain {
     /// `name` is what the assistant is called (the `name` setting), so it can introduce itself.
     pub fn new(base_url: String, name: &str) -> Self {
-        let agent = ureq::Agent::new_with_defaults();
+        let agent = servers::local_agent().build().into();
         Self::with(Backend::Local { base_url, agent }, name)
     }
 

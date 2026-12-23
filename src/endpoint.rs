@@ -29,6 +29,7 @@ use serde_json::{Value, json};
 
 use crate::claude::{self, Aside, Ledger, Prices};
 use crate::config::ModelChoice;
+use crate::servers::local_agent;
 
 /// What an endpoint refused once, so it is not sent again.
 #[derive(Debug, Default, Clone, Copy)]
@@ -71,7 +72,12 @@ impl Endpoint {
                 choice.name
             );
         }
-        let agent = ureq::Agent::config_builder()
+        let agent = if is_loopback(&base_url) {
+            local_agent()
+        } else {
+            ureq::Agent::config_builder()
+        };
+        let agent = agent
             .timeout_connect(Some(Duration::from_secs(10)))
             .http_status_as_error(false)
             .build()

@@ -397,9 +397,10 @@ pub fn kokoro_wav(
     voice: &str,
     speed: f32,
 ) -> Result<Vec<u8>> {
+    let agent: ureq::Agent = crate::servers::local_agent().build().into();
     let since = Instant::now();
     loop {
-        match ureq::get(&format!("{base_url}/health")).call() {
+        match agent.get(format!("{base_url}/health")).call() {
             Ok(_) => break,
             Err(_) if since.elapsed() < KOKORO_LOAD => {
                 std::thread::sleep(Duration::from_millis(200))
@@ -421,7 +422,8 @@ pub fn kokoro_wav(
         },
         "speed": speed.clamp(0.5, 2.0),
     });
-    let mut reply = ureq::post(&format!("{base_url}/speak"))
+    let mut reply = agent
+        .post(format!("{base_url}/speak"))
         .send_json(&body)
         .context("the Kokoro voice")?;
     let mp3 = reply

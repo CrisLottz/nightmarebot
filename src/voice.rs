@@ -1959,6 +1959,15 @@ impl Assistant {
         }
     }
 
+    /// The Kokoro voice's server, when it runs.
+    fn kokoro(&self) -> Option<tts::Kokoro> {
+        let server = self.servers.kokoro.as_ref()?;
+        Some(tts::Kokoro {
+            url: server.base_url(),
+            running: server.running()?,
+        })
+    }
+
     /// Says a reply out loud, when answers are spoken.
     fn say(&self, text: &str, lang: Language) {
         self.say_with(text, lang, None);
@@ -1969,20 +1978,15 @@ impl Assistant {
         if !self.speaks() {
             return;
         }
-        let kokoro = self
-            .servers
-            .kokoro
-            .as_ref()
-            .map(|k| k.base_url())
-            .unwrap_or_default();
         let (settings, voice) = self.voice(lang);
         self.speaker
-            .say(text, lang, &settings, voice, kokoro, on_start);
+            .say(text, lang, &settings, voice, self.kokoro(), on_start);
     }
 
     /// Shows `shown` and says `spoken` as one thing: the caption appears the moment the voice
-    /// begins (or after `CAPTION_WAIT`, when the voice is that late or fails). Without a voice
-    /// it appears at once.
+    /// begins (or after `CAPTION_WAIT`, when the voice is that late). Without a voice, or when none
+    /// can say it, it appears at once; that another voice than the one picked speaks is added to it
+    /// one time.
     fn show_and_say(
         &self,
         status: Status,
@@ -1998,8 +2002,17 @@ impl Assistant {
             return;
         };
         let shown = shown.to_string();
-        let on_start =
-            tts::OnStart::new(move || remote.status(status, &shown, anchor), CAPTION_WAIT);
+        let say = strings::for_language(lang);
+        let caption = move |news: Option<tts::Fallback>| {
+            let news = match news {
+                None => return remote.status(status, &shown, anchor),
+                Some(tts::Fallback::Local) => say.voice_local,
+                Some(tts::Fallback::Windows) => say.voice_windows,
+                Some(tts::Fallback::Silent) => say.voice_none,
+            };
+            remote.status(status, &format!("{shown} ({news})"), anchor);
+        };
+        let on_start = tts::OnStart::new(caption, CAPTION_WAIT);
         self.say_with(spoken, lang, Some(on_start));
     }
 
@@ -2008,11 +2021,9 @@ impl Assistant {
         if !self.speaks() {
             return;
         }
-        let Some(kokoro) = self.servers.kokoro.as_ref().map(|k| k.base_url()) else {
-            return;
-        };
         let (settings, voice) = self.voice(lang);
-        self.speaker.prepare(text, lang, &settings, voice, kokoro);
+        self.speaker
+            .prepare(text, lang, &settings, voice, self.kokoro());
     }
 
     /// The moment the user may answer: a short tone, and the caption says so. The listener keeps

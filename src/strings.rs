@@ -141,6 +141,10 @@ pub struct Strings {
     pub media_nothing: &'static str,
     pub media_not_open: &'static str,
     pub media_opening: &'static str,
+    /// Added once to an answer that another voice than the one picked said, or none.
+    pub voice_local: &'static str,
+    pub voice_windows: &'static str,
+    pub voice_none: &'static str,
     pub date: fn(&Stamp) -> String,
     pub seconds: fn(f64) -> String,
 }
@@ -260,6 +264,9 @@ pub static EN: Strings = Strings {
     media_nothing: "Nothing is playing",
     media_not_open: "{app} is not open",
     media_opening: "Opening {app}…",
+    voice_local: "The online voice does not answer, so a voice on this PC speaks.",
+    voice_windows: "The voice you picked does not work on this PC, so Windows' voice speaks.",
+    voice_none: "No voice on this PC can say this, so it is only shown.",
     date: |d| d.date(),
     seconds: |s| format!("{s:.1} s"),
 };
@@ -379,6 +386,9 @@ pub static ES: Strings = Strings {
     media_nothing: "No está sonando nada",
     media_not_open: "{app} no está abierto",
     media_opening: "Abriendo {app}…",
+    voice_local: "La voz en línea no responde, así que habla una voz de esta PC.",
+    voice_windows: "La voz elegida no funciona en esta PC, así que habla la de Windows.",
+    voice_none: "Ninguna voz de esta PC puede decir esto, así que solo se muestra.",
     date: |d| format!("{:02}/{:02}/{:04}", d.day, d.month, d.year),
     seconds: |s| format!("{s:.1} s").replace('.', ","),
 };

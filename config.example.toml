@@ -125,7 +125,8 @@ default_app = "Spotify"
 # engine = "kokoro": Kokoro-82M, a small neural voice that sounds far more natural, in English and
 #   Spanish. It needs a Python with kokoro-onnx (pip install kokoro-onnx) and the folder with
 #   kokoro-v1.0.onnx and voices-v1.0.bin. It runs on the CPU and says the reply a sentence at a
-#   time: the first sentence takes about 1.5 s to make with `threads = 2`, 1.2 s with 4.
+#   time: the first sentence takes about 1.5 s to make with `threads = 2`, 1.2 s with 4. When it is
+#   not set up on this PC, Windows' voice speaks instead.
 # english / spanish: part of a Windows voice's name ("Zira"), or a Kokoro voice ("af_heart",
 #   "am_michael", "ef_dora", "em_alex"). Empty: the first Windows voice for the language, or
 #   af_heart / ef_dora.

@@ -602,7 +602,11 @@ fn cmd_say(config: &Config, text: &str, out: Option<&std::path::Path>) -> Result
         server.ensure_running()?;
         info!("Kokoro loaded in {} ms", started.elapsed().as_millis());
         let made = Instant::now();
-        let wav = tts::kokoro_wav(&server.base_url(), &text, lang, voice, c.speed)?;
+        let kokoro = tts::Kokoro {
+            url: server.base_url(),
+            running: server.running().context("the Kokoro server ended")?,
+        };
+        let wav = tts::kokoro_wav(&kokoro, &text, lang, voice, c.speed)?;
         info!("said in {} ms", made.elapsed().as_millis());
         wav
     } else {

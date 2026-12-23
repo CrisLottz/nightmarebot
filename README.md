@@ -437,7 +437,9 @@ With `[voice] speak = true` it also says the answer, in the language picked in t
 
 Kokoro runs in a small local server (`tts/kokoro_server.py`, built into Wayfinder and written next to its data) that starts and stops with the model servers, listens on 127.0.0.1 only, runs at low priority and never logs what it says. It runs on the CPU: Kokoro's model does not run on DirectML today (it stops at one of its layers), and if that Python has `onnxruntime-directml` the server finds out while loading and uses the CPU. The voice goes a sentence at a time: the first is made, and the next is made while it plays.
 
-**Caption and voice together.** A reply that is said is shown the moment its voice begins, so the words on screen and the voice come as one thing, like subtitles; the caption waits at most 6 s for a voice that is that slow or fails. Captions that are not said (what it heard, each step) show at once, and with spoken answers off every caption does. `threads = 4` in `[voice]` makes each sentence about a quarter faster, for more CPU while it speaks.
+**When the voice picked does not work.** Another one takes its place, and the caption says so one time. An online voice that does not answer (the PC is offline) gives way to the local Kokoro voice, and Kokoro, when it is not set up on this PC, to Windows' own. A voice that failed is tried again after 5 minutes. With no voice for the language, the caption is shown at once.
+
+**Caption and voice together.** A reply that is said is shown the moment its voice begins, so the words on screen and the voice come as one thing, like subtitles; the caption waits at most 6 s for a voice that is that slow. Captions that are not said (what it heard, each step) show at once, and with spoken answers off every caption does. `threads = 4` in `[voice]` makes each sentence about a quarter faster, for more CPU while it speaks.
 
 ```powershell
 .\target\release\wayfinder-cli.exe voices                         # the voices Windows has

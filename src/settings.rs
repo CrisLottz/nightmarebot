@@ -511,7 +511,8 @@ pub fn defaults(config: &Value, state: &Value) -> Result<Value> {
 
 /// Keeps in `config` what belongs to this PC, keeps windows private or guards the user's money:
 /// the programs and models and their paths, the names' models, the blocked and private windows,
-/// where the session log goes and what the paid models may cost.
+/// where the session log goes, what the paid models may cost and whether GitHub is asked for new
+/// versions.
 fn keep_own(config: &mut Config, current: &Config) {
     config.llama.server = current.llama.server.clone();
     config.llama.model = current.llama.model.clone();
@@ -528,6 +529,7 @@ fn keep_own(config: &mut Config, current: &Config) {
     config.journal.file = current.journal.file.clone();
     config.journal.header = current.journal.header.clone();
     config.claude = current.claude.clone();
+    config.check_updates = current.check_updates;
 }
 
 /// A template's settings and menu choices for the window, over what it shows now: what `keep_own`

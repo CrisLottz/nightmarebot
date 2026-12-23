@@ -60,7 +60,7 @@ use crate::overlay::{self, Overlay, Remote};
 use crate::strings::{self, Strings};
 use crate::uia::{self, ForegroundWindow, Rect};
 use crate::voice::{Assistant, CLICK_WINDOW, Flags, Mode, Phase};
-use crate::{act, autostart, guest, icon, logged, tts, wake};
+use crate::{act, autostart, guest, icon, logged, tts, updates, wake};
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_PHASE: u32 = WM_APP + 2;
@@ -123,6 +123,7 @@ const ID_THINK: usize = 13;
 const ID_FINISH: usize = 14;
 const ID_WAKE_MEDIA: usize = 15;
 const ID_WAKE_OCCUPIED: usize = 16;
+const ID_UPDATE: usize = 17;
 /// "Language you speak": detect it, Spanish, English.
 const ID_SPEECH: usize = 20;
 const SPEECH_CHOICES: [&str; 2] = ["es", "en"];
@@ -369,6 +370,10 @@ pub fn run(config_path: PathBuf) -> Result<()> {
     std::thread::Builder::new()
         .name("timers".into())
         .spawn(move || crate::timers::watch(ringer, &path))?;
+    let path = config_path.clone();
+    std::thread::Builder::new()
+        .name("updates".into())
+        .spawn(move || updates::watch(&path, &|version| tell_of_the_update(version, &path)))?;
 
     let icons = [
         icon::make(icon::IDLE)?,
@@ -1502,6 +1507,12 @@ fn show_menu(hwnd: HWND) {
             Default::default()
         };
         item(menu, MF_STRING | check, ID_AUTOSTART, ui.autostart);
+        if config.check_updates
+            && let Some(new) = updates::newer()
+        {
+            let text = ui.update.replace("{version}", &new.version);
+            item(menu, MF_STRING, ID_UPDATE, &text);
+        }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         item(menu, MF_STRING, ID_QUIT, ui.quit);
 
@@ -1595,6 +1606,11 @@ fn show_menu(hwnd: HWND) {
             .save()
             {
                 warn!("could not save the menu's state: {e:#}");
+            }
+        }
+        ID_UPDATE => {
+            if let Some(new) = updates::newer() {
+                install_update(new, &config);
             }
         }
         ID_WAKE_OCCUPIED => {
@@ -1805,6 +1821,26 @@ fn on_settings_saved(caption: bool) {
             remote.caption(look, ui.caption_sample);
         }
     }
+}
+
+/// Downloads and installs the version picked in the menu, on a thread of its own.
+fn install_update(new: updates::Release, config: &Config) {
+    let ui = strings::interface(&config.ui_language);
+    let name = config.name.clone();
+    std::thread::spawn(move || {
+        let text = ui.update_downloading.replace("{version}", &new.version);
+        balloon(&name, &text);
+        if let Err(e) = updates::install(&new) {
+            balloon(&name, &ui.update_failed.replace("{why}", &format!("{e:#}")));
+        }
+    });
+}
+
+/// Tells the user, once, that a version is out.
+fn tell_of_the_update(version: &str, config_path: &Path) {
+    let config = Config::load(config_path).unwrap_or_default();
+    let ui = strings::interface(&config.ui_language);
+    balloon(&config.name, &ui.update_out.replace("{version}", version));
 }
 
 fn tooltip(config: &Config) -> String {

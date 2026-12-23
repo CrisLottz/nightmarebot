@@ -122,6 +122,8 @@ Call it by name ("Wayfinder…", or any name you give it) or with a hotkey. By d
 Get Wayfinder itself, either way:
 
 - **Download it.** From 0.8.0 on, each version is on the [Releases](https://github.com/CrisLottz/wayfinder/releases) page as a zip with the three programs and `Install.cmd`. Unblock the zip (right-click → Properties → **Unblock**), unzip it, and run `Install.cmd`, which does the `--install` below. The programs are not signed, so Windows may say "Windows protected your PC": choose **More info**, then **Run anyway**. The release page gives the zip's SHA-256.
+
+  **New versions.** Turn on **Say when there is a new version** in the settings (`check_updates`; off by default, since it is a request to the internet) and Wayfinder asks GitHub once a day for its latest release, sending nothing about you or your PC. A newer one is told once and offered in the icon's menu. Only if you pick it there is it downloaded, checked against the size and SHA-256 GitHub gives, and installed in place of the one you have; your settings stay.
 - **Build it**, with Rust and the Visual Studio Build Tools (the Windows SDK's `rc.exe` puts the icon into the programs):
 
   ```powershell
@@ -340,7 +342,7 @@ Tabs and pages work in the browsers, File Explorer and Windows Terminal, whose s
 
 - **Save** writes only the values you changed in the window into `config.toml`, in place: its comments, its order, its line endings and the lines left alone stay as they were, and so does anything changed elsewhere while the window was open (a model picked in the menu, a preference added by voice, a line edited by hand). What would be written must read back as what was set, or nothing is written. The menu's choices go to `state.json` and the preferences to `preferences.md`. A new hotkey, name, microphone, VM setting or menu language starts Wayfinder again; anything else applies from the next request.
 - **Templates** keep the settings and the menu's choices, as the window shows them, under a name (in `%APPDATA%\wayfinder\templates`). Loading one only fills the window: nothing is written until Save. It leaves alone what **Restore defaults** does and how the servers run (ports, context, arguments), and never picks a paid model or an online voice.
-- **Restore defaults** fills the window with the settings as they come, except what belongs to this PC or keeps you private: the programs, the models and their paths, the names it answers to, the blocked and private windows, the session log, the spending limit and the chosen model. Nothing is written until Save.
+- **Restore defaults** fills the window with the settings as they come, except what belongs to this PC or keeps you private: the programs, the models and their paths, the names it answers to, the blocked and private windows, the session log, the spending limit, the check for new versions and the chosen model. Nothing is written until Save.
 - **The Anthropic API key** is never shown or written here. The window says whether one is stored, and `wayfinder-cli cloud key` stores it.
 - **Open config.toml**, at the bottom, opens the file itself, for anything the window does not show.
 

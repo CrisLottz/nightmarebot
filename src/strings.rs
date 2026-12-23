@@ -98,6 +98,11 @@ pub struct Strings {
     pub caption_sample: &'static str,
     pub obey: &'static str,
     /// The menu item that keeps listening for the name while media plays.
+    /// The menu item that installs a new version, and what is told about one.
+    pub update: &'static str,
+    pub update_out: &'static str,
+    pub update_downloading: &'static str,
+    pub update_failed: &'static str,
     pub wake_during_media: &'static str,
     /// The menu item that keeps listening for the name in a call or a full-screen game.
     pub wake_when_occupied: &'static str,
@@ -266,6 +271,10 @@ pub static EN: Strings = Strings {
     caption_sizes: ["Small", "Medium", "Large", "Extra large"],
     caption_sample: "Captions will look like this. Ask me anything about this window.",
     obey: "Do what I ask (instead of showing me how)",
+    update: "Install version {version}",
+    update_out: "Version {version} is out. To install it, open this icon's menu.",
+    update_downloading: "Downloading version {version}. Wayfinder closes and opens again when it is ready.",
+    update_failed: "The new version was not installed: {why}",
     wake_during_media: "Listen for my name while music plays",
     wake_when_occupied: "Listen for my name in calls and full-screen games",
     let_go_microphone: "Not listening for its name: {app} uses the microphone",
@@ -444,6 +453,10 @@ pub static ES: Strings = Strings {
     caption_sizes: ["Pequeño", "Mediano", "Grande", "Muy grande"],
     caption_sample: "Así se verá el texto en pantalla. Pregúntame lo que quieras de esta ventana.",
     obey: "Hacer lo que pido (en vez de enseñarme cómo)",
+    update: "Instalar la versión {version}",
+    update_out: "Salió la versión {version}. Para instalarla, abre el menú de este icono.",
+    update_downloading: "Descargando la versión {version}. Wayfinder se cierra y se vuelve a abrir cuando esté lista.",
+    update_failed: "No se instaló la versión nueva: {why}",
     wake_during_media: "Escuchar mi nombre mientras suena música",
     wake_when_occupied: "Escuchar mi nombre en llamadas y juegos a pantalla completa",
     let_go_microphone: "Ahora no escucha su nombre: {app} usa el micrófono",

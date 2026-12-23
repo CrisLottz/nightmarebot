@@ -22,6 +22,8 @@ pub struct Config {
     /// Minutes without a request before both model servers are stopped to free VRAM and RAM.
     /// 0 keeps them loaded.
     pub idle_unload_minutes: u64,
+    /// Ask GitHub once a day whether there is a new version, and offer it in the menu.
+    pub check_updates: bool,
     /// Longest side, in pixels, of the screenshot sent to the model. Fewer pixels, faster answers.
     pub screenshot_max_side: u32,
     /// Seconds the ring stays around what Wayfinder points at.
@@ -329,6 +331,7 @@ impl Default for Config {
             whisper: WhisperConfig::default(),
             name: "Wayfinder".into(),
             idle_unload_minutes: 30,
+            check_updates: false,
             screenshot_max_side: 1280,
             point_seconds: 10.0,
             accent: String::new(),

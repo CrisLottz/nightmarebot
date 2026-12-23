@@ -253,6 +253,9 @@ enum Room {
     /// (`WORDS_TEXT_CHARS`) fits, as far as the local model's context allows.
     Words,
     Think,
+    /// A step again, when it was cut off: it types a long text.
+    LongStep,
+    LongThink,
 }
 
 impl Room {
@@ -263,6 +266,8 @@ impl Room {
             Room::Tour => 600,
             Room::Words => 4000,
             Room::Think => 2048,
+            Room::LongStep => 4000,
+            Room::LongThink => 6000,
         }
     }
 }
@@ -503,14 +508,8 @@ impl Brain {
         let schema = format!(
             r#"{{"type":"object","properties":{{"reply":{{"type":"string"}},"action":{{"enum":["click","type","add","keys","press","scroll","drag","open","switch","done","stop"]}},"name":{{"anyOf":[{{"enum":{names}}},{{"type":"null"}}]}},"text":{{"type":"string"}},"then":{{"type":"array","maxItems":{then_most},"items":{{"type":"object","properties":{{"action":{{"enum":{then_actions}}},"name":{{"anyOf":[{{"enum":{names}}},{{"type":"null"}}]}},"text":{{"type":"string"}}}},"required":["action","name","text"]}}}}}},"required":["reply","action","name","text","then"]}}"#
         );
-        let content = self.chat_raw(
-            &self.do_system,
-            vec![json!({ "type": "text", "text": prompt })],
-            &schema,
-            if think { Room::Think } else { Room::Steps },
-        )?;
-        log::debug!("model answered: {content}");
-        let answer: StepAnswer = answer_in(&content)?;
+        let user = vec![json!({ "type": "text", "text": prompt })];
+        let answer: StepAnswer = self.ask_step(user, &schema, think)?;
         let then = planned_after(answer.then, &answer.step.reply, may_finish);
         Ok((answer.step, then))
     }
@@ -535,17 +534,11 @@ impl Brain {
         log::debug!("screenshot step prompt:\n{prompt}");
         // `reply` first, as in `next_step`: what the step is, in words, then the step.
         let schema = r#"{"type":"object","properties":{"reply":{"type":"string"},"action":{"enum":["click","keys","press","switch","open","done","stop"]},"name":{"type":["string","null"]},"point":{"anyOf":[{"type":"array","items":{"type":"integer","minimum":0,"maximum":1000},"minItems":2,"maxItems":2},{"type":"null"}]},"text":{"type":"string"}},"required":["reply","action","name","point","text"]}"#;
-        let content = self.chat_raw(
-            &self.do_system,
-            vec![
-                json!({ "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{image}") } }),
-                json!({ "type": "text", "text": prompt }),
-            ],
-            schema,
-            if think { Room::Think } else { Room::Steps },
-        )?;
-        log::debug!("model answered: {content}");
-        let mut step: Step = answer_in(&content)?;
+        let user = vec![
+            json!({ "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{image}") } }),
+            json!({ "type": "text", "text": prompt }),
+        ];
+        let mut step: Step = self.ask_step(user, schema, think)?;
         if step.action != "click" {
             step.point = None;
         }
@@ -695,6 +688,29 @@ impl Brain {
         })
     }
 
+    /// Asks for a step. Nearly all of them are short, and a small room keeps a model that writes
+    /// on and on from holding the task; one cut off types a long text, and is asked for again
+    /// with room for it.
+    fn ask_step<T: DeserializeOwned>(
+        &self,
+        user: Vec<Value>,
+        schema: &str,
+        think: bool,
+    ) -> Result<T> {
+        let (room, more) = if think {
+            (Room::Think, Room::LongThink)
+        } else {
+            (Room::Steps, Room::LongStep)
+        };
+        let mut content = self.chat_raw(&self.do_system, user.clone(), schema, room)?;
+        if is_cut_off(&content) {
+            log::info!("the step did not fit in its room: asking again with more");
+            content = self.chat_raw(&self.do_system, user, schema, more)?;
+        }
+        log::debug!("model answered: {content}");
+        answer_in(&content)
+    }
+
     fn chat(&self, system: &str, user: Vec<Value>, schema: Value) -> Result<String> {
         self.chat_raw(system, user, &serde_json::to_string(&schema)?, Room::Short)
     }
@@ -712,7 +728,7 @@ impl Brain {
 
 impl Backend {
     fn ask(&self, system: &str, user: Vec<Value>, schema: &str, room: Room) -> Result<String> {
-        let think = room == Room::Think;
+        let think = matches!(room, Room::Think | Room::LongThink);
         let (base_url, agent) = match self {
             Backend::Claude(claude, cancel) => {
                 return claude.ask(system, &user, schema, think, room.max_tokens(), cancel);
@@ -751,6 +767,13 @@ impl Backend {
         };
         Ok(content.to_string())
     }
+}
+
+/// Whether an answer ends in the middle of its JSON, for lack of room.
+fn is_cut_off(content: &str) -> bool {
+    !content.trim().is_empty()
+        && serde_json::from_str::<serde::de::IgnoredAny>(content)
+            .is_err_and(|e| e.classify() == Category::Eof)
 }
 
 /// Reads a model's answer. The error says what is wrong with it and never repeats it: it can hold
@@ -1422,6 +1445,29 @@ mod tests {
         }
         let cut = answer_in::<TourReply>(r#"{"reply": "se"#).err().unwrap();
         assert!(cut.to_string().contains("cut off"), "{cut}");
+    }
+
+    #[test]
+    fn a_step_that_types_a_long_text_is_asked_for_again_with_room() {
+        let rooms = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let keep = rooms.clone();
+        let long = "word ".repeat(900);
+        let whole = json!({ "reply": "Typing it", "action": "keys", "name": null,
+                            "point": null, "text": long })
+        .to_string();
+        let url = crate::stub::serve(move |asked, out| {
+            let asked: Value = serde_json::from_str(&asked.body).unwrap();
+            let room = asked["max_tokens"].as_u64().unwrap();
+            keep.lock().unwrap().push(room);
+            // About five characters a token.
+            let fits = whole.len().min(room as usize * 5);
+            let answer = json!({ "choices": [{ "message": { "content": &whole[..fits] } }] });
+            crate::stub::json(out, 200, &answer.to_string());
+        });
+        let brain = Brain::new(url, "Wayfinder");
+        let step: Step = brain.ask_step(Vec::new(), "{}", false).unwrap();
+        assert_eq!(step.text.split_whitespace().count(), 900);
+        assert_eq!(*rooms.lock().unwrap(), [480, 4000]);
     }
 
     #[test]

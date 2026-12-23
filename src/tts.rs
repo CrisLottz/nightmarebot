@@ -146,8 +146,8 @@ pub fn turn_tone() -> Vec<u8> {
     pcm_wav(&pcm, RATE, 1)
 }
 
-/// Waits until every reply asked for has been said (at most `limit`): before listening for an
-/// answer, so the microphone does not hear the question.
+/// Waits until every reply asked for has been said or stopped (at most `limit`): before listening
+/// for an answer, so the microphone does not hear the question.
 pub fn wait_until_said(limit: Duration) {
     let started = Instant::now();
     while started.elapsed() < limit {
@@ -160,9 +160,18 @@ pub fn wait_until_said(limit: Duration) {
     }
 }
 
-/// Plays a WAV file held in memory, without waiting for it to end.
-pub fn play(wav: Vec<u8>) {
+/// Plays a part of a reply, a WAV file held in memory, without waiting for it to end: when that
+/// will be, or `None` when the reply was stopped (`stops` is `STOPS` when it was asked for). That
+/// is looked at with the sound locked, as `stop` does, so a part made just as the user takes the
+/// turn is not said.
+fn play(wav: Vec<u8>, stops: u64) -> Option<Instant> {
     let mut playing = PLAYING.lock().unwrap_or_else(|e| e.into_inner());
+    if STOPS.load(Ordering::SeqCst) != stops {
+        return None;
+    }
+    // A little past its length, so the next part does not cut off its last sound.
+    let ends = Instant::now() + wav_length(&wav) + Duration::from_millis(80);
+    *SOUND_ENDS.lock().unwrap_or_else(|e| e.into_inner()) = Some(ends);
     unsafe {
         let _ = PlaySoundW(PCWSTR::null(), None, SND_FLAGS(0));
         *playing = wav;
@@ -172,6 +181,7 @@ pub fn play(wav: Vec<u8>) {
             SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
         );
     }
+    Some(ends)
 }
 
 /// Plays a WAV file held in memory and returns when it ends.
@@ -186,10 +196,13 @@ pub fn play_and_wait(wav: &[u8]) {
     }
 }
 
-/// Stops what is being said, and the parts of it not yet said.
+/// Stops what is being said, and the parts of it not yet said. Nobody waits for them any more
+/// (see `wait_until_said`), not even for one still being made.
 pub fn stop() {
-    STOPS.fetch_add(1, Ordering::SeqCst);
     let _playing = PLAYING.lock().unwrap_or_else(|e| e.into_inner());
+    STOPS.fetch_add(1, Ordering::SeqCst);
+    FINISHED.fetch_max(ASKED.load(Ordering::SeqCst), Ordering::SeqCst);
+    *SOUND_ENDS.lock().unwrap_or_else(|e| e.into_inner()) = None;
     unsafe {
         let _ = PlaySoundW(PCWSTR::null(), None, SND_FLAGS(0));
     }
@@ -717,12 +730,12 @@ fn speak_replies(rx: Receiver<Say>) {
                     break;
                 }
             };
-            if stopped() {
+            let Some(ends) = play(wav, stops) else {
                 if let Some(on_start) = &on_start {
                     on_start.cancel();
                 }
                 break;
-            }
+            };
             if index == 0 {
                 info!(
                     "reply voiced in {} ms (part 1 of {})",
@@ -730,10 +743,6 @@ fn speak_replies(rx: Receiver<Say>) {
                     parts.len()
                 );
             }
-            // A little past its length, so the next part does not cut off its last sound.
-            let ends = Instant::now() + wav_length(&wav) + Duration::from_millis(80);
-            *SOUND_ENDS.lock().unwrap_or_else(|e| e.into_inner()) = Some(ends);
-            play(wav);
             if index == 0
                 && let Some(on_start) = &on_start
             {
@@ -929,6 +938,24 @@ mod tests {
         // A Spanish voice is never used for English.
         state.voice_en = "ef_dora".into();
         assert_eq!(voice_for(Language::English, &settings, &state).1, "Zira");
+    }
+
+    /// The user takes the turn while a question is being made or said: nobody waits for its end,
+    /// and what was being made of it is not said after.
+    #[test]
+    fn a_stop_ends_the_wait_for_what_was_being_said() {
+        let stops = STOPS.load(Ordering::SeqCst);
+        ASKED.fetch_add(1, Ordering::SeqCst);
+        *SOUND_ENDS.lock().unwrap() = Some(Instant::now() + Duration::from_secs(60));
+        let started = Instant::now();
+        wait_until_said(Duration::from_millis(200));
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        stop();
+        let started = Instant::now();
+        wait_until_said(Duration::from_secs(30));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(play(pcm_wav(&[0; 240], 24_000, 1), stops), None);
+        assert!(SOUND_ENDS.lock().unwrap().is_none());
     }
 
     #[test]

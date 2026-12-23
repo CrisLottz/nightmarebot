@@ -463,11 +463,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             {
                 SHIFT_HELD.store(true, Ordering::Relaxed);
                 info!("Shift held: listening until it is let go");
-                with_app(|app| {
-                    app.wake.want_tap();
-                    app.flags.holding.store(true, Ordering::Relaxed);
-                    app.flags.interject.store(true, Ordering::Relaxed);
-                });
+                with_app(|app| app.flags.holding.store(true, Ordering::Relaxed));
+                talk_during_task();
             }
         }
         WM_SETTINGS => on_settings_saved(wparam.0 != 0),
@@ -571,8 +568,10 @@ fn on_wake() {
 }
 
 /// Shift, or the name, during a running task: the task listens, and what is said is added to it
-/// ("para" stops it).
+/// ("para" stops it). Whatever Wayfinder is saying stops: the user has the turn, and the
+/// microphone would hear both.
 fn talk_during_task() {
+    tts::stop();
     with_app(|app| {
         app.wake.want_tap();
         app.flags.interject.store(true, Ordering::Relaxed);
@@ -583,6 +582,7 @@ fn talk_during_task() {
 /// unless it is "go on" ("sigue") or "stop".
 fn talk_after_pause() {
     info!("listening during the pause: a new request, or \"go on\"");
+    tts::stop();
     remember_origin();
     with_app(|app| {
         app.wake.want_tap();

@@ -13,11 +13,11 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::clock::Stamp;
-use crate::config::{JournalConfig, data_dir};
+use crate::config::{JournalConfig, data_dir, replace_file};
 use crate::strings::Strings;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,7 +115,8 @@ impl Journal {
         }
     }
 
-    /// Writes the session's digest now (on quit).
+    /// Writes the session's digest now (on quit). When it cannot, the session is kept, to write it
+    /// with what comes after.
     pub fn digest(&mut self, strings: &Strings) -> Result<bool> {
         if self.session.is_empty() && self.learned.is_empty() {
             return Ok(false);
@@ -125,7 +126,11 @@ impl Journal {
             false => {
                 let now = Stamp::now();
                 let text = render(&self.session, &self.learned, strings);
-                write_digest(&self.settings, &text, now)?;
+                if let Err(e) = write_digest(&self.settings, &text, now) {
+                    // The next try is after another idle time, not at once.
+                    self.last_activity = Some(Instant::now());
+                    return Err(e);
+                }
                 true
             }
         };
@@ -268,22 +273,29 @@ fn fill(template: &str, now: Stamp) -> String {
         .replace("{date}", &now.date())
 }
 
-/// Appends the digest to this month's note, creating it with the header. In an existing note the
-/// frontmatter's `updated:` date, if there is one, becomes today.
+/// Appends the digest to this month's note, creating it with the header when there is none. In an
+/// existing note the frontmatter's `updated:` date, if there is one, becomes today. A note that is
+/// there and cannot be read (a sync program holds it) is an error: it is never taken for a new one.
 fn write_digest(settings: &JournalConfig, text: &str, now: Stamp) -> Result<()> {
     std::fs::create_dir_all(&settings.dir)?;
     let path: PathBuf = settings.dir.join(fill(&settings.file, now));
-    let body = match std::fs::read_to_string(&path) {
-        Ok(existing) => touch_updated(&existing, &now.date()) + text,
-        Err(_) => {
+    let mut body = match std::fs::read(&path) {
+        Ok(existing) => match String::from_utf8(existing) {
+            Ok(note) => touch_updated(&note, &now.date()).into_bytes(),
+            // Bytes that are not UTF-8 stay as they are.
+            Err(e) => e.into_bytes(),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let mut header = fill(&settings.header, now);
             if !header.is_empty() && !header.ends_with('\n') {
                 header.push('\n');
             }
-            header + text
+            header.into_bytes()
         }
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
-    std::fs::write(&path, body)?;
+    body.extend_from_slice(text.as_bytes());
+    replace_file(&path, body)?;
     log::info!("journal digest written to {}", path.display());
     Ok(())
 }
@@ -376,6 +388,58 @@ mod tests {
         );
         assert!(english.contains("## 2026-12-19 · 09:00–09:00"));
         assert!(english.contains("(from memory)"));
+    }
+
+    /// A journal that writes to a folder of its own, and the note it writes today.
+    fn journal_in(name: &str) -> (Journal, PathBuf) {
+        let dir = crate::stub::folder(name);
+        let journal = Journal::new(JournalConfig {
+            dir: dir.clone(),
+            file: "log.md".into(),
+            header: "# Log".into(),
+            ..JournalConfig::default()
+        });
+        (journal, dir.join("log.md"))
+    }
+
+    #[test]
+    fn a_digest_goes_after_what_the_note_has() {
+        let (mut journal, note) = journal_in("journal-note");
+        journal.learned("the first".into());
+        assert!(journal.digest(&EN).unwrap());
+        let first = std::fs::read(&note).unwrap();
+        assert!(first.starts_with(b"# Log\n"));
+        // A byte that is not UTF-8, from another editor: the note is not a new one for that.
+        let old = [&b"caf\xe9\n"[..], &first].concat();
+        std::fs::write(&note, &old).unwrap();
+        journal.learned("the second".into());
+        assert!(journal.digest(&EN).unwrap());
+        let both = std::fs::read(&note).unwrap();
+        assert!(both.starts_with(&old));
+        assert!(String::from_utf8_lossy(&both[old.len()..]).contains("- the second"));
+        // Nothing is left beside it.
+        assert_eq!(note.parent().unwrap().read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_note_another_program_holds_is_left_alone_and_written_later() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (mut journal, note) = journal_in("journal-held");
+        std::fs::write(&note, "# Mine\n").unwrap();
+        journal.learned("the first".into());
+        let held = std::fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(&note)
+            .unwrap();
+        assert!(journal.digest(&EN).is_err());
+        // Tried again after the next idle time, not at once.
+        assert!(!journal.digest_if_idle(&EN).unwrap());
+        drop(held);
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "# Mine\n");
+        assert!(journal.digest(&EN).unwrap());
+        let text = std::fs::read_to_string(&note).unwrap();
+        assert!(text.starts_with("# Mine\n") && text.contains("- the first"));
     }
 
     #[test]

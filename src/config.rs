@@ -391,18 +391,23 @@ pub fn data_dir() -> Result<PathBuf> {
     Ok(PathBuf::from(local).join("wayfinder"))
 }
 
-/// Writes `text` to `path` through a file beside it, so a failure halfway leaves the old one.
-pub fn replace_file(path: &Path, text: &str) -> Result<()> {
+/// Writes `contents` to `path` through a file beside it, so a failure halfway leaves the old one.
+pub fn replace_file(path: &Path, contents: impl AsRef<[u8]>) -> Result<()> {
     let mut part = path.as_os_str().to_owned();
     part.push(".part");
     let part = PathBuf::from(part);
     std::fs::File::create(&part)
         .and_then(|mut file| {
-            file.write_all(text.as_bytes())?;
+            file.write_all(contents.as_ref())?;
             file.sync_all()
         })
         .with_context(|| format!("writing {}", part.display()))?;
-    std::fs::rename(&part, path).with_context(|| format!("replacing {}", path.display()))
+    std::fs::rename(&part, path)
+        .inspect_err(|_| {
+            // Another program holds the old one: no copy of its text is left beside it.
+            let _ = std::fs::remove_file(&part);
+        })
+        .with_context(|| format!("replacing {}", path.display()))
 }
 
 pub fn default_path() -> Result<PathBuf> {

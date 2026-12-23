@@ -423,7 +423,7 @@ impl Ledger {
         one_at_a_time.lock()?;
         let mut spend = self.load()?;
         change(&mut spend)?;
-        replace_file(&self.0, &serde_json::to_string_pretty(&spend)?)?;
+        replace_file(&self.0, serde_json::to_string_pretty(&spend)?)?;
         Ok(spend)
     }
 }

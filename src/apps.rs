@@ -407,6 +407,14 @@ pub fn plain(name: &str) -> String {
         .join(" ")
 }
 
+/// Reads the Start menu's list ahead of time: the first time, right after Windows starts, it takes
+/// many seconds.
+pub fn read_start_menu() {
+    if let Err(e) = start_apps(false) {
+        log::warn!("{e:#}");
+    }
+}
+
 fn start_apps(fresh: bool) -> Result<Vec<StartApp>> {
     let mut kept = START_APPS.lock().unwrap_or_else(|e| e.into_inner());
     if !fresh

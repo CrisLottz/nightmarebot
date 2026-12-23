@@ -4,8 +4,11 @@
 //! `act`, `capture`), and a window inside a VM goes to the guest agent there (`guest`), with its
 //! rectangles already on this PC's screen.
 
+use std::sync::atomic::AtomicBool;
+
 use anyhow::Result;
 
+use crate::cancel::unless_cancelled;
 use crate::uia::{self, ForegroundWindow, UiElement, UiSnapshot};
 use crate::{act, capture, guest};
 
@@ -43,10 +46,17 @@ impl std::error::Error for OffLimits {}
 
 /// `snapshot`, unless the window is off limits. A browser keeps its window from one page to the
 /// next, so its title is read again, and checked, right before and right after; `window` is left
-/// as it is now.
-pub fn read(window: &mut ForegroundWindow, max: usize, blocked: Blocked) -> Result<UiSnapshot> {
+/// as it is now. A slow window can take seconds: it is left as soon as `cancel` is set, and what
+/// was being read of it is dropped.
+pub fn read(
+    window: &mut ForegroundWindow,
+    max: usize,
+    blocked: Blocked,
+    cancel: &AtomicBool,
+) -> Result<UiSnapshot> {
     check(window, blocked)?;
-    let read = snapshot(window, max)?;
+    let asked = window.clone();
+    let read = unless_cancelled(cancel, move || snapshot(&asked, max))?;
     window.title.clone_from(&read.window.title);
     match blocked(window) {
         Some(why) => Err(OffLimits(why).into()),
@@ -245,7 +255,8 @@ mod tests {
         unsafe { SetWindowTextW(tab, w!("My Bank - Browser")) }.unwrap();
         let why = |e: anyhow::Error| e.downcast_ref::<OffLimits>().map(|o| o.0.clone());
         let before = window.clone();
-        let read = read(&mut window, 80, &blocked).err().unwrap();
+        let go_on = AtomicBool::new(false);
+        let read = read(&mut window, 80, &blocked, &go_on).err().unwrap();
         assert_eq!(why(read).as_deref(), Some("blocked"));
         assert_eq!(window.title, "My Bank - Browser");
         let mut window = before;

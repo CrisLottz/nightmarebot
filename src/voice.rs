@@ -1120,7 +1120,7 @@ impl Assistant {
             note_private(journal, saw, w);
             off_limits(config, journal, say, local, w)
         };
-        let snapshot = screen::read(&mut window, teach::MAX_ELEMENTS, &blocked)?;
+        let snapshot = screen::read(&mut window, teach::MAX_ELEMENTS, &blocked, &flags.cancel)?;
         if snapshot.elements.len() < teach::MIN_ELEMENTS {
             return self.explain(request, lang, window, flags);
         }
@@ -1220,7 +1220,7 @@ impl Assistant {
             let minimized = w.rect.left <= -32000;
             let vm = i > 0 && guest::is_vm_window(&w);
             if read.len() < SCREEN_WINDOWS && !minimized && !vm {
-                match screen::read(&mut w, WORDS_ELEMENTS, &blocked) {
+                match screen::read(&mut w, WORDS_ELEMENTS, &blocked, &flags.cancel) {
                     Ok(s) => {
                         read.push(s);
                         continue;
@@ -1331,7 +1331,7 @@ impl Assistant {
             note_private(journal, saw, w);
             off_limits(config, journal, say, local, w)
         };
-        let snapshot = screen::read(&mut window, WORDS_ELEMENTS, &blocked)?;
+        let snapshot = screen::read(&mut window, WORDS_ELEMENTS, &blocked, &flags.cancel)?;
         // Some windows draw nothing a capture can see (they come out black), and a text-only
         // model reads none: the text alone then.
         let side = config.screenshot_max_side;
@@ -1696,6 +1696,7 @@ impl Assistant {
         };
         let mut question = Question::new(asked, lang);
         question.blocked = &blocked;
+        question.cancel = &flags.cancel;
         question.sight = self.sight;
         if let Some(f) = &fix {
             for e in &f.wrong {

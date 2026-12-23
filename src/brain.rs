@@ -14,7 +14,7 @@
 //! and adds nothing to a one-step pointing question.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use crate::cancel::unless_cancelled;
 use crate::claude::Claude;
 use crate::endpoint::{self, Endpoint};
-use crate::servers;
+use crate::local_http;
 use crate::uia::UiSnapshot;
 
 const SYSTEM: &str = "You are {name}, a desktop assistant that shows the user where things \
@@ -290,7 +290,6 @@ struct WordsReply {
 enum Backend {
     Local {
         base_url: String,
-        agent: ureq::Agent,
     },
     /// With the flag that says the user cancelled, looked at while it answers.
     Claude(Arc<Claude>, Arc<AtomicBool>),
@@ -314,8 +313,7 @@ struct PointReply {
 impl Brain {
     /// `name` is what the assistant is called (the `name` setting), so it can introduce itself.
     pub fn new(base_url: String, name: &str) -> Self {
-        let agent = servers::local_agent().build().into();
-        Self::with(Backend::Local { base_url, agent }, name)
+        Self::with(Backend::Local { base_url }, name)
     }
 
     /// A brain that asks Claude (see `claude`), with the same prompts as the local model, until
@@ -718,25 +716,47 @@ impl Brain {
     /// `schema` is JSON text, sent as it is so its property order is kept.
     fn chat_raw(&self, system: &str, user: Vec<Value>, schema: &str, room: Room) -> Result<String> {
         let Some(cancel) = &self.cancel else {
-            return self.backend.ask(system, user, schema, room);
+            let wanted = AtomicBool::new(false);
+            return self.backend.ask(system, user, schema, room, &wanted);
         };
         let backend = self.backend.clone();
         let (system, schema) = (system.to_string(), schema.to_string());
-        unless_cancelled(cancel, move || backend.ask(&system, user, &schema, room))
+        // Set once nobody waits for the answer, so the local model stops writing it.
+        let dropped = Dropped(Arc::new(AtomicBool::new(false)));
+        let seen = dropped.0.clone();
+        unless_cancelled(cancel, move || {
+            backend.ask(&system, user, &schema, room, &seen)
+        })
+    }
+}
+
+/// Says that an answer is no longer waited for, when it goes away.
+struct Dropped(Arc<AtomicBool>);
+
+impl Drop for Dropped {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
     }
 }
 
 impl Backend {
-    fn ask(&self, system: &str, user: Vec<Value>, schema: &str, room: Room) -> Result<String> {
+    fn ask(
+        &self,
+        system: &str,
+        user: Vec<Value>,
+        schema: &str,
+        room: Room,
+        dropped: &AtomicBool,
+    ) -> Result<String> {
         let think = matches!(room, Room::Think | Room::LongThink);
-        let (base_url, agent) = match self {
+        let base_url = match self {
             Backend::Claude(claude, cancel) => {
                 return claude.ask(system, &user, schema, think, room.max_tokens(), cancel);
             }
             Backend::Endpoint(endpoint) => {
                 return endpoint.ask(system, &user, schema, room.max_tokens());
             }
-            Backend::Local { base_url, agent } => (base_url, agent),
+            Backend::Local { base_url } => base_url,
         };
         const SLOT: &str = "\"__schema__\"";
         let body = json!({
@@ -750,15 +770,9 @@ impl Backend {
             "response_format": { "type": "json_schema", "json_schema": { "name": "answer", "schema": "__schema__" } }
         });
         let body = serde_json::to_string(&body)?.replacen(SLOT, schema, 1);
-        let mut response = agent
-            .post(format!("{base_url}/v1/chat/completions"))
-            .config()
-            .timeout_global(Some(endpoint::time_for(room.max_tokens())))
-            .build()
-            .header("Content-Type", "application/json")
-            .send(body.as_bytes())
+        let limit = endpoint::time_for(room.max_tokens());
+        let value = local_http::post(base_url, "/v1/chat/completions", &body, limit, dropped)
             .context("asking llama-server")?;
-        let value: Value = response.body_mut().read_json()?;
         let Some(content) = value["choices"][0]["message"]["content"].as_str() else {
             bail!(
                 "llama-server returned no answer: {}",

@@ -66,6 +66,34 @@ def load(models: Path, threads: int):
     return on(["CPUExecutionProvider"])
 
 
+# The service answers in about a second, but now and then one request takes four or five. A second
+# one, sent when the first is this late (in seconds), then most likely answers sooner.
+ONLINE_LATE = 1.6
+
+
+async def first_of_two(make, late: float):
+    """What `make()` gives, or a second try of it when the first is late or fails: the first good
+    answer. The other try is dropped."""
+    import asyncio
+
+    tries = [asyncio.ensure_future(make())]
+    try:
+        await asyncio.wait(tries, timeout=late)
+        if not tries[0].done() or tries[0].exception():
+            tries.append(asyncio.ensure_future(make()))
+        waiting = set(tries)
+        while waiting:
+            done, waiting = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+            good = [t for t in done if not t.exception()]
+            if good:
+                return good[0].result()
+        return tries[-1].result()
+    finally:
+        for t in tries:
+            t.cancel()
+        await asyncio.gather(*tries, return_exceptions=True)
+
+
 def online_voice(text: str, voice: str, speed: float) -> bytes:
     """Microsoft's online neural voice, as MP3."""
     try:
@@ -86,7 +114,7 @@ def online_voice(text: str, voice: str, speed: float) -> bytes:
                 audio.extend(chunk["data"])
         return bytes(audio)
 
-    return asyncio.run(make())
+    return asyncio.run(first_of_two(make, ONLINE_LATE))
 
 
 def to_wav(samples, rate: int) -> bytes:
@@ -112,6 +140,11 @@ def main():
     below_normal_priority()
     started = time.time()
     kokoro = load(args.models, args.threads)
+    try:
+        # Loading it takes a moment too: here, not in the first reply an online voice says.
+        import edge_tts  # noqa: F401
+    except ImportError:
+        pass
     voices = set(kokoro.get_voices())
     print(
         f"kokoro loaded in {time.time() - started:.1f} s, {len(voices)} voices",

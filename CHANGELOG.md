@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- An online voice that is late (4 or 5 s now and then, instead of about one) is asked a second time, and whichever answer comes first is said (#240, closes #46).
 - After Esc, the next request no longer waits for the one you dropped: the local model stops writing its answer, a slow window stops being read, and the agent in a VM answers before the app it opens shows its window (#239, closes #196).
 - "Do it" can type a long text: a step that did not fit is asked for again with more room, instead of failing over about 300 words (#238, closes #189).
 - A chat or a mail whose first words hold "ok", "yes" or "sí" opens without waiting for your click (#237, closes #179).

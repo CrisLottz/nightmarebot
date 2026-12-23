@@ -12,18 +12,15 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
-use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation8, ExpandCollapseState_Collapsed, ExpandCollapseState_PartiallyExpanded,
-    IUIAutomation, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
-    IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern, IUIAutomationScrollPattern,
+    ExpandCollapseState_Collapsed, ExpandCollapseState_PartiallyExpanded, IUIAutomation,
+    IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
+    IUIAutomationLegacyIAccessiblePattern, IUIAutomationScrollPattern,
     IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
     ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement, ScrollAmount_NoAmount,
-    TreeScope_Descendants, TreeScope_Subtree, UIA_ControlTypePropertyId,
+    TreeScope_Descendants, TreeScope_Subtree, UIA_ControlTypePropertyId, UIA_E_TIMEOUT,
     UIA_ExpandCollapsePatternId, UIA_InvokePatternId, UIA_IsScrollPatternAvailablePropertyId,
     UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId, UIA_ScrollPatternId,
     UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
@@ -43,9 +40,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SMTO_ABORTIFHUNG, SW_RESTORE, SendMessageTimeoutW, SetForegroundWindow, ShowWindow,
     SwitchToThisWindow, WM_GETTEXTLENGTH, WindowFromPoint,
 };
-use windows::core::BSTR;
+use windows::core::{BSTR, HRESULT};
 
-use crate::uia::{Rect, UiElement, control_type_id};
+use crate::uia::{Rect, USE_LIMIT, UiElement, automation, check_responding, control_type_id};
 
 /// How a control was used, for the log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,18 +60,21 @@ pub enum Used {
     Typed,
 }
 
-fn automation() -> Result<IUIAutomation> {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
-            .context("creating the UI Automation client")
+/// Whether a control took what it was asked to do. No answer in time counts: the control has the
+/// request and is busy with it (a button that opens a dialog may answer when the dialog closes),
+/// and asking in another way would be a second click.
+fn took(asked: windows::core::Result<()>) -> bool {
+    match asked {
+        Ok(()) => true,
+        Err(e) => e.code() == HRESULT(UIA_E_TIMEOUT as i32),
     }
 }
 
 /// The live control behind an element of a snapshot: same kind and name, closest to where it was.
 pub fn find(window: isize, element: &UiElement) -> Result<IUIAutomationElement> {
+    check_responding(window)?;
     unsafe {
-        let automation = automation()?;
+        let automation = automation(USE_LIMIT)?;
         let root = automation
             .ElementFromHandle(HWND(window as *mut _))
             .context("the window is gone")?;
@@ -186,7 +186,7 @@ pub fn scroll(
     down: bool,
 ) -> Result<&'static str> {
     unsafe {
-        let automation = automation()?;
+        let automation = automation(USE_LIMIT)?;
         let target = match control {
             Some(c) => scrollable_around(&automation, c),
             None => largest_scrollable(&automation, window)?,
@@ -197,7 +197,7 @@ pub fn scroll(
             ScrollAmount_LargeDecrement
         };
         if let Some(p) = target
-            && p.Scroll(ScrollAmount_NoAmount, amount).is_ok()
+            && took(p.Scroll(ScrollAmount_NoAmount, amount))
         {
             return Ok("the scroll pattern");
         }
@@ -283,19 +283,19 @@ pub fn activate(window: isize, control: &IUIAutomationElement) -> Result<Used> {
     unsafe {
         if let Ok(p) =
             control.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
-            && p.Invoke().is_ok()
+            && took(p.Invoke())
         {
             return Ok(Used::Invoke);
         }
         if let Ok(p) = control
             .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
-            && p.Select().is_ok()
+            && took(p.Select())
         {
             return Ok(Used::Select);
         }
         if let Ok(p) =
             control.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
-            && p.Toggle().is_ok()
+            && took(p.Toggle())
         {
             return Ok(Used::Toggle);
         }
@@ -305,10 +305,10 @@ pub fn activate(window: isize, control: &IUIAutomationElement) -> Result<Used> {
             let state = p.CurrentExpandCollapseState().unwrap_or_default();
             let collapsed = state == ExpandCollapseState_Collapsed
                 || state == ExpandCollapseState_PartiallyExpanded;
-            if collapsed && p.Expand().is_ok() {
+            if collapsed && took(p.Expand()) {
                 return Ok(Used::Expand);
             }
-            if !collapsed && p.Collapse().is_ok() {
+            if !collapsed && took(p.Collapse()) {
                 return Ok(Used::Collapse);
             }
         }
@@ -318,7 +318,7 @@ pub fn activate(window: isize, control: &IUIAutomationElement) -> Result<Used> {
             .CurrentDefaultAction()
             .map(|a| a.is_empty())
             .unwrap_or(true)
-            && p.DoDefaultAction().is_ok()
+            && took(p.DoDefaultAction())
         {
             return Ok(Used::DefaultAction);
         }
@@ -348,7 +348,7 @@ pub fn set_text(
     // or nothing). There the text is typed, as a person would.
     if !web
         && let Some(p) = writable_value(control)
-        && unsafe { p.SetValue(&BSTR::from(text)) }.is_ok()
+        && took(unsafe { p.SetValue(&BSTR::from(text)) })
     {
         return Ok(Used::SetValue);
     }
@@ -384,7 +384,7 @@ pub fn add_text(
         && let Some(p) = writable_value(control)
         && let Ok(now) = unsafe { p.CurrentValue() }
         && let whole = format!("{}{text}", String::from_utf16_lossy(&now))
-        && unsafe { p.SetValue(&BSTR::from(whole)) }.is_ok()
+        && took(unsafe { p.SetValue(&BSTR::from(whole)) })
     {
         return Ok(Used::SetValue);
     }
@@ -483,7 +483,8 @@ fn writable_value(control: &IUIAutomationElement) -> Option<IUIAutomationValuePa
 /// Puts `text` at the end of one of Windows' own text boxes (`Edit`, `RICHEDIT50W`, Notepad's
 /// `RichEditD2DPT`, a .NET form's), with the messages every one of them takes. False when the
 /// window is not one, does not answer, or has no more text than before (it is full), and for
-/// several lines in a box of one, which would keep the first only.
+/// several lines in a box of one, which would keep the first only. One that takes the text and
+/// then answers late counts as done, as in `took`: another way would add it twice.
 fn append(own: HWND, text: &str) -> bool {
     unsafe {
         if own.is_invalid() {
@@ -522,8 +523,8 @@ fn append(own: HWND, text: &str) -> bool {
             .chain([0])
             .collect();
         ask(EM_SETSEL, end, end as isize).is_some()
-            && ask(EM_REPLACESEL, 1, text.as_ptr() as isize).is_some()
-            && ask(WM_GETTEXTLENGTH, 0, 0).is_some_and(|now| now > end)
+            && (ask(EM_REPLACESEL, 1, text.as_ptr() as isize).is_none()
+                || ask(WM_GETTEXTLENGTH, 0, 0).is_none_or(|now| now > end))
     }
 }
 
@@ -982,6 +983,14 @@ mod tests {
             lines("a\r\nb\n\nc").collect::<Vec<_>>(),
             ["a", "b", "", "c"]
         );
+    }
+
+    #[test]
+    fn a_control_that_answers_late_is_not_used_again_in_another_way() {
+        let failed = |code: u32| Err(windows::core::Error::from(HRESULT(code as i32)));
+        assert!(took(Ok(())));
+        assert!(took(failed(UIA_E_TIMEOUT)));
+        assert!(!took(failed(0x8000_4001))); // E_NOTIMPL: the next way is tried
     }
 
     #[test]

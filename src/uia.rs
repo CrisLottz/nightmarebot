@@ -27,7 +27,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_BSTR};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation8, IUIAutomation, IUIAutomationElement, IUIAutomationTreeWalker,
+    CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationTreeWalker,
     TreeScope_Subtree, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
     UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
     UIA_IsValuePatternAvailablePropertyId, UIA_NamePropertyId, UIA_ValueValuePropertyId,
@@ -35,10 +35,11 @@ use windows::Win32::UI::Accessibility::{
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW,
     GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, WINDOW_EX_STYLE, WS_EX_LAYERED,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WindowFromPoint,
+    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible,
+    WINDOW_EX_STYLE, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    WindowFromPoint,
 };
-use windows::core::{BOOL, PWSTR};
+use windows::core::{BOOL, Interface, PWSTR};
 
 /// A rectangle in physical screen pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -515,10 +516,43 @@ pub(crate) fn process_id(hwnd: isize) -> u32 {
     pid
 }
 
+/// How long an app may take to give a control of its window, and then to answer about it, when
+/// Wayfinder reads it (Windows waits 2 and 20 seconds). A window that takes longer is read
+/// control by control.
+const READ_LIMIT: Duration = Duration::from_secs(5);
+/// The same when Wayfinder uses a control: nothing else is tried if it cannot be found.
+pub(crate) const USE_LIMIT: Duration = Duration::from_secs(10);
+const CONNECTION_LIMIT_MS: u32 = 2000;
+
+/// A UI Automation client that stops waiting for an app after `limit`, so a window that does not
+/// answer does not keep the request, and the user, waiting.
+pub(crate) fn automation(limit: Duration) -> Result<IUIAutomation> {
+    unsafe {
+        // Returns S_FALSE when this thread already joined the multithreaded apartment: both are fine.
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let automation: IUIAutomation2 =
+            CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+                .context("creating the UI Automation client")?;
+        let _ = automation.SetConnectionTimeout(CONNECTION_LIMIT_MS);
+        let _ = automation.SetTransactionTimeout(limit.as_millis() as u32);
+        Ok(automation.cast()?)
+    }
+}
+
+/// Fails for a window that stopped answering Windows itself (the one that gets "not responding"
+/// in its title): each question about it would wait until its limit.
+pub(crate) fn check_responding(hwnd: isize) -> Result<()> {
+    if unsafe { IsHungAppWindow(HWND(hwnd as *mut _)) }.as_bool() {
+        anyhow::bail!("the window is not responding");
+    }
+    Ok(())
+}
+
 /// Reads the accessibility tree of a window. Call it from a thread that is not running a window
 /// message loop of Wayfinder's own (UI Automation may call back into the window's thread).
 pub fn snapshot(mut window: ForegroundWindow, max_elements: usize) -> Result<UiSnapshot> {
     let started = Instant::now();
+    check_responding(window.hwnd)?;
     let raw = unsafe { read_tree(HWND(window.hwnd as *mut _)) }?;
     let total = raw.len();
     let texts: Vec<RawElement> = raw
@@ -560,11 +594,7 @@ pub fn snapshot(mut window: ForegroundWindow, max_elements: usize) -> Result<UiS
 
 unsafe fn read_tree(hwnd: HWND) -> Result<Vec<RawElement>> {
     unsafe {
-        // Returns S_FALSE when this thread already joined the multithreaded apartment: both are fine.
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let automation: IUIAutomation =
-            CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
-                .context("creating the UI Automation client")?;
+        let automation = automation(READ_LIMIT)?;
         let request = automation.CreateCacheRequest()?;
         for property in [
             UIA_NamePropertyId,
@@ -590,6 +620,7 @@ unsafe fn read_tree(hwnd: HWND) -> Result<Vec<RawElement>> {
             // Some apps (web views among them) send a tree UI Automation cannot read in one go
             // ("Malformed Cacheresponse"): it is read control by control instead.
             Err(e) => {
+                check_responding(hwnd.0 as isize)?;
                 log::info!(
                     "the tree could not be read in one go ({e}); reading it control by control \
                      from now on"
@@ -869,10 +900,7 @@ pub fn focus_is_text() -> bool {
     const EDIT: i32 = 50004;
     const DOCUMENT: i32 = 50030;
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let Ok(automation): windows::core::Result<IUIAutomation> =
-            CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
-        else {
+        let Ok(automation) = automation(READ_LIMIT) else {
             return false;
         };
         automation
@@ -886,10 +914,7 @@ pub fn focus_is_text() -> bool {
 /// control has the keyboard focus, or what it is.
 pub fn focus_is_password() -> Option<bool> {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let automation: IUIAutomation =
-            CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok()?;
-        let element = automation.GetFocusedElement().ok()?;
+        let element = automation(READ_LIMIT).ok()?.GetFocusedElement().ok()?;
         element.CurrentIsPassword().ok().map(|p| p.as_bool())
     }
 }
@@ -898,10 +923,7 @@ pub fn focus_is_password() -> Option<bool> {
 /// name, or what Windows calls its kind when it has no name ("search box" in some apps).
 pub fn focused_element() -> Option<UiElement> {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let automation: IUIAutomation =
-            CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok()?;
-        let element = automation.GetFocusedElement().ok()?;
+        let element = automation(READ_LIMIT).ok()?.GetFocusedElement().ok()?;
         let kind = kind_name(element.CurrentControlType().ok()?.0);
         let mut name = element
             .CurrentName()
@@ -935,12 +957,8 @@ pub fn focused_element() -> Option<UiElement> {
 /// The element under a screen point, and the top-level window it belongs to (as a raw handle).
 pub fn element_at(x: i32, y: i32) -> Result<(RawElement, isize)> {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let automation: IUIAutomation =
-            CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
-                .context("creating the UI Automation client")?;
         let point = POINT { x, y };
-        let element = automation
+        let element = automation(READ_LIMIT)?
             .ElementFromPoint(point)
             .context("reading the element under the pointer")?;
         let raw = RawElement {
@@ -1174,6 +1192,16 @@ mod tests {
             },
             offscreen: false,
         }
+    }
+
+    #[test]
+    fn a_client_stops_waiting_for_an_app_after_the_limit() {
+        let automation = automation(READ_LIMIT).unwrap();
+        let limits: IUIAutomation2 = automation.cast().unwrap();
+        let limit = unsafe { limits.TransactionTimeout() }.unwrap();
+        assert_eq!(u128::from(limit), READ_LIMIT.as_millis());
+        let limit = unsafe { limits.ConnectionTimeout() }.unwrap();
+        assert_eq!(limit, CONNECTION_LIMIT_MS);
     }
 
     #[test]

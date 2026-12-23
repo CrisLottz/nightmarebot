@@ -24,6 +24,7 @@ use serde::de::DeserializeOwned;
 use serde_json::error::Category;
 use serde_json::{Value, json};
 
+use crate::cancel::unless_cancelled;
 use crate::claude::Claude;
 use crate::endpoint::{self, Endpoint};
 use crate::servers;
@@ -214,6 +215,8 @@ pub struct Brain {
     do_system: String,
     words_system: String,
     tour_system: String,
+    /// Set when the user drops the request: the answer is not waited for any longer.
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 /// A tour of a window (see `Brain::tour`): what it is for, and its main parts, in order.
@@ -278,6 +281,7 @@ struct WordsReply {
 
 /// Who answers: the local model server, Claude through the Anthropic API, or a model behind an
 /// OpenAI-compatible endpoint.
+#[derive(Clone)]
 enum Backend {
     Local {
         base_url: String,
@@ -327,7 +331,16 @@ impl Brain {
             do_system: system_prompt(DO_SYSTEM, name),
             words_system: system_prompt(WORDS_SYSTEM, name),
             tour_system: system_prompt(TOUR_SYSTEM, name),
+            cancel: None,
         }
+    }
+
+    /// Stops waiting for an answer the moment `cancel` is set. Not for Claude, which looks at a
+    /// flag of its own (see `Brain::claude`). The question to a paid endpoint goes on in the
+    /// background, so what it costs is counted all the same.
+    pub fn stopped_by(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel = Some(cancel);
+        self
     }
 
     /// Whether it asks Claude rather than the local model.
@@ -688,8 +701,19 @@ impl Brain {
 
     /// `schema` is JSON text, sent as it is so its property order is kept.
     fn chat_raw(&self, system: &str, user: Vec<Value>, schema: &str, room: Room) -> Result<String> {
+        let Some(cancel) = &self.cancel else {
+            return self.backend.ask(system, user, schema, room);
+        };
+        let backend = self.backend.clone();
+        let (system, schema) = (system.to_string(), schema.to_string());
+        unless_cancelled(cancel, move || backend.ask(&system, user, &schema, room))
+    }
+}
+
+impl Backend {
+    fn ask(&self, system: &str, user: Vec<Value>, schema: &str, room: Room) -> Result<String> {
         let think = room == Room::Think;
-        let (base_url, agent) = match &self.backend {
+        let (base_url, agent) = match self {
             Backend::Claude(claude, cancel) => {
                 return claude.ask(system, &user, schema, think, room.max_tokens(), cancel);
             }

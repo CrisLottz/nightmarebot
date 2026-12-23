@@ -212,8 +212,13 @@ pub fn run(
     gate.watch(true);
     let ending = steps_until_the_end(brain, task, flags, gate, overlay, say, blocked, &mut steps);
     gate.watch(false);
+    let ending = match ending {
+        // Dropped while a step was being planned: what was done so far still counts.
+        Err(_) if flags.cancel.load(Ordering::Relaxed) => Ending::Cancelled,
+        ending => ending?,
+    };
     Ok(Report {
-        ending: ending?,
+        ending,
         steps,
         took: started.elapsed(),
     })

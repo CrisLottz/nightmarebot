@@ -9,7 +9,7 @@
 //! The worker reports its phase through an atomic and a window message; the main thread sets
 //! the cancel flags the worker checks.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, AtomicU32, Ordering};
@@ -23,6 +23,7 @@ use windows::Win32::Foundation::{
     LPARAM, LRESULT, POINT, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::{
     CreateMutexW, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
@@ -41,10 +42,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MSLLHOOKSTRUCT, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
     SW_SHOWNORMAL, SetForegroundWindow, SetTimer, SetWindowsHookExW, TPM_BOTTOMALIGN,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, UnhookWindowsHookEx,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN,
-    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
+    WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSEXW,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -137,9 +138,11 @@ static MOUSE_HOOK: AtomicIsize = AtomicIsize::new(0);
 static GATE_HOOK: AtomicIsize = AtomicIsize::new(0);
 static GATE: AtomicU8 = AtomicU8::new(GATE_OFF);
 static PAUSE_SENT: AtomicBool = AtomicBool::new(false);
-/// The name was heard while a request was being thought about: once it is cut short, a new one
-/// starts, with the sound from the name on.
-static RELISTEN: AtomicBool = AtomicBool::new(false);
+/// The name or a hotkey while a request was being thought about: once it is cut short, a new one
+/// starts, with the sound from then on. 0: none; else its mode (see `listen_again`).
+static RELISTEN: AtomicU8 = AtomicU8::new(0);
+const RELISTEN_TEACH: u8 = 1;
+const RELISTEN_DO: u8 = 2;
 /// Shift is down, alone so far (no other key since it went down), and since when.
 static SHIFT_DOWN: AtomicBool = AtomicBool::new(false);
 static SHIFT_ALONE: AtomicBool = AtomicBool::new(false);
@@ -154,8 +157,6 @@ static ORIGIN_Y: AtomicI32 = AtomicI32::new(0);
 static CONFIRM_HAS_RECT: AtomicBool = AtomicBool::new(false);
 static CONFIRM_RECT: [AtomicI32; 4] = [const { AtomicI32::new(0) }; 4];
 static CONFIRM_KEY: AtomicU32 = AtomicU32::new(0);
-/// The hook swallowed an Esc press, so it swallows its release as well.
-static ESC_DOWN: AtomicBool = AtomicBool::new(false);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 enum Job {
@@ -185,6 +186,74 @@ static WAKE_ERROR: std::sync::Mutex<String> = std::sync::Mutex::new(String::new(
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    /// Windows calls the keyboard hook on the thread that set it, this one.
+    static ESC: Cell<Esc> = const { Cell::new(Esc::NEW) };
+}
+
+/// The Esc key as the keyboard hook sees it. The first press of a request cancels it, and so does
+/// one that cuts an answer still being said after its request ended. That press is taken from the
+/// app in front, with its repeats and its release. After it the key is the app's again, even if the
+/// request takes a moment to end.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Esc {
+    /// A press that was taken is still down.
+    down: bool,
+    /// The request that runs was already cancelled with it.
+    spent: bool,
+    /// When it was last pressed or repeated, in Windows' milliseconds.
+    at: u32,
+}
+
+/// What the hook does with an Esc key event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EscKey {
+    /// Takes it, and what Wayfinder is doing or saying stops.
+    Cancel,
+    Take,
+    Pass,
+}
+
+/// A key held down repeats at least this often: the longest delay Windows offers is a second.
+const ESC_REPEAT_MS: u32 = 1100;
+
+impl Esc {
+    const NEW: Esc = Esc {
+        down: false,
+        spent: false,
+        at: 0,
+    };
+
+    /// Whether the press that was taken is still down. A release that never came (the PC was
+    /// locked meanwhile) does not count as held from then on.
+    fn is_held(&self, now: u32) -> bool {
+        self.down && now.wrapping_sub(self.at) <= ESC_REPEAT_MS
+    }
+
+    fn key(&mut self, pressed: bool, time: u32, phase: Phase, speaking: bool) -> EscKey {
+        if !pressed {
+            return if std::mem::take(&mut self.down) {
+                EscKey::Take
+            } else {
+                EscKey::Pass
+            };
+        }
+        if self.is_held(time) {
+            self.at = time;
+            return EscKey::Take;
+        }
+        // With no request, it is Wayfinder's only while an answer is said.
+        let ours = match phase {
+            Phase::Idle => speaking,
+            _ => !self.spent,
+        };
+        self.down = ours;
+        self.at = time;
+        if !ours {
+            return EscKey::Pass;
+        }
+        self.spent = true;
+        EscKey::Cancel
+    }
 }
 
 fn with_app<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
@@ -537,6 +606,10 @@ fn start_request(mode: Mode) -> bool {
     // A click from here on is not about the previous answer.
     watch_clicks(false);
     PHASE.store(Phase::Listening as u8, Ordering::Relaxed);
+    ESC.set(Esc {
+        spent: false,
+        ..ESC.get()
+    });
     with_app(|app| {
         app.flags.reset();
         let _ = app.jobs.send(Job::Ask(window, mode));
@@ -552,6 +625,10 @@ fn start_request(mode: Mode) -> bool {
 fn on_wake() {
     let heard = match phase() {
         Phase::Idle => start_request(Mode::Teach),
+        Phase::Doing if is_cancelled() => {
+            listen_again(Mode::Teach);
+            true
+        }
         Phase::Doing => {
             let paused = with_app(|app| app.flags.paused.load(Ordering::Relaxed)).unwrap_or(false);
             if paused {
@@ -563,14 +640,7 @@ fn on_wake() {
             true
         }
         Phase::Thinking => {
-            info!("the name while thinking: that request is cut short, listening again");
-            tts::stop();
-            RELISTEN.store(true, Ordering::Relaxed);
-            with_app(|app| {
-                app.wake.want_tap();
-                app.flags.cut.store(true, Ordering::Relaxed);
-                app.flags.cancel.store(true, Ordering::Relaxed);
-            });
+            listen_again(Mode::Teach);
             true
         }
         Phase::Listening => false,
@@ -578,6 +648,31 @@ fn on_wake() {
     if !heard {
         with_app(|app| app.wake.close_tap());
     }
+}
+
+/// Whether the request that runs was cancelled and is only about to end.
+fn is_cancelled() -> bool {
+    with_app(|app| app.flags.cancel.load(Ordering::Relaxed)).unwrap_or(false)
+}
+
+/// The name or a hotkey while a request is being thought about: that one is cut short, and a new
+/// one starts as soon as it has ended.
+fn listen_again(mode: Mode) {
+    info!("called while thinking: that request is cut short, listening again");
+    tts::stop();
+    let next = match mode {
+        Mode::Teach => RELISTEN_TEACH,
+        Mode::Do => RELISTEN_DO,
+    };
+    RELISTEN.store(next, Ordering::Relaxed);
+    with_app(|app| {
+        app.wake.want_tap();
+        // One already dropped with Esc is not kept for the next request to refer to.
+        if !app.flags.cancel.load(Ordering::Relaxed) {
+            app.flags.cut.store(true, Ordering::Relaxed);
+        }
+        app.flags.cancel.store(true, Ordering::Relaxed);
+    });
 }
 
 /// Shift, or the name, during a running task: the task listens, and what is said is added to it
@@ -642,7 +737,9 @@ fn on_hotkey(mode: Mode) {
         Phase::Listening => {
             with_app(|app| app.flags.stop_listening.store(true, Ordering::Relaxed));
         }
-        Phase::Thinking => {}
+        // Not what was wanted, or taking too long: the same as the name.
+        Phase::Thinking => listen_again(mode),
+        Phase::Doing if is_cancelled() => listen_again(mode),
         // While doing a task, the hotkey pauses it; during a pause it listens, as the name does.
         Phase::Doing => {
             let paused = with_app(|app| app.flags.paused.load(Ordering::Relaxed)).unwrap_or(false);
@@ -863,17 +960,13 @@ fn gate_key(vk: u32) {
     }
 }
 
-/// Whether Esc is Wayfinder's: while a request runs, and while its answer is still being said,
-/// which goes on after the request ended. The rest of the time it is the app's in front.
-fn takes_escape(phase: Phase, speaking: bool) -> bool {
-    phase != Phase::Idle || speaking
-}
-
-/// Catches Esc while it is Wayfinder's, and until the press that stopped something is let go: held
-/// down, it repeats.
+/// Watches the keyboard while a request runs, while its answer is still being said, which goes on
+/// after the request ended, and until the Esc that stopped something is let go: held down, it
+/// repeats. The rest of the time no key goes through Wayfinder.
 fn watch_escape() {
     let phase = phase();
-    let watch = takes_escape(phase, tts::speaking()) || ESC_DOWN.load(Ordering::Relaxed);
+    let held = ESC.get().is_held(unsafe { GetTickCount() });
+    let watch = phase != Phase::Idle || tts::speaking() || held;
     set_hook(watch);
     let hwnd = Some(main_hwnd());
     unsafe {
@@ -893,9 +986,16 @@ fn on_phase() {
         app.wake.set_busy(phase != Phase::Idle);
         app.wake.set_recording(phase == Phase::Listening);
     });
-    if phase == Phase::Idle && RELISTEN.swap(false, Ordering::Relaxed) {
-        start_request(Mode::Teach);
-        return;
+    if phase == Phase::Idle {
+        let mode = match RELISTEN.swap(0, Ordering::Relaxed) {
+            RELISTEN_TEACH => Some(Mode::Teach),
+            RELISTEN_DO => Some(Mode::Do),
+            _ => None,
+        };
+        if let Some(mode) = mode {
+            start_request(mode);
+            return;
+        }
     }
     with_app(|app| {
         let icon = app.icons[phase as usize];
@@ -915,6 +1015,7 @@ fn on_escape() {
         return;
     }
     info!("Esc: request cancelled");
+    RELISTEN.store(0, Ordering::Relaxed);
     with_app(|app| {
         app.flags.cancel.store(true, Ordering::Relaxed);
         if let Some(overlay) = &app.overlay {
@@ -940,7 +1041,6 @@ fn set_hook(on: bool) {
         } else if !on && current != 0 {
             let _ = UnhookWindowsHookEx(HHOOK(current as *mut _));
             HOOK.store(0, Ordering::Relaxed);
-            ESC_DOWN.store(false, Ordering::Relaxed);
         }
     }
 }
@@ -992,8 +1092,8 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
-/// Swallows a physical Esc while it is Wayfinder's and tells the main window. Keys sent by programs
-/// (including Wayfinder's own) pass through.
+/// Takes the physical Esc that is Wayfinder's (see `Esc`) and tells the main window. Keys sent by
+/// programs (including Wayfinder's own) pass through.
 unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
@@ -1009,19 +1109,14 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
             shift_tap(info.vkCode, message, info.time);
         }
         if info.vkCode == VK_ESCAPE.0 as u32 && physical {
-            let message = wparam.0 as u32;
-            let ours = ESC_DOWN.load(Ordering::Relaxed) || takes_escape(phase(), tts::speaking());
-            if ours && (message == WM_KEYDOWN || message == WM_SYSKEYDOWN) {
-                if !ESC_DOWN.swap(true, Ordering::Relaxed) {
-                    unsafe {
-                        let _ = PostMessageW(Some(main_hwnd()), WM_ESCAPE, WPARAM(0), LPARAM(0));
-                    }
-                }
-                return LRESULT(1);
+            let pressed = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
+            let mut esc = ESC.get();
+            let what = esc.key(pressed, info.time, phase(), tts::speaking());
+            ESC.set(esc);
+            if what == EscKey::Cancel {
+                post(WM_ESCAPE, 0);
             }
-            if (message == WM_KEYUP || message == WM_SYSKEYUP)
-                && ESC_DOWN.swap(false, Ordering::Relaxed)
-            {
+            if what != EscKey::Pass {
                 return LRESULT(1);
             }
         }
@@ -1743,13 +1838,56 @@ mod tests {
     }
 
     #[test]
+    fn esc_cancels_once_and_is_then_the_apps() {
+        let mut esc = Esc::NEW;
+        let mut key = |pressed, time| esc.key(pressed, time, Phase::Thinking, false);
+        assert_eq!(key(true, 1000), EscKey::Cancel);
+        // Held down: its repeats and its release belong to the press that cancelled.
+        assert_eq!(key(true, 1500), EscKey::Take);
+        assert_eq!(key(true, 1530), EscKey::Take);
+        assert_eq!(key(false, 1600), EscKey::Take);
+        // The request has not ended yet: the second Esc reaches the app in front, whole.
+        assert_eq!(key(true, 1700), EscKey::Pass);
+        assert_eq!(key(true, 2200), EscKey::Pass);
+        assert_eq!(key(false, 2300), EscKey::Pass);
+        // A new request can be cancelled again.
+        esc.spent = false;
+        assert_eq!(esc.key(true, 9000, Phase::Doing, false), EscKey::Cancel);
+    }
+
+    #[test]
     fn esc_cuts_an_answer_said_after_its_request_ended() {
-        assert!(takes_escape(Phase::Idle, true));
-        assert!(takes_escape(Phase::Doing, false));
-        assert!(
-            !takes_escape(Phase::Idle, false),
-            "it is the app's in front"
-        );
+        // Whatever Esc did to the request before it.
+        for spent in [false, true] {
+            let mut esc = Esc { spent, ..Esc::NEW };
+            assert_eq!(esc.key(true, 1000, Phase::Idle, true), EscKey::Cancel);
+            // Held down: the voice has stopped, and the app does not get the rest of the press.
+            assert_eq!(esc.key(true, 1500, Phase::Idle, false), EscKey::Take);
+            assert_eq!(esc.key(false, 1600, Phase::Idle, false), EscKey::Take);
+            // The second one is the app's.
+            assert_eq!(esc.key(true, 1700, Phase::Idle, false), EscKey::Pass);
+            assert_eq!(esc.key(false, 1800, Phase::Idle, false), EscKey::Pass);
+        }
+    }
+
+    #[test]
+    fn an_esc_whose_release_was_lost_does_not_take_the_next_ones() {
+        let mut esc = Esc::NEW;
+        let mut key = |pressed, time| esc.key(pressed, time, Phase::Thinking, false);
+        assert_eq!(key(true, u32::MAX - 10), EscKey::Cancel);
+        // Windows' clock goes around: still a repeat of the same press.
+        assert_eq!(key(true, 400), EscKey::Take);
+        assert_eq!(key(true, 60_000), EscKey::Pass);
+        assert_eq!(key(false, 60_100), EscKey::Pass);
+        // Nor does it keep the hook.
+        let held = Esc {
+            down: true,
+            at: 400,
+            ..Esc::NEW
+        };
+        assert!(held.is_held(1000));
+        assert!(!held.is_held(60_000));
+        assert!(!Esc::NEW.is_held(1000));
     }
 
     #[test]

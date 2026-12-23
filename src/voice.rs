@@ -24,6 +24,7 @@ use log::{info, warn};
 use crate::agent::{self, DoneStep, Ending, Gate, NoGate, Task};
 use crate::audio::{self, Recorder, Vad, Voice};
 use crate::brain::{Brain, Language};
+use crate::cancel::unless_cancelled;
 use crate::claude::Claude;
 use crate::clock::Stamp;
 use crate::config::{Config, ModelChoice, State, VoiceConfig};
@@ -93,8 +94,8 @@ pub const MEDIA: &str = "media";
 /// Set from other threads while a request runs.
 #[derive(Default)]
 pub struct Flags {
-    /// Esc: drop the request and take everything off the screen.
-    /// Shared with the question to Claude under way, which stops waiting when it is set.
+    /// Esc: drop the request and take everything off the screen. Shared with whoever waits for a
+    /// model's answer, and stops waiting when it is set (see `Brain::stopped_by`).
     pub cancel: Arc<AtomicBool>,
     /// The hotkey again while listening: the request is complete, stop recording now.
     pub stop_listening: AtomicBool,
@@ -129,8 +130,8 @@ impl Flags {
         self.cancel.load(Ordering::Relaxed)
     }
 
-    /// `result`, unless the user cancelled: then the question to the model was cut short, and the
-    /// error it ended with is no error.
+    /// `result`, unless the user cancelled: then what it waited for (the model's answer, a window)
+    /// was cut short, and the error it ended with is no error.
     fn or_cancelled(&self, result: Result<Outcome>) -> Result<Outcome> {
         match result {
             Err(_) if self.cancelled() => Ok(Outcome::Cancelled),
@@ -481,8 +482,8 @@ impl Assistant {
                 (Err(e), host_private, String::new())
             }
         };
-        // Read before Idle: the request the name starts next resets the flags.
         let result = flags.or_cancelled(result);
+        // Read before Idle: the request the name starts next resets the flags.
         let cut = flags.cut.load(Ordering::Relaxed);
         phase(Phase::Idle);
         self.write_journal(&result, private, &process, started);
@@ -788,12 +789,7 @@ impl Assistant {
             return Ok(Outcome::Cancelled);
         }
         let lang = State::load().language(&self.config.ui_language);
-        let mut heard = speech::transcribe(
-            &self.servers.whisper.base_url(),
-            &audio,
-            &self.config.whisper.vocabulary,
-            lang,
-        )?;
+        let mut heard = self.write_down(self.servers.whisper.base_url(), audio, lang, flags)?;
         // "Wayfinder, where is…": the name is how it was called, not part of the request.
         heard.text = self.without_name(&heard.text, named).to_string();
         let kept = speech::without_repeats(&heard.text);
@@ -1525,7 +1521,6 @@ impl Assistant {
             finish_unchecked: State::load().finish_unchecked,
             screenshot_max_side: self.config.screenshot_max_side,
         };
-        let started = Instant::now();
         // Claude never sees a private window, even one the task opens or comes to.
         let (config, journal) = (&self.config, &self.journal);
         let blocked = |w: &ForegroundWindow| off_limits(config, journal, say, local, w);
@@ -1557,15 +1552,7 @@ impl Assistant {
             wake.close_tap();
         }
         self.servers.touch();
-        let report = match report {
-            // Cancelled while the model was being asked for the next step.
-            Err(_) if flags.cancelled() => agent::Report {
-                ending: Ending::Cancelled,
-                steps: Vec::new(),
-                took: started.elapsed(),
-            },
-            report => report?,
-        };
+        let report = report?;
         let mut ending = report.ending;
         // The terminal cannot wait for the user's own click.
         if !self.resident && ending == Ending::Stopped(say.not_confirmed.into()) {
@@ -1937,7 +1924,7 @@ impl Assistant {
                 }
             };
             return Ok((
-                Brain::endpoint(endpoint, &self.config.name),
+                Brain::endpoint(endpoint, &self.config.name).stopped_by(flags.cancel.clone()),
                 !self.model.is_remote(),
             ));
         }
@@ -1971,7 +1958,8 @@ impl Assistant {
             self.servers.llama.start()?;
         }
         Ok((
-            Brain::new(self.servers.llama.base_url(), &self.config.name),
+            Brain::new(self.servers.llama.base_url(), &self.config.name)
+                .stopped_by(flags.cancel.clone()),
             true,
         ))
     }
@@ -2318,8 +2306,7 @@ impl Assistant {
             }
         };
         let lang = State::load().language(&self.config.ui_language);
-        let heard = match speech::transcribe(whisper, &audio, &self.config.whisper.vocabulary, lang)
-        {
+        let heard = match self.write_down(whisper.to_string(), audio, lang, flags) {
             Ok(heard) => heard,
             Err(e) => {
                 warn!("could not transcribe what was said during the task: {e:#}");
@@ -2330,6 +2317,21 @@ impl Assistant {
         // Called by name during a pause: the name is how, not what.
         let text = self.without_name(&text, named).to_string();
         (!speech::is_noise(&text, heard.silent)).then_some(text)
+    }
+
+    /// What was said in a recording at 16 kHz, by the Whisper server at `url`; an error as soon as
+    /// the request is dropped.
+    fn write_down(
+        &self,
+        url: String,
+        audio: Vec<f32>,
+        lang: Language,
+        flags: &Flags,
+    ) -> Result<speech::Heard> {
+        let vocabulary = self.config.whisper.vocabulary.clone();
+        unless_cancelled(&flags.cancel, move || {
+            speech::transcribe(&url, &audio, &vocabulary, lang)
+        })
     }
 
     fn show(&self, status: Status, text: &str, anchor: Option<Rect>) {

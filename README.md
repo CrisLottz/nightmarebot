@@ -99,9 +99,9 @@ Call it by name ("Wayfinder…", or any name you give it) or with a hotkey. By d
 | "Remember that…", "forget what I told you" | Keeps or drops a preference |
 | "Do it" / "hazlo" after an answer, or **Ctrl+Alt+Shift+Space** | Does what it just showed you, or does the task whatever it sounds like |
 | **The name**, or **tap Shift**, during a task | Listens: "stop" / "para" ends it, anything else is added to the task, which keeps the rest ("mejor en la carpeta Descargas" changes only that) |
-| **The name** while it thinks or says an answer | Cuts it short and listens to a new request, which knows the one it cut: "Wayfinder, no, the other window" refers to it |
+| **The name** while it thinks or says an answer, or **the hotkey** while it thinks | Cuts it short and listens to a new request, which knows the one it cut: "Wayfinder, no, the other window" refers to it |
 | Move the mouse or press a key during a task | Pauses. Call it by name or press the hotkey: "sigue" / "go on" goes on, anything else is a new request in place of the paused task. A pause ends the task after a minute |
-| **Esc** | Stops whatever it is doing, at once |
+| **Esc** | Stops whatever it is doing, at once. Only that one press is taken from the app in front |
 | It reaches a risky step | Points at it and waits up to a minute for your own click; a send is read back and confirmed by voice |
 | You click the ring after an answer | Learns that it was right |
 

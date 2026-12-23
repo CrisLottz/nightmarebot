@@ -23,6 +23,8 @@ use crate::uia::{self, ForegroundWindow, Rect, Shown};
 
 /// Captures what `window` shows inside its visible frame, as the window paints it.
 pub fn capture_window(window: &ForegroundWindow) -> Result<Image> {
+    // The window paints itself, so one that does not answer would never be done.
+    uia::check_responding(window.hwnd)?;
     let hwnd = HWND(window.hwnd as *mut _);
     let painted = unsafe { painted_by_window(hwnd, window.rect) };
     match painted {

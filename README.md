@@ -421,7 +421,7 @@ To set it up:
 2. In the VM (Windows 10 or 11), copy `wayfinder-guest.exe` in and run `wayfinder-guest.exe --install`. It copies itself to `%LOCALAPPDATA%\wayfinder\guest\`, starts at sign-in for that user and starts now; no administrator is needed in the VM. `--uninstall` removes it.
 3. `wayfinder-cli vm status` on the host shows the agent in each VM and its front window.
 
-The host and the agent must be the same version of the protocol: an agent from before 0.8.0 is refused (the log says so) until the new `wayfinder-guest.exe` is installed in the VM the same way.
+The host and the agent must be the same version of the protocol: an agent from before 0.8.0 is refused (the log says so, once) until the new `wayfinder-guest.exe` is installed in the VM the same way.
 
 Then bring the VM's window to the front and ask, or say "do it", as usual.
 

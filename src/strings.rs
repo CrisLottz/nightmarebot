@@ -72,6 +72,7 @@ pub struct Strings {
     /// The menu item that turns the wake word on and off: "Listen for “Wayfinder”".
     pub listen_for: &'static str,
     pub wake_failed: &'static str,
+    pub wake_waiting: &'static str,
     pub no_guest: &'static str,
     pub speak_answers: &'static str,
     pub private_needs_local: &'static str,
@@ -202,6 +203,7 @@ pub static EN: Strings = Strings {
     forgot: "Done: I forgot what you asked me to keep in mind.",
     listen_for: "Listen for",
     wake_failed: "The wake word is off",
+    wake_waiting: "The wake word does not work yet, and is tried again until it does",
     no_guest: "This VM has no Wayfinder agent: run wayfinder-guest.exe inside it",
     speak_answers: "Say the answers out loud",
     private_needs_local: "This window is private and a cloud model never sees private windows: add a local model to the settings to ask about it.",
@@ -324,6 +326,7 @@ pub static ES: Strings = Strings {
     forgot: "Listo: olvidé lo que me pediste tener en cuenta.",
     listen_for: "Escuchar",
     wake_failed: "La palabra de activación está apagada",
+    wake_waiting: "La palabra de activación aún no funciona; se vuelve a intentar hasta que funcione",
     no_guest: "Esta VM no tiene el agente de Wayfinder: abre wayfinder-guest.exe dentro de ella",
     speak_answers: "Decir las respuestas en voz alta",
     private_needs_local: "Esta ventana es privada y un modelo en la nube nunca ve ventanas privadas: agrega un modelo local en la configuración para preguntar por ella.",

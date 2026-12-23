@@ -72,7 +72,8 @@ const WM_PAUSE: u32 = WM_APP + 7;
 const WM_CONFIRM: u32 = WM_APP + 8;
 /// The wake-word listener heard a name (wparam: which).
 const WM_WAKE: u32 = WM_APP + 9;
-/// The wake-word listener stopped; the reason is in `WAKE_ERROR`.
+/// The wake-word listener stopped (wparam 1), or cannot listen yet and keeps trying (0); the
+/// reason is in `WAKE_ERROR`.
 const WM_WAKE_FAILED: u32 = WM_APP + 10;
 /// Shift tapped alone during a task: listen for more.
 const WM_INTERJECT: u32 = WM_APP + 11;
@@ -480,12 +481,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_WAKE => on_wake(),
         WM_WAKE_FAILED => {
-            with_app(|app| app.listener.take());
+            let ended = wparam.0 == 1;
+            if ended {
+                with_app(|app| app.listener.take());
+            }
             let reason = WAKE_ERROR.lock().unwrap().clone();
             if let Some(path) = with_app(|app| app.config_path.clone()) {
                 let config = Config::load(&path).unwrap_or_default();
                 let ui = strings::interface(&config.ui_language);
-                balloon(&config.name, &format!("{}: {reason}", ui.wake_failed));
+                let what = if ended {
+                    ui.wake_failed
+                } else {
+                    ui.wake_waiting
+                };
+                balloon(&config.name, &format!("{what}: {reason}"));
             }
         }
         WM_TRAY => {
@@ -605,10 +614,11 @@ fn start_wake(config: &Config) {
         |word| unsafe {
             let _ = PostMessageW(Some(main_hwnd()), WM_WAKE, WPARAM(word), LPARAM(0));
         },
-        |reason| {
+        |reason, ended| {
             *WAKE_ERROR.lock().unwrap() = reason;
+            let ended = WPARAM(usize::from(ended));
             unsafe {
-                let _ = PostMessageW(Some(main_hwnd()), WM_WAKE_FAILED, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(Some(main_hwnd()), WM_WAKE_FAILED, ended, LPARAM(0));
             }
         },
     );

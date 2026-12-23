@@ -29,7 +29,7 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
@@ -72,10 +72,10 @@ const MAX_MESSAGE: usize = 32 << 20;
 /// A guest that takes longer than this to answer is gone (paused, saved, shut down).
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 /// The same for opening an app: the first time, the agent asks Windows for the Start menu's list,
-/// which can take many seconds in a VM that has just started, and then waits for the window.
+/// which can take many seconds in a VM that has just started.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(40);
-/// How long the guest waits for an app it opened to show a window, within `OPEN_TIMEOUT`; the
-/// host then waits for it in front.
+/// How long the guest looks for the window of an app it opened, to bring it forward, after its
+/// answer; the host waits for it in front meanwhile.
 const OPEN_WAIT: Duration = Duration::from_secs(6);
 /// How long the guest lets a window it brought to the front settle before the mouse acts on it.
 const SETTLE_FRONT: Duration = Duration::from_millis(150);
@@ -1251,6 +1251,10 @@ pub fn serve(loopback: bool, stop: &dyn Fn(Duration) -> bool) {
         HV_GUID_PARENT
     };
     let computer = std::env::var("COMPUTERNAME").unwrap_or_default();
+    // The Start menu's list takes seconds the first time: it is read before an app is asked for.
+    let _ = std::thread::Builder::new()
+        .name("start menu".into())
+        .spawn(crate::apps::read_start_menu);
     let mut said_waiting = false;
     loop {
         match Socket::connect(parent) {
@@ -1293,6 +1297,31 @@ fn answer(socket: &mut Socket) -> Result<()> {
             log::debug!("{label} in {} ms", started.elapsed().as_millis());
         }
         socket.send(&reply)?;
+    }
+}
+
+/// Counts the apps opened: the window of one is not brought forward once another was asked for.
+static OPENED: AtomicU64 = AtomicU64::new(0);
+
+/// Waits for the window of an app just opened and brings it forward: a new one, or the one it had
+/// (`had`) when none comes, at once with `only_had`. `mine`: its number in `OPENED`.
+fn bring_opened(name: &str, before: &[isize], had: Option<isize>, only_had: bool, mine: u64) {
+    let since = Instant::now();
+    let shown = loop {
+        if OPENED.load(Ordering::SeqCst) != mine {
+            return;
+        }
+        if let Some(new) = crate::agent::new_window_of(name, before) {
+            break Some(new.hwnd);
+        }
+        if since.elapsed() >= OPEN_WAIT || only_had {
+            break had;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    };
+    if let Some(window) = shown {
+        let in_front = act::bring_to_front(window);
+        info!("opened \"{name}\"; brought to the front: {in_front}");
     }
 }
 
@@ -1431,23 +1460,16 @@ pub fn handle(request: Request) -> Result<Reply> {
             // An app with a single window shows what was asked for in the one it had: Settings
             // does with a page, others are given the time to open another first.
             let had = had.map(|w| w.hwnd);
-            let since = Instant::now();
-            let shown = loop {
-                if let Some(new) = crate::agent::new_window_of(&found.name, &before) {
-                    break Some(new.hwnd);
-                }
-                if since.elapsed() >= OPEN_WAIT || (page.is_some() && had.is_some()) {
-                    break had;
-                }
-                std::thread::sleep(Duration::from_millis(150));
-            };
-            if let Some(window) = shown {
-                let in_front = act::bring_to_front(window);
-                info!(
-                    "opened \"{}\"; brought to the front: {in_front}",
-                    found.name
-                );
-            }
+            let only_had = page.is_some() && had.is_some();
+            // After the answer: a request that was dropped keeps nobody waiting for this window.
+            let (name, mine) = (
+                found.name.clone(),
+                OPENED.fetch_add(1, Ordering::SeqCst) + 1,
+            );
+            std::thread::Builder::new()
+                .name("opened".into())
+                .spawn(move || bring_opened(&name, &before, had, only_had, mine))
+                .context("starting a thread for the app's window")?;
             Reply::Done { used: found.name }
         }
         Request::Keys { window, text } => {
@@ -1718,7 +1740,8 @@ mod tests {
             new: false,
         };
         // The Start menu's list, slow the first time, and then the wait for the window.
-        assert!(open.time_to_answer() > OPEN_WAIT + ANSWER_TIMEOUT);
+        assert!(open.time_to_answer() > ANSWER_TIMEOUT);
+        assert!(crate::agent::NEW_WINDOW_WAIT > OPEN_WAIT);
         assert_eq!(Request::Front.time_to_answer(), ANSWER_TIMEOUT);
         // A message from a host that does not know `new`.
         let old: Request = serde_json::from_str(r#"{"ask":"open","app":"Notepad"}"#).unwrap();

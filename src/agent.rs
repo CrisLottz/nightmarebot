@@ -361,10 +361,11 @@ fn steps_until_the_end(
                 return Ok(Ending::Cancelled);
             }
         }
-        let mut snapshot = match screen::read(&mut window, MAX_ELEMENTS, blocked) {
+        let mut snapshot = match screen::read(&mut window, MAX_ELEMENTS, blocked, &flags.cancel) {
             Ok(snapshot) => snapshot,
             // A tab went to a page that must not be read, by a step or by the user's own hand.
             Err(e) if e.is::<OffLimits>() => return Ok(Ending::Stopped(e.to_string())),
+            Err(_) if flags.cancel.load(Ordering::Relaxed) => return Ok(Ending::Cancelled),
             // The window went away while the task waited (a pause, a long step): it goes on in
             // the one in front, if any.
             Err(e) => {
@@ -384,7 +385,7 @@ fn steps_until_the_end(
                 );
                 window = front;
                 queue.clear();
-                match screen::read(&mut window, MAX_ELEMENTS, blocked) {
+                match screen::read(&mut window, MAX_ELEMENTS, blocked, &flags.cancel) {
                     Err(e) if e.is::<OffLimits>() => return Ok(Ending::Stopped(e.to_string())),
                     read => read?,
                 }
@@ -2203,8 +2204,9 @@ fn open_in_vm(
     Err(say.app_not_front.replace("{app}", &name))
 }
 
-/// How long another window of an app has to come forward in a VM, after its agent opened it.
-const NEW_WINDOW_WAIT: Duration = Duration::from_secs(3);
+/// How long another window of an app has to come forward in a VM, once its agent started it: the
+/// agent waits less than this for it.
+pub(crate) const NEW_WINDOW_WAIT: Duration = Duration::from_secs(7);
 
 /// Whether a window is one of the app called `name` in the Start menu or by people
 /// (`is_window_of`, and the apps every Windows has by their program). The desktop and the taskbar
@@ -2329,7 +2331,7 @@ fn wait_for_controls(window: &mut ForegroundWindow, flags: &Flags, blocked: Bloc
     let since = Instant::now();
     let mut last = usize::MAX;
     while since.elapsed() < CONTROLS_WAIT && !flags.cancel.load(Ordering::Relaxed) {
-        let count = match screen::read(window, MAX_ELEMENTS, blocked) {
+        let count = match screen::read(window, MAX_ELEMENTS, blocked, &flags.cancel) {
             Ok(read) => read.elements.len(),
             // The run stops on it when it comes to read the window.
             Err(e) if e.is::<OffLimits>() => return,

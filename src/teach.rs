@@ -4,6 +4,7 @@
 //! rectangle. A screenshot goes to the model only when the list is too short or nothing in it
 //! fits (canvas apps, games, some Electron apps).
 
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use anyhow::Result;
@@ -56,7 +57,12 @@ pub struct Question<'a> {
     pub exclude: Vec<(&'a str, &'a str)>,
     /// Why the window must not be looked at, if it comes to that.
     pub blocked: Blocked<'a>,
+    /// Set when the user drops the question.
+    pub cancel: &'a AtomicBool,
 }
+
+/// For a question that nothing drops.
+static NEVER: AtomicBool = AtomicBool::new(false);
 
 impl<'a> Question<'a> {
     pub fn new(request: &'a str, lang: Language) -> Self {
@@ -68,6 +74,7 @@ impl<'a> Question<'a> {
             lessons: None,
             exclude: Vec::new(),
             blocked: &|_| None,
+            cancel: &NEVER,
         }
     }
 }
@@ -81,7 +88,7 @@ pub fn find(
 ) -> Result<Option<Found>> {
     let started = Instant::now();
     let window_rect = window.rect;
-    let mut snapshot = screen::read(&mut window, MAX_ELEMENTS, q.blocked)?;
+    let mut snapshot = screen::read(&mut window, MAX_ELEMENTS, q.blocked, q.cancel)?;
     if !q.exclude.is_empty() {
         snapshot
             .elements

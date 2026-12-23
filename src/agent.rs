@@ -515,10 +515,10 @@ fn steps_until_the_end(
                             let search = enter
                                 && typed.is_some_and(|t| {
                                     t.action != "keys"
-                                        && snapshot.elements.iter().any(|e| {
-                                            t.name.as_deref() == Some(e.name.as_str())
-                                                && is_search_field(e.kind, &e.name)
-                                        })
+                                        && t.name
+                                            .as_deref()
+                                            .and_then(|name| named(&snapshot.elements, name))
+                                            .is_some_and(|e| is_search_field(e.kind, &e.name))
                                 });
                             // Typed with keys, or not typed in this plan, the field Enter goes
                             // to is only known once it has the focus: nothing is made ahead.
@@ -1556,10 +1556,14 @@ fn plan_spot(step: &Step, window: &Rect) -> Result<Planned, String> {
 /// A model not held to the list's names (Claude) may copy the whole line, `combobox "Search"`, or
 /// the name in quotes: the kind then picks among elements of that name.
 fn named<'a>(elements: &'a [UiElement], name: &str) -> Option<&'a UiElement> {
+    let names = crate::brain::step_names(elements);
+    // The numbered name is one element's; without its number, any of that name (as in a lesson).
     let of = |wanted: &str| -> Vec<&'a UiElement> {
         elements
             .iter()
-            .filter(|e| crate::brain::step_name(e) == wanted)
+            .zip(&names)
+            .filter(|(e, name)| *name == wanted || crate::brain::step_name(e) == wanted)
+            .map(|(e, _)| e)
             .collect()
     };
     let mut all = of(name);
@@ -3174,6 +3178,56 @@ mod tests {
         assert!(note.contains("no longer in it: tab, button"), "{note}");
         assert_eq!(what_changed(&list(2), &list(2)), None);
         assert_eq!(what_changed(&list(1), &list(9)), None, "another view");
+    }
+
+    /// Three tabs, two of them with the same name, each with its own "Close Tab" inside.
+    fn three_tabs() -> Vec<UiElement> {
+        let mut list = Vec::new();
+        for (i, name) in ["Notes", "Shell", "Shell"].into_iter().enumerate() {
+            let left = 100 * i as i32;
+            let mut tab = element(list.len() + 1, "tab", name);
+            tab.rect = Rect {
+                left,
+                top: 0,
+                right: left + 100,
+                bottom: 30,
+            };
+            let mut close = element(list.len() + 2, "button", "Close Tab");
+            close.rect = Rect {
+                left: left + 80,
+                top: 5,
+                right: left + 95,
+                bottom: 25,
+            };
+            list.extend([tab, close]);
+        }
+        list
+    }
+
+    #[test]
+    fn controls_of_the_same_name_are_told_apart() {
+        let list = three_tabs();
+        let names = crate::brain::step_names(&list);
+        assert_eq!(
+            names,
+            [
+                "Notes",
+                "Close Tab (1 of 3)",
+                "Shell (1 of 2)",
+                "Close Tab (2 of 3)",
+                "Shell (2 of 2)",
+                "Close Tab (3 of 3)"
+            ]
+        );
+        let id = |name: &str| named(&list, name).map(|e| e.id);
+        assert_eq!(id("Close Tab (3 of 3)"), Some(6));
+        assert_eq!(id("button \"Close Tab (2 of 3)\""), Some(4));
+        // Without a number, the first; a number that is no longer there, none.
+        assert_eq!(id("Close Tab"), Some(2));
+        assert_eq!(id("Close Tab (4 of 4)"), None);
+        assert!(is_risky_control(
+            named(&list, "Close Tab (3 of 3)").unwrap()
+        ));
     }
 
     #[test]

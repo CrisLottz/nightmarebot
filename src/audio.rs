@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
+use crate::talk::Talk;
+
 /// Whisper's sample rate.
 pub const RATE: u32 = 16_000;
 
@@ -321,15 +323,20 @@ const LOUD_ROOM: f32 = -50.0;
 /// its start.
 const VOICE_RANGE: f32 = 12.0;
 
-/// An energy-based voice-activity detector. It follows the room's noise floor and calls a
-/// 20 ms frame speech when it is 10 dB above that floor (and above -50 dBFS).
+/// Under this level (dBFS) nothing is taken for speech, whatever the model says: a voice in
+/// another room.
+const FAINT: f32 = -60.0;
+
+/// Tells when a request begins and when it is over. A 20 ms frame is speech when a small model
+/// says that somebody talks (`listening_for_a_voice`); without it, when it is 10 dB above the
+/// room's noise floor (and above -50 dBFS).
 ///
 /// The request is over after `end_silence` without speech. Over music that would never come, or
 /// come too soon, so there:
 ///
 /// - The floor is the quietest moment of the last 3 s, so sound that goes on becomes the room.
-/// - The silence is a third longer, since the soft parts of the words are under the music and
-///   a pause seems longer than it is.
+/// - Without the model, the silence is a third longer, since the soft parts of the words are
+///   under the music and a pause seems longer than it is.
 /// - The request is over too when, for twice `end_silence`, nothing came near the level of the
 ///   voice so far: what is still heard is somebody else, such as a TV.
 pub struct Vad {
@@ -349,6 +356,7 @@ pub struct Vad {
     away: u32,
     /// The request is over: it stays so, whatever comes after.
     done: bool,
+    talk: Option<Talk>,
 }
 
 impl Vad {
@@ -368,7 +376,14 @@ impl Vad {
             near_run: 0,
             away: 0,
             done: false,
+            talk: None,
         }
+    }
+
+    /// With the model that tells a voice from other sounds, when it loads.
+    pub fn listening_for_a_voice(mut self, rate: u32) -> Self {
+        self.talk = Talk::new(rate);
+        self
     }
 
     /// Where speech started, in samples from the first one fed, once it has.
@@ -402,13 +417,23 @@ impl Vad {
         self.pending.extend_from_slice(samples);
         while self.pending.len() >= self.frame {
             let frame: Vec<f32> = self.pending.drain(..self.frame).collect();
-            self.hear(level_db(&frame));
+            let talks = self.talk.as_mut().map(|talk| talk.hear(&frame));
+            let talks = match talks {
+                Some(Err(e)) => {
+                    log::warn!("the voice detector failed, so loudness tells a voice: {e:#}");
+                    self.talk = None;
+                    None
+                }
+                Some(Ok(talks)) => Some(talks),
+                None => None,
+            };
+            self.hear(level_db(&frame), talks);
         }
         self.state()
     }
 
-    /// Takes one frame, by its level.
-    fn hear(&mut self, db: f32) {
+    /// Takes one frame, by its level and whether somebody talks in it, when the model knows.
+    fn hear(&mut self, db: f32, talks: Option<bool>) {
         self.levels.push_back(db);
         if self.levels.len() > ROOM_FRAMES {
             self.levels.pop_front();
@@ -417,13 +442,18 @@ impl Vad {
         let near = self
             .voice_db()
             .is_some_and(|voice| db > voice - VOICE_RANGE);
-        if db > (floor + 10.0).max(-50.0) {
+        let speech = match talks {
+            Some(talks) => talks && db > FAINT,
+            None => db > (floor + 10.0).max(-50.0),
+        };
+        if speech {
             self.speech_run += 1;
             self.silence_run = 0;
             self.voice[(db + 100.0).clamp(0.0, 99.0) as usize] += 1;
             if self.started_at.is_none() && self.speech_run >= RUN {
-                // Speech began three frames ago.
-                self.started_at = Some(self.seen.saturating_sub(2 * self.frame));
+                // Speech began three frames ago, and the model says so up to three pieces late.
+                let late = if talks.is_some() { 7 } else { 2 };
+                self.started_at = Some(self.seen.saturating_sub(late * self.frame));
             }
         } else {
             self.speech_run = 0;
@@ -441,7 +471,7 @@ impl Vad {
         } else {
             self.away + 1
         };
-        let silence = if floor > LOUD_ROOM {
+        let silence = if floor > LOUD_ROOM && talks.is_none() {
             self.end_frames * 4 / 3
         } else {
             self.end_frames
@@ -449,11 +479,12 @@ impl Vad {
         self.done |= self.silence_run >= silence || self.away >= 2 * self.end_frames;
     }
 
-    /// The level of the voice so far, in dBFS: what its loudest tenth is over. `None` before any
-    /// speech.
+    /// The level of the voice so far, in dBFS: what its loudest tenth is over, or its loudest
+    /// twentieth with the model, which also hears its soft parts. `None` before any speech.
     fn voice_db(&self) -> Option<f32> {
         let frames: u32 = self.voice.iter().sum();
-        let mut louder = (frames / 10).max(4).min(frames.checked_sub(1)?);
+        let part = if self.talk.is_some() { 20 } else { 10 };
+        let mut louder = (frames / part).max(4).min(frames.checked_sub(1)?);
         for (level, &count) in self.voice.iter().enumerate().rev() {
             if louder < count {
                 return Some(level as f32 - 100.0);
@@ -884,6 +915,49 @@ mod tests {
         let heard = over(&tv, &[pause(0.3), talk(2.0, -15.0)]);
         let end = ends(after_the_name(-62.0), &heard);
         assert!(end.is_some_and(|t| (2.9..4.8).contains(&t)), "{end:?}");
+    }
+
+    /// "Close the third tab, please", in a synthetic voice at this level (dBFS).
+    fn request(db: f32) -> Vec<f32> {
+        let (said, rate) = parse_wav(include_bytes!("../vad/request.wav")).unwrap();
+        assert_eq!(rate, VAD_RATE);
+        let louder = 10f32.powf(db / 20.0) / rms(&said);
+        said.iter().map(|s| s * louder).collect()
+    }
+
+    #[test]
+    fn the_model_tells_a_voice_from_a_sound_as_loud() {
+        let listening = |known: Option<f32>| {
+            Vad::new(VAD_RATE, Duration::from_millis(900))
+                .with_floor(known)
+                .listening_for_a_voice(VAD_RATE)
+        };
+        let said = request(-20.0);
+        let over_at = 0.5 + said.len() as f32 / VAD_RATE as f32;
+        for (room, known) in [
+            (quiet(9.0), Some(-62.0)),
+            (music(9.0, -22.0), Some(-62.0)),
+            (music(9.0, -22.0), None),
+            (noise(VAD_RATE, 9.0, 0.03), None),
+        ] {
+            let mut vad = listening(known);
+            assert_eq!(vad.feed(&room[..VAD_RATE as usize / 2]), Voice::Waiting);
+            let heard = over(&room, &[pause(0.5), said.clone()]);
+            let end = ends(listening(known), &heard);
+            assert!(
+                end.is_some_and(|t| (over_at + 0.6..over_at + 1.4).contains(&t)),
+                "known {known:?}: {end:?}, said until {over_at}"
+            );
+        }
+        // Nobody talks: music alone is not a request.
+        assert_eq!(listening(None).feed(&music(6.0, -20.0)), Voice::Waiting);
+        // Said at once after the hotkey, with a room not known yet.
+        let mut vad = listening(None);
+        vad.feed(&over(&quiet(3.0), &[said]));
+        assert!(
+            vad.speech_start()
+                .is_some_and(|s| s < VAD_RATE as usize / 4)
+        );
     }
 
     #[test]

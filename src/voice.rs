@@ -2229,7 +2229,9 @@ impl Assistant {
         // Until the end of the function: what plays is down while the user talks.
         let _quieter = (self.config.media.lower_while_listening && media::anything_playing())
             .then(Quieter::while_listening);
-        let mut vad = Vad::new(rate, END_SILENCE).with_floor(floor);
+        let mut vad = Vad::new(rate, END_SILENCE)
+            .with_floor(floor)
+            .listening_for_a_voice(rate);
         let mut recorded = Vec::with_capacity(rate as usize * 8);
         let max = Duration::from_secs(self.config.max_listen_seconds.max(2));
         let started = Instant::now();

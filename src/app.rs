@@ -384,6 +384,7 @@ pub fn run(config_path: PathBuf) -> Result<()> {
     add_tray_icon();
     // A volume left down when Wayfinder was closed in the middle of a request.
     std::thread::spawn(crate::quieter::put_back);
+    std::thread::spawn(crate::talk::warm_up);
     // The first run, or a path gone: the settings window opens on what this PC needs.
     if loaded.is_ok() && crate::setup::is_needed(&config) {
         info!("something Wayfinder needs is missing: the setup opens");

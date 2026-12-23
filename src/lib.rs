@@ -42,6 +42,7 @@ pub mod speech;
 pub mod strings;
 #[cfg(test)]
 mod stub;
+pub mod talk;
 pub mod teach;
 pub mod text;
 pub mod tts;

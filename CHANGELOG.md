@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- "Do it" can type a long text: a step that did not fit is asked for again with more room, instead of failing over about 300 words (#238, closes #189).
 - A chat or a mail whose first words hold "ok", "yes" or "sí" opens without waiting for your click (#237, closes #179).
 - "Cambia el tema" with a settings window in front changes the theme, not the song, and "play" alone no longer opens a player when there is none (#236, closes #184).
 - "Close the tab" works by voice: Wayfinder says which tab or window it will close and a plain "yes" closes it, with no click needed (#234, closes #223).

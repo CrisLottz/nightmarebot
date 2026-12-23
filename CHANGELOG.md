@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- Esc, Shift and the keys that pause a task now work when a program remaps your keyboard, and a Shift left pressed earlier is no longer taken for a tap (#218, closes #130).
 - Opening an app that is already open in a VM now brings its window forward instead of failing, and the first app opened in a VM has more time before the connection is given up (#217, closes #129).
 - Locking the PC now drops the request that was running and stops listening for the name; unlocking it listens again (#216, closes #128).
 - A VM that disconnects no longer risks closing another connection of Wayfinder's (#215, closes #127).

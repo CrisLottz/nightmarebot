@@ -58,7 +58,7 @@ use crate::overlay::{self, Overlay, Remote};
 use crate::strings::{self, Strings};
 use crate::uia::{self, ForegroundWindow, Rect};
 use crate::voice::{Assistant, CLICK_WINDOW, Flags, Mode, Phase};
-use crate::{autostart, guest, icon, logged, tts, wake};
+use crate::{act, autostart, guest, icon, logged, tts, wake};
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_PHASE: u32 = WM_APP + 2;
@@ -983,9 +983,37 @@ unsafe extern "system" fn gate_mouse_hook(code: i32, wparam: WPARAM, lparam: LPA
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
-/// A physical key during "do it": a key on its own pauses the task (a shortcut with Ctrl, Alt or
-/// Win does not, so the hotkeys work); on a risky step that waits for a key, that key confirms it
-/// and any other is a no.
+/// Who sent a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyFrom {
+    Keyboard,
+    /// A program that is not Wayfinder: one that remaps the keyboard, the on-screen keyboard, a
+    /// remote desktop. What the user does goes through it, so it counts as theirs, except to
+    /// confirm a risky step.
+    Program,
+    /// Wayfinder itself (see `act::OWN_INPUT`).
+    Wayfinder,
+}
+
+fn key_from(injected: bool, mark: usize) -> KeyFrom {
+    match (injected, mark) {
+        (true, act::OWN_INPUT) => KeyFrom::Wayfinder,
+        (true, _) => KeyFrom::Program,
+        (false, _) => KeyFrom::Keyboard,
+    }
+}
+
+/// What a key is to a risky step that waits for `wanted` (0: for a click): that key confirms it
+/// and any other is a no. The right key from a program is neither: only the user's own hand on
+/// the keyboard confirms.
+fn key_confirms(vk: u32, wanted: u32, from: KeyFrom) -> Option<bool> {
+    let right = wanted != 0 && vk == wanted;
+    match from {
+        KeyFrom::Program if right => None,
+        _ => Some(right),
+    }
+}
+
 /// Shift pressed and let go alone, quickly, while a task runs: the user has something to say.
 /// Shift with another key (a capital letter, Shift+click) is not a tap.
 fn shift_tap(vk: u32, message: u32, time: u32) {
@@ -1024,7 +1052,9 @@ fn shift_tap(vk: u32, message: u32, time: u32) {
     }
 }
 
-fn gate_key(vk: u32) {
+/// A key of the user's during "do it": a key on its own pauses the task (a shortcut with Ctrl, Alt
+/// or Win does not, so the hotkeys work); on a risky step it answers it (see `key_confirms`).
+fn gate_key(vk: u32, from: KeyFrom) {
     const MODIFIERS: [u16; 9] = [0x10, 0x11, 0x12, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5];
     if MODIFIERS.contains(&(vk as u16)) || vk == 0x5B || vk == 0x5C {
         return;
@@ -1038,8 +1068,10 @@ fn gate_key(vk: u32) {
             }
         }
         GATE_CONFIRM => {
-            let key = CONFIRM_KEY.load(Ordering::Relaxed);
-            post(WM_CONFIRM, if key != 0 && vk == key { 1 } else { 2 });
+            let wanted = CONFIRM_KEY.load(Ordering::Relaxed);
+            if let Some(yes) = key_confirms(vk, wanted, from) {
+                post(WM_CONFIRM, if yes { 1 } else { 2 });
+            }
         }
         _ => {}
     }
@@ -1114,6 +1146,10 @@ fn set_hook(on: bool) {
     let current = HOOK.load(Ordering::Relaxed);
     unsafe {
         if on && current == 0 {
+            // What was seen before the hook was last taken off is no longer so.
+            SHIFT_DOWN.store(GetAsyncKeyState(0x10) < 0, Ordering::Relaxed);
+            SHIFT_ALONE.store(false, Ordering::Relaxed);
+            SHIFT_HELD.store(false, Ordering::Relaxed);
             let module = GetModuleHandleW(None).ok();
             match SetWindowsHookExW(
                 WH_KEYBOARD_LL,
@@ -1178,23 +1214,24 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
-/// Takes the physical Esc that is Wayfinder's (see `Esc`) and tells the main window. Keys sent by
-/// programs (including Wayfinder's own) pass through.
+/// Takes the Esc that is Wayfinder's (see `Esc`) and tells the main window. Wayfinder's own keys pass
+/// through unseen; those of other programs count as the user's (see `KeyFrom`).
 unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        let physical = (info.flags & LLKHF_INJECTED).0 == 0;
+        let from = key_from((info.flags & LLKHF_INJECTED).0 != 0, info.dwExtraInfo);
+        let users = from != KeyFrom::Wayfinder;
         let message = wparam.0 as u32;
-        if physical
+        if users
             && info.vkCode != VK_ESCAPE.0 as u32
             && (message == WM_KEYDOWN || message == WM_SYSKEYDOWN)
         {
-            gate_key(info.vkCode);
+            gate_key(info.vkCode, from);
         }
-        if physical {
+        if users {
             shift_tap(info.vkCode, message, info.time);
         }
-        if info.vkCode == VK_ESCAPE.0 as u32 && physical {
+        if info.vkCode == VK_ESCAPE.0 as u32 && users {
             let pressed = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
             let mut esc = ESC.get();
             let what = esc.key(pressed, info.time, phase(), tts::speaking());
@@ -1921,6 +1958,27 @@ mod tests {
         let running = Running::open(short.id()).unwrap();
         assert!(running.ended_within(Duration::from_secs(20)));
         assert!(matches!(short.try_wait(), Ok(Some(_))), "it had ended");
+    }
+
+    #[test]
+    fn only_wayfinders_own_keys_are_not_the_users() {
+        assert_eq!(key_from(false, 0), KeyFrom::Keyboard);
+        assert_eq!(key_from(true, act::OWN_INPUT), KeyFrom::Wayfinder);
+        // A program that remaps the keyboard sends the keys itself, with a mark of its own or none.
+        assert_eq!(key_from(true, 0), KeyFrom::Program);
+        assert_eq!(key_from(true, 0x110), KeyFrom::Program);
+    }
+
+    #[test]
+    fn a_risky_step_is_confirmed_only_from_the_keyboard() {
+        let enter = 0x0D;
+        assert_eq!(key_confirms(enter, enter, KeyFrom::Keyboard), Some(true));
+        assert_eq!(key_confirms(enter, enter, KeyFrom::Program), None);
+        // Any other key is a no, whoever sends it.
+        assert_eq!(key_confirms(0x41, enter, KeyFrom::Keyboard), Some(false));
+        assert_eq!(key_confirms(0x41, enter, KeyFrom::Program), Some(false));
+        // It waits for a click: no key confirms it.
+        assert_eq!(key_confirms(enter, 0, KeyFrom::Keyboard), Some(false));
     }
 
     #[test]

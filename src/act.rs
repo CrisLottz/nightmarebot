@@ -5,8 +5,9 @@
 //! wrong thing if a window moves. Only when a control offers none of those is a real click sent,
 //! and only when nothing covers the control's centre.
 //!
-//! Everything sent from here is marked by Windows as injected, which is how the safety gate tells
-//! Wayfinder's input from the user's.
+//! Everything sent from here is marked by Windows as injected, and carries Wayfinder's own mark
+//! (`OWN_INPUT`): that is how the safety gate tells Wayfinder's input from the user's, even when
+//! the user's keys come through a program that remaps them.
 
 use std::time::Duration;
 
@@ -665,6 +666,9 @@ fn between(from: (i32, i32), to: (i32, i32), i: i32, n: i32) -> (i32, i32) {
     )
 }
 
+/// What Wayfinder's input carries in `dwExtraInfo`, for its own hooks: "WFND".
+pub const OWN_INPUT: usize = 0x5746_4E44;
+
 /// A mouse event at a screen point, in the absolute coordinates `SendInput` takes.
 fn mouse_at(x: i32, y: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
     let (vx, vy, vw, vh) = unsafe {
@@ -682,6 +686,7 @@ fn mouse_at(x: i32, y: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
                 dx: ((x - vx) as i64 * 65535 / (vw - 1) as i64) as i32,
                 dy: ((y - vy) as i64 * 65535 / (vh - 1) as i64) as i32,
                 dwFlags: MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | flags,
+                dwExtraInfo: OWN_INPUT,
                 ..Default::default()
             },
         },
@@ -801,6 +806,7 @@ fn key(vk: VIRTUAL_KEY, up: bool) -> INPUT {
                 } else {
                     KEYBD_EVENT_FLAGS(0)
                 },
+                dwExtraInfo: OWN_INPUT,
                 ..Default::default()
             },
         },
@@ -852,6 +858,11 @@ pub fn names_a_password(kind: &str, name: &str) -> bool {
 
 /// Types text as Unicode characters, whatever the keyboard layout.
 fn type_text(text: &str) -> Result<()> {
+    send(&typed(text))
+}
+
+/// The key events that type a text.
+fn typed(text: &str) -> Vec<INPUT> {
     let mut inputs = Vec::new();
     for unit in text.encode_utf16() {
         for up in [false, true] {
@@ -865,13 +876,14 @@ fn type_text(text: &str) -> Result<()> {
                         } else {
                             KEYEVENTF_UNICODE
                         },
+                        dwExtraInfo: OWN_INPUT,
                         ..Default::default()
                     },
                 },
             });
         }
     }
-    send(&inputs)
+    inputs
 }
 
 fn send(inputs: &[INPUT]) -> Result<()> {
@@ -991,6 +1003,18 @@ mod tests {
         assert!(took(Ok(())));
         assert!(took(failed(UIA_E_TIMEOUT)));
         assert!(!took(failed(0x8000_4001))); // E_NOTIMPL: the next way is tried
+    }
+
+    #[test]
+    fn everything_sent_carries_wayfinders_mark() {
+        let keys = [key(VK_RETURN, false), key(VK_RETURN, true)];
+        for input in keys.iter().chain(&typed("ñ1")) {
+            assert_eq!(input.r#type, INPUT_KEYBOARD);
+            assert_eq!(unsafe { input.Anonymous.ki }.dwExtraInfo, OWN_INPUT);
+        }
+        assert_eq!(typed("ñ1").len(), 4);
+        let click = mouse_at(10, 10, MOUSEEVENTF_LEFTDOWN);
+        assert_eq!(unsafe { click.Anonymous.mi }.dwExtraInfo, OWN_INPUT);
     }
 
     #[test]

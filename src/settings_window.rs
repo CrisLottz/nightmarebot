@@ -267,11 +267,13 @@ fn respond(config_path: &Path, request: &Request<Vec<u8>>) -> Response<Cow<'stat
         }
         ("POST", "/api/save") => save(config_path, body),
         ("POST", "/api/template/save") => parse::<Template>(body).and_then(|t| {
-            settings::save_template(&t.name, t.config, t.state)?;
+            settings::save_template(&t.name, &t.config, &t.state)?;
             Ok(json!({ "templates": settings::template_names() }))
         }),
-        ("POST", "/api/template/load") => {
-            parse::<Named>(body).and_then(|t| settings::load_template(&t.name))
+        ("POST", "/api/template/load") => parse::<Template>(body)
+            .and_then(|t| settings::load_template(&t.name, &t.config, &t.state)),
+        ("POST", "/api/defaults") => {
+            parse::<Filled>(body).and_then(|t| settings::defaults(&t.config, &t.state))
         }
         ("POST", "/api/template/delete") => parse::<Named>(body).and_then(|t| {
             settings::delete_template(&t.name)?;
@@ -334,6 +336,13 @@ struct Ids {
 #[derive(Deserialize)]
 struct Template {
     name: String,
+    config: Value,
+    state: Value,
+}
+
+/// What the page shows, to be filled with other values.
+#[derive(Deserialize)]
+struct Filled {
     config: Value,
     state: Value,
 }

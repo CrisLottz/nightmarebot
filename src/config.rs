@@ -282,7 +282,7 @@ impl ModelChoice {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LlamaConfig {
     pub server: PathBuf,
@@ -664,11 +664,16 @@ impl State {
         Ok(())
     }
 
-    /// Which of `choices` was picked; the first one when none was, or it is gone.
+    /// Which of `choices` was picked; the first one when none was. When the one picked is gone (or
+    /// has another name), the first that costs nothing: nobody chose a paid one.
     pub fn model_index(&self, choices: &[ModelChoice]) -> usize {
+        if self.model.is_empty() {
+            return 0;
+        }
         choices
             .iter()
             .position(|c| c.name == self.model)
+            .or_else(|| choices.iter().position(|c| !c.is_remote()))
             .unwrap_or(0)
     }
 }

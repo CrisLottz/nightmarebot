@@ -21,7 +21,9 @@ use serde_json::{Map, Value, json};
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table};
 
 use crate::brain::Language;
-use crate::config::{CaptionStyle, Config, ModelChoice, State, config_dir, parse_hotkey};
+use crate::config::{
+    CaptionStyle, Config, ModelChoice, State, WhisperConfig, config_dir, parse_hotkey,
+};
 
 /// The longest a template's name may be.
 const NAME_CHARS: usize = 40;
@@ -50,7 +52,6 @@ pub fn snapshot(config_path: &Path) -> Result<Value> {
     Ok(json!({
         "config": config,
         "state": state,
-        "defaults": defaults(&config, &state),
         "preferences": crate::preferences::load(),
         "templates": template_names(),
         "voices": voices,
@@ -485,11 +486,32 @@ fn to_toml(v: &Value) -> Result<toml_edit::Value> {
     })
 }
 
-/// The settings as they come, except what belongs to this PC or keeps windows private: the
-/// programs and models and their paths, the names' models, the blocked and private windows and
-/// where the session log goes. The chosen model stays too.
-pub fn defaults(current: &Config, state: &State) -> Value {
+/// What the window shows (`config` and `state`), as settings.
+fn of_window(config: &Value, state: &Value) -> Result<(Config, State)> {
+    Ok((
+        serde_json::from_value(config.clone())
+            .context("a setting has a value of the wrong kind")?,
+        serde_json::from_value(state.clone()).context("a menu choice has a wrong value")?,
+    ))
+}
+
+/// The settings as they come, except what `keep_own` keeps of those in the window. The chosen
+/// model stays too.
+pub fn defaults(config: &Value, state: &Value) -> Result<Value> {
+    let (current, state) = of_window(config, state)?;
     let mut config = Config::default();
+    keep_own(&mut config, &current);
+    let state = State {
+        model: state.model,
+        ..State::default()
+    };
+    Ok(json!({ "config": config, "state": state }))
+}
+
+/// Keeps in `config` what belongs to this PC, keeps windows private or guards the user's money:
+/// the programs and models and their paths, the names' models, the blocked and private windows,
+/// where the session log goes and what the paid models may cost.
+fn keep_own(config: &mut Config, current: &Config) {
     config.llama.server = current.llama.server.clone();
     config.llama.model = current.llama.model.clone();
     config.llama.mmproj = current.llama.mmproj.clone();
@@ -504,11 +526,41 @@ pub fn defaults(current: &Config, state: &State) -> Value {
     config.journal.dir = current.journal.dir.clone();
     config.journal.file = current.journal.file.clone();
     config.journal.header = current.journal.header.clone();
-    let state = State {
-        model: state.model.clone(),
-        ..State::default()
+    config.claude = current.claude.clone();
+}
+
+/// A template's settings and menu choices for the window, over what it shows now: what `keep_own`
+/// keeps stays, and how the servers run (this PC's card and ports). Its model is chosen only if
+/// it is still in the list and costs nothing, and its voices if they are not online ones.
+fn from_template(template: (Config, State), current: (Config, State)) -> (Config, State) {
+    let (mut config, mut state) = template;
+    let (own, own_state) = current;
+    keep_own(&mut config, &own);
+    config.whisper = WhisperConfig {
+        vocabulary: config.whisper.vocabulary,
+        ..own.whisper.clone()
     };
-    json!({ "config": config, "state": state })
+    config.llama = own.llama.clone();
+    config.voice.port = own.voice.port;
+    let free = own
+        .model_choices()
+        .iter()
+        .any(|m| m.name == state.model && !m.is_remote());
+    if !free {
+        state.model = own_state.model;
+    }
+    // An online voice sends what is said to its service.
+    for (voice, own) in [
+        (&mut config.voice.english, own.voice.english),
+        (&mut config.voice.spanish, own.voice.spanish),
+        (&mut state.voice_en, own_state.voice_en),
+        (&mut state.voice_es, own_state.voice_es),
+    ] {
+        if voice.starts_with("edge:") {
+            *voice = own;
+        }
+    }
+    (config, state)
 }
 
 /// `%APPDATA%\wayfinder\templates`.
@@ -551,11 +603,9 @@ fn template_file(name: &str) -> Result<PathBuf> {
 }
 
 /// Saves the settings and the menu's choices as shown, under `name` (replacing one with it).
-pub fn save_template(name: &str, config: Value, state: Value) -> Result<()> {
-    let config: Config =
-        serde_json::from_value(config).context("a setting has a value of the wrong kind")?;
+pub fn save_template(name: &str, config: &Value, state: &Value) -> Result<()> {
+    let (config, state) = of_window(config, state)?;
     check(&config)?;
-    let state: State = serde_json::from_value(state).context("a menu choice has a wrong value")?;
     let path = template_file(name)?;
     std::fs::create_dir_all(templates_dir()?)?;
     let body = json!({ "config": config, "state": state });
@@ -563,14 +613,15 @@ pub fn save_template(name: &str, config: Value, state: Value) -> Result<()> {
         .with_context(|| format!("writing {}", path.display()))
 }
 
-/// A template's settings and menu choices. A setting added since it was saved has its default.
-pub fn load_template(name: &str) -> Result<Value> {
+/// A template's settings and menu choices, over the `config` and `state` the window shows (see
+/// `from_template`). A setting added since it was saved has its default.
+pub fn load_template(name: &str, config: &Value, state: &Value) -> Result<Value> {
     let path = template_file(name)?;
     let text =
         std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     let body: Value = serde_json::from_str(&text)?;
-    let config: Config = serde_json::from_value(body["config"].clone())?;
-    let state: State = serde_json::from_value(body["state"].clone())?;
+    let template = of_window(&body["config"], &body["state"])?;
+    let (config, state) = from_template(template, of_window(config, state)?);
     Ok(json!({ "config": config, "state": state }))
 }
 
@@ -818,6 +869,67 @@ claude = \"claude-haiku-5-5\"
     }
 
     #[test]
+    fn a_template_leaves_alone_what_is_of_this_pc_private_or_paid() {
+        let parsed = |text: &str| Config::parse(text).unwrap();
+        let picked = |model: &str, pace| State {
+            model: model.into(),
+            pace,
+            ..State::default()
+        };
+        use crate::config::Pace::{Balanced, Fast};
+        // Saved long ago: another PC's paths, a high limit and nothing blocked yet.
+        let old = "idle_unload_minutes = 5\n\
+                   [llama]\nserver = 'E:\\old\\llama-server.exe'\ncontext = 4096\n\
+                   [whisper]\nvocabulary = [\"Demo\"]\nport = 9001\n\
+                   [claude]\nmonthly_limit_usd = 50\n\
+                   [[models]]\nname = \"Old\"\nmodel = 'E:\\old\\m.gguf'\n";
+        let now = FILE.replace(
+            "hotkey = \"Ctrl+Alt+Space\"",
+            "hotkey = \"Ctrl+Alt+K\"\nblocked_windows = [\"Passwords\"]",
+        ) + "\n[journal]\nprivate = [\"Work\"]\n\n[claude]\nmonthly_limit_usd = 2\n";
+        let load = |template: State, state: State| {
+            from_template((parsed(old), template), (parsed(&now), state))
+        };
+        let (config, state) = load(picked("Old", Fast), picked("Local", Balanced));
+        // What a template is for.
+        assert_eq!(config.idle_unload_minutes, 5);
+        assert_eq!(config.whisper.vocabulary, ["Demo"]);
+        assert_eq!(config.hotkey, Config::default().hotkey);
+        assert_eq!(state.pace, Fast);
+        // What it leaves alone.
+        let own = parsed(&now);
+        assert_eq!(config.blocked_windows, ["Passwords"]);
+        assert_eq!(config.journal.private, ["Work"]);
+        assert_eq!(config.claude.monthly_limit_usd, 2.0);
+        assert_eq!(config.models, own.models);
+        assert_eq!(config.llama, own.llama);
+        assert_eq!(config.whisper.port, own.whisper.port);
+        // Its model is not there any more, or is a paid one: the one chosen now stays.
+        assert_eq!(state.model, "Local");
+        let model =
+            |template: &str, now: &str| load(picked(template, Fast), picked(now, Fast)).1.model;
+        assert_eq!(model("Cloud", "Local"), "Local");
+        assert_eq!(model("Cloud", ""), "");
+        assert_eq!(model("Local", "Cloud"), "Local");
+        assert_eq!(model("", "Cloud"), "Cloud");
+        // An online voice is not chosen by a template either.
+        let voices = State {
+            voice_es: "edge:es-XX-DemoNeural".into(),
+            voice_en: "af_heart".into(),
+            ..State::default()
+        };
+        let own = State {
+            voice_es: "ef_dora".into(),
+            ..State::default()
+        };
+        let state = load(voices, own).1;
+        assert_eq!(
+            (&*state.voice_es, &*state.voice_en),
+            ("ef_dora", "af_heart")
+        );
+    }
+
+    #[test]
     fn the_defaults_keep_what_belongs_to_this_pc() {
         let config = Config::parse(FILE).unwrap();
         let state = State {
@@ -825,7 +937,12 @@ claude = \"claude-haiku-5-5\"
             pace: crate::config::Pace::Fast,
             ..State::default()
         };
-        let d = defaults(&config, &state);
+        let mut config = serde_json::to_value(config).unwrap();
+        config["claude"]["monthly_limit_usd"] = json!(1.5);
+        config["blocked_windows"] = json!(["Passwords"]);
+        let d = defaults(&config, &serde_json::to_value(state).unwrap()).unwrap();
+        assert_eq!(d["config"]["claude"], json!({ "monthly_limit_usd": 1.5 }));
+        assert_eq!(d["config"]["blocked_windows"], json!(["Passwords"]));
         assert_eq!(d["config"]["name"], json!("Wayfinder"));
         assert_eq!(
             d["config"]["llama"]["server"],

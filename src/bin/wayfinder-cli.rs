@@ -728,6 +728,7 @@ fn cmd_cloud_test(config: &Config, name: Option<&str>) -> Result<()> {
             &question,
             SCHEMA,
             false,
+            100,
             &std::sync::atomic::AtomicBool::new(false),
         )?
     };

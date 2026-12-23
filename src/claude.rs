@@ -148,14 +148,16 @@ impl Claude {
     }
 
     /// One question: `system`, then `parts` (text, and a PNG screenshot as a `data:` URL, in the
-    /// shape the local model server takes), answered as JSON that matches `schema`. Returns as
-    /// soon as `cancel` is set.
+    /// shape the local model server takes), answered as JSON that matches `schema`, in about
+    /// `max_tokens`. An answer that needs more comes back as far as it got. Returns as soon as
+    /// `cancel` is set.
     pub fn ask(
         &self,
         system: &str,
         parts: &[Value],
         schema: &str,
         think: bool,
+        max_tokens: u32,
         cancel: &AtomicBool,
     ) -> Result<String> {
         if cancel.load(Ordering::Relaxed) {
@@ -182,7 +184,7 @@ impl Claude {
             }
         }
         // Thinking off answers fastest; a task that asks for thinking gets it.
-        let (thinking, low_effort, room) = Quick::for_model(&self.model).ask(think);
+        let (thinking, low_effort, room) = Quick::for_model(&self.model).ask(think, max_tokens);
         let mut output = OutputConfig::new().format(JsonOutputFormat::new(for_claude(schema)));
         if low_effort {
             output = output.effort(EffortLevel::Low);
@@ -223,7 +225,10 @@ impl Claude {
         match message.stop_reason {
             Some(StopReason::EndTurn) => Ok(message.text()),
             Some(StopReason::Refusal) => bail!("Claude declined to answer"),
-            Some(StopReason::MaxTokens) => bail!("Claude's answer was cut off"),
+            Some(StopReason::MaxTokens) if message.text().is_empty() => {
+                bail!("Claude spent all its room thinking and gave no answer")
+            }
+            Some(StopReason::MaxTokens) => Ok(message.text()),
             // Newer than the SDK's list. What came with it is to be thrown away.
             Some(reason) if reason.as_str() == "schema_enforcement_failed" => {
                 bail!("Claude's answer did not have the form asked for: try again")
@@ -557,17 +562,22 @@ impl Quick {
     }
 
     /// How a question is asked: the thinking setting, whether to ask for low effort, and the room
-    /// for the answer in tokens. What the model thinks takes from that room too.
-    fn ask(self, think: bool) -> (ThinkingConfigParam, bool, i64) {
+    /// in tokens: for an answer of `max_tokens`, and for what the model thinks, which takes from
+    /// it too.
+    fn ask(self, think: bool, max_tokens: u32) -> (ThinkingConfigParam, bool, i64) {
+        let answer = i64::from(max_tokens).max(1024);
         match self {
-            // Within half the room, so the answer has the other half.
-            Quick::OffPlain if think => (ThinkingConfigEnabled::new(2048).into(), false, 4096),
-            _ if think => (ThinkingConfigAdaptive::new().into(), false, 8192),
+            Quick::OffPlain if think => (
+                ThinkingConfigEnabled::new(2048).into(),
+                false,
+                answer + 2048,
+            ),
+            _ if think => (ThinkingConfigAdaptive::new().into(), false, answer + 6144),
             // Low effort: terser answers, which is all a step needs.
-            Quick::Off => (ThinkingConfigDisabled::new().into(), true, 1024),
-            Quick::OffPlain => (ThinkingConfigDisabled::new().into(), false, 1024),
-            Quick::BetweenTools => (ThinkingConfigBetweenTools::new().into(), false, 1024),
-            Quick::ThinkLittle => (ThinkingConfigAdaptive::new().into(), true, 4096),
+            Quick::Off => (ThinkingConfigDisabled::new().into(), true, answer),
+            Quick::OffPlain => (ThinkingConfigDisabled::new().into(), false, answer),
+            Quick::BetweenTools => (ThinkingConfigBetweenTools::new().into(), false, answer),
+            Quick::ThinkLittle => (ThinkingConfigAdaptive::new().into(), true, answer + 3072),
         }
     }
 }
@@ -797,7 +807,14 @@ mod tests {
         let claude = Claude::with(client, None, model, prices, 5.0, ledger).unwrap();
         let hi = [json!({ "type": "text", "text": "hi" })];
         claude
-            .ask("system", &hi, "{}", think, &AtomicBool::new(false))
+            .ask(
+                "system",
+                &hi,
+                "{}",
+                think,
+                if think { 2048 } else { 160 },
+                &AtomicBool::new(false),
+            )
             .unwrap();
         let body: Value = serde_json::from_str(&bodies.lock().unwrap()[0]).unwrap();
         json!([
@@ -917,7 +934,7 @@ mod tests {
     fn ask(claude: &Claude, cancel: &AtomicBool) -> Result<String> {
         let hi = [json!({ "type": "text", "text": "hi" })];
         let schema = r#"{"type":"object","properties":{"reply":{"type":"string"}}}"#;
-        claude.ask("system", &hi, schema, false, cancel)
+        claude.ask("system", &hi, schema, false, 100, cancel)
     }
 
     fn spent(claude: &Claude) -> Spend {

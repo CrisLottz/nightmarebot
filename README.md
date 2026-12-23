@@ -241,8 +241,8 @@ Para calcular la raíz cuadrada, haz clic en el botón 'Raíz cuadrada'.
 A request that starts like a question about the window ("what…", "why…", "explain…", "summarize…", "read me…", "how much / how many…", "¿qué significa…?", "resume…", "léeme…", "¿cuánto…?", "dime…") is answered in words, under the window and out loud, instead of pointing. Questions about where or how to do something ("where…", "how do I…", "what do I click…", "¿dónde…?", "¿cómo…?", "¿qué hago para…?") are done for you, or pointed at when you ask to be taught ("explain to me how…", "enséñame…") or **Do what I ask** is off.
 
 - **What the model sees**: a picture of the window and the text of up to 200 of its controls (8,000 characters at most), so it can quote a figure or an error code exactly. When the window comes out black in a capture, the text alone.
-- **What it says**: only what the window shows or what follows plainly from it (a sum, a meaning, a summary), in at most three short sentences unless you ask for something to be read word for word. When the window does not show the answer, it says so.
-- **What is kept**: the answer may repeat what is on screen, an email or a document, so the log keeps only its length and how long it took, and the session log only the request.
+- **What it says**: only what the window shows or what follows plainly from it (a sum, a meaning, a summary), in at most three short sentences unless you ask for something to be read word for word. A reading that does not fit in one answer ends in "…" where it was cut. When the window does not show the answer, it says so.
+- **What is kept**: the answer may repeat what is on screen, an email or a document, so the log keeps only its length and how long it took, also when something goes wrong with it, and the session log only the request.
 - **How long**: about 1.5–2 s with [Claude](#claude-optional-and-paid), 5–7 s with the local 4B model once it is loaded. A private window is always answered by the local model.
 
 ```text

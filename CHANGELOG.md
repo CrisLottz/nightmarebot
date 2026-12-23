@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- Controls that share a name are numbered for the model ("Close Tab (3 of 3)"), so "the third one" is the third and not the first (#233, closes #225).
 - "Open a new tab" opens one tab, not two: the model is told what its last steps changed in the window (#232, closes #228).
 - A step left to you counts as done only when the window shows a change, so closing something is not taken as done while it is still open (#231, closes #224).
 - The log says when a step it lists was not done because you took over or called (#230, closes #227).

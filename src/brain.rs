@@ -880,8 +880,9 @@ pub fn step_prompt(
         one_line(&snapshot.window.title),
         snapshot.window.process
     );
-    for e in &snapshot.elements {
-        out.push_str(&format!("{} \"{}\"\n", e.kind, step_name(e)));
+    let names = step_names(&snapshot.elements);
+    for (e, name) in snapshot.elements.iter().zip(&names) {
+        out.push_str(&format!("{} \"{name}\"\n", e.kind));
     }
     out.push_str(&values_block(snapshot));
     out.push_str(&others_block(others));
@@ -920,6 +921,8 @@ pub fn step_prompt(
          steps happen in its window; \"done\" when the list shows the task is finished; \"stop\" \
          when it cannot be done. `name` is the element's name alone (without its kind or quotes) for \"click\", \"type\", \"add\" and \"drag\" \
          (and may be one for \"scroll\"), the window for \"switch\", otherwise null. \
+         Names that end in \"(2 of 3)\" are shared by several elements, numbered in the order of \
+         the list: write the number too. \
          Do it in as few steps as possible. In `then`, list the steps that follow this one in \
          this same window when you do not need to see the window again first (several clicks \
          of a form, fields to fill, keys and then a button), at most {MAX_THEN}, each with \
@@ -1030,9 +1033,16 @@ fn values_block(snapshot: &UiSnapshot) -> String {
     let quoted = |text: String| serde_json::to_string(&text).unwrap_or_default();
     let mut out = String::new();
     let mut known = Vec::new();
+    let names = step_names(&snapshot.elements);
     for t in shown_texts(snapshot) {
         known.push(t.element.id);
-        let field = format!("{} \"{}\"", t.element.kind, step_name(t.element));
+        let name = snapshot
+            .elements
+            .iter()
+            .zip(&names)
+            .find(|(e, _)| e.id == t.element.id)
+            .map_or_else(|| step_name(t.element), |(_, name)| name.clone());
+        let field = format!("{} \"{name}\"", t.element.kind);
         if t.whole {
             out.push_str(&format!("{field} holds: {}\n", quoted(t.text.into())));
             continue;
@@ -1187,11 +1197,34 @@ pub fn step_name(e: &crate::uia::UiElement) -> String {
     }
 }
 
+/// The name of each element of a list, for "do it": as `step_name`, and numbered when others of
+/// its kind have the same (`Close Tab (2 of 3)`), so that one of them can be chosen. Plain texts
+/// are only read, and stay as they are.
+pub fn step_names(elements: &[crate::uia::UiElement]) -> Vec<String> {
+    let mut all: std::collections::HashMap<(&str, &str), usize> = Default::default();
+    for e in elements {
+        *all.entry((e.kind, e.name.as_str())).or_default() += 1;
+    }
+    let mut so_far: std::collections::HashMap<(&str, &str), usize> = Default::default();
+    elements
+        .iter()
+        .map(|e| {
+            let name = step_name(e);
+            let of = all[&(e.kind, e.name.as_str())];
+            if of < 2 || e.kind == "text" || e.name.trim().is_empty() {
+                return name;
+            }
+            let n = so_far.entry((e.kind, e.name.as_str())).or_default();
+            *n += 1;
+            format!("{name} ({n} of {of})")
+        })
+        .collect()
+}
+
 /// The names the model may answer with, each once.
 fn element_names(snapshot: &UiSnapshot) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
-    for e in &snapshot.elements {
-        let name = step_name(e);
+    for name in step_names(&snapshot.elements) {
         if !names.contains(&name) {
             names.push(name);
         }

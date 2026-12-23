@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- The log says when a step it lists was not done because you took over or called (#230, closes #227).
 - A headset that is not connected is in the log once, instead of one warning every 5 seconds (#229, closes #226).
 - A VM whose agent is another version is now in the log once, instead of one warning every second (#222, closes #88).
 - The tests of the keys that are left to the user no longer depend on what has the keyboard focus on the PC that runs them (#221, closes #82).

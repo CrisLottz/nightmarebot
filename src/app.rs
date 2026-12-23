@@ -55,6 +55,7 @@ use windows::core::{HSTRING, PCWSTR, w};
 use crate::agent::{Confirmation, Gate};
 use crate::claude::Spend;
 use crate::config::{self, CaptionSize, CaptionStyle, Config, Pace, State, data_dir};
+use crate::occupied::By;
 use crate::overlay::{self, Overlay, Remote};
 use crate::strings::{self, Strings};
 use crate::uia::{self, ForegroundWindow, Rect};
@@ -121,6 +122,7 @@ const ID_CLEAR: usize = 12;
 const ID_THINK: usize = 13;
 const ID_FINISH: usize = 14;
 const ID_WAKE_MEDIA: usize = 15;
+const ID_WAKE_OCCUPIED: usize = 16;
 /// "Language you speak": detect it, Spanish, English.
 const ID_SPEECH: usize = 20;
 const SPEECH_CHOICES: [&str; 2] = ["es", "en"];
@@ -1442,6 +1444,27 @@ fn show_menu(hwnd: HWND) {
                     MF_CHECKED
                 };
                 item(menu, MF_STRING | check, ID_WAKE_MEDIA, ui.wake_during_media);
+                let check = if State::load().wake_when_occupied {
+                    MF_CHECKED
+                } else {
+                    Default::default()
+                };
+                item(
+                    menu,
+                    MF_STRING | check,
+                    ID_WAKE_OCCUPIED,
+                    ui.wake_when_occupied,
+                );
+                let why = wake::let_go().map(|why| match why {
+                    wake::LetGo::Media => ui.let_go_media.to_string(),
+                    wake::LetGo::Occupied(By::Microphone(app)) => {
+                        ui.let_go_microphone.replace("{app}", &app)
+                    }
+                    wake::LetGo::Occupied(By::Game(app)) => ui.let_go_game.replace("{app}", &app),
+                });
+                if let Some(why) = why {
+                    item(menu, MF_STRING | MF_GRAYED, 0, &why);
+                }
             }
         }
         if config.voice.speak {
@@ -1567,6 +1590,23 @@ fn show_menu(hwnd: HWND) {
             );
             if let Err(e) = (State {
                 wake_media_off,
+                ..state
+            })
+            .save()
+            {
+                warn!("could not save the menu's state: {e:#}");
+            }
+        }
+        ID_WAKE_OCCUPIED => {
+            // Read by the listener every few seconds, as the one above.
+            let state = State::load();
+            let wake_when_occupied = !state.wake_when_occupied;
+            info!(
+                "listening for the name in calls and games: {}",
+                if wake_when_occupied { "on" } else { "off" }
+            );
+            if let Err(e) = (State {
+                wake_when_occupied,
                 ..state
             })
             .save()

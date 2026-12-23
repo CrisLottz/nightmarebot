@@ -703,7 +703,7 @@ const MIC_SILENT: Duration = Duration::from_secs(3);
 /// How often the listener checks that the microphone still sends sound, and whether another one
 /// should be used.
 const MIC_CHECK: Duration = Duration::from_secs(5);
-/// How often it checks whether media plays, when the menu says not to listen during it.
+/// How often it checks whether there is a reason to let the microphone go.
 const MEDIA_CHECK: Duration = Duration::from_secs(2);
 /// How often it tries again to download its models, when there was no network for it.
 const DOWNLOAD_AGAIN: Duration = Duration::from_secs(30);
@@ -746,30 +746,83 @@ fn keep_trying<T>(
     None
 }
 
-/// Whether the microphone should be let go now: media plays and the menu turned off listening
-/// for the name during it.
-fn release_for_media() -> bool {
-    crate::config::State::load().wake_media_off && crate::media::anything_playing()
+/// What the microphone is let go for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LetGo {
+    Media,
+    Occupied(crate::occupied::By),
 }
 
-/// Lets the microphone go while media plays: a Bluetooth headset with its microphone open plays
+/// What it is let go for now, for the menu to say; `None` while it is listened to.
+static LET_GO: Mutex<Option<LetGo>> = Mutex::new(None);
+
+pub fn let_go() -> Option<LetGo> {
+    LET_GO.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Whether the microphone should be let go now: another app uses it or a game fills the screen,
+/// unless the menu says to listen then too; or media plays and the menu turned off listening for
+/// the name during it.
+fn reason_to_let_go() -> Option<LetGo> {
+    let state = crate::config::State::load();
+    let occupied = || crate::occupied::now().map(LetGo::Occupied);
+    (!state.wake_when_occupied)
+        .then(occupied)
+        .flatten()
+        .or_else(|| {
+            (state.wake_media_off && crate::media::anything_playing()).then_some(LetGo::Media)
+        })
+}
+
+/// A reason counts once it is there in two checks in a row: an app that tries the microphone for
+/// a moment does not take it away.
+fn lasts(seen: &mut bool, now: Option<LetGo>) -> Option<LetGo> {
+    let before = std::mem::replace(seen, now.is_some());
+    now.filter(|why| before || *why == LetGo::Media)
+}
+
+/// Lets the microphone go for as long as there is a reason to. During a call or a game nobody
+/// calls Wayfinder; and while media plays, a Bluetooth headset with its microphone open plays
 /// everything in call quality (mono, muffled), and only goes back to stereo once nothing has the
-/// microphone open. Meanwhile the hotkey opens it for its request. Once nothing plays, or the
+/// microphone open. Meanwhile the hotkey opens it for its request. Once the reason is gone, or the
 /// menu changes, the microphone is opened again; `None` when the listener is stopped first.
-fn wait_out_media(
+fn wait_until_free(
     microphone: &str,
     shared: &Shared,
     stop: &AtomicBool,
     recorder: Recorder,
+    why: LetGo,
 ) -> Option<Recorder> {
     drop(recorder);
     shared.set_listening(false);
-    log::info!("media is playing: the microphone is let go until it stops");
+    let told = match &why {
+        LetGo::Media => "media is playing",
+        LetGo::Occupied(crate::occupied::By::Microphone(_)) => "another app uses the microphone",
+        LetGo::Occupied(crate::occupied::By::Game(_)) => "a game fills the screen",
+    };
+    log::info!("{told}: the microphone is let go until it is over");
+    let said = |why| *LET_GO.lock().unwrap_or_else(|e| e.into_inner()) = why;
+    said(Some(why));
+    let again = open_when_free(microphone, shared, stop, &said);
+    said(None);
+    again
+}
+
+fn open_when_free(
+    microphone: &str,
+    shared: &Shared,
+    stop: &AtomicBool,
+    said: &dyn Fn(Option<LetGo>),
+) -> Option<Recorder> {
     let mut checked_at = Instant::now();
     let mut warned = false;
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(100));
-        if shared.busy() || !due(&mut checked_at, MEDIA_CHECK) || release_for_media() {
+        if shared.busy() || !due(&mut checked_at, MEDIA_CHECK) {
+            continue;
+        }
+        if let Some(why) = reason_to_let_go() {
+            said(Some(why));
             continue;
         }
         match Recorder::start(microphone) {
@@ -777,7 +830,7 @@ fn wait_out_media(
                 // A Shift asked for while it was let go was answered by the request's own
                 // microphone.
                 shared.wanted.store(false, Ordering::Relaxed);
-                log::info!("nothing is playing: listening for the name again");
+                log::info!("the microphone is free: listening for the name again");
                 return Some(recorder);
             }
             Err(e) if !warned => {
@@ -824,6 +877,7 @@ fn listen(
     let mut sound_at = Instant::now();
     let mut checked_at = Instant::now();
     let mut media_at = Instant::now();
+    let mut occupied = false;
     let mut lost = false;
     // The last sound given to the detector (see `KEPT_BEFORE`).
     let mut before = VecDeque::new();
@@ -873,8 +927,14 @@ fn listen(
         }
         if now.duration_since(media_at) >= MEDIA_CHECK {
             media_at = now;
-            if !shared.busy() && release_for_media() {
-                let Some(again) = wait_out_media(microphone, shared, stop, recorder) else {
+            let why = if shared.busy() {
+                None
+            } else {
+                lasts(&mut occupied, reason_to_let_go())
+            };
+            if let Some(why) = why {
+                occupied = false;
+                let Some(again) = wait_until_free(microphone, shared, stop, recorder, why) else {
                     break;
                 };
                 recorder = again;
@@ -1066,6 +1126,20 @@ mod tests {
             assert_eq!(microphone, None);
         }
         assert_eq!(opened.get(), 1, "closed, and not opened again");
+    }
+
+    #[test]
+    fn an_app_that_tries_the_microphone_for_a_moment_does_not_take_it() {
+        let call = || {
+            let app = "call.exe".to_string();
+            Some(LetGo::Occupied(crate::occupied::By::Microphone(app)))
+        };
+        let mut seen = false;
+        assert_eq!(lasts(&mut seen, call()), None);
+        assert_eq!(lasts(&mut seen, None), None);
+        assert_eq!(lasts(&mut seen, call()), None);
+        assert_eq!(lasts(&mut seen, call()), call());
+        assert_eq!(lasts(&mut false, Some(LetGo::Media)), Some(LetGo::Media));
     }
 
     #[test]

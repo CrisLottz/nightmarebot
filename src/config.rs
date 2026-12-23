@@ -530,6 +530,9 @@ pub struct State {
     /// microphone is let go (a Bluetooth headset then keeps its stereo sound) and the hotkey
     /// calls Wayfinder. When nothing plays, the name is listened for as usual.
     pub wake_media_off: bool,
+    /// "Listen for my name in calls and games" was turned on in the menu. Off, the microphone is
+    /// let go while another app uses it or a game fills the screen (see `occupied`).
+    pub wake_when_occupied: bool,
     /// The language picked in the menu, `es` or `en`, for everything: the menu and captions, what
     /// Whisper listens for, the replies and their voice. Empty until one is picked: the interface
     /// language (`ui_language`, or Windows').

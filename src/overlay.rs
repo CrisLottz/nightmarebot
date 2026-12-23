@@ -751,11 +751,23 @@ impl Ui {
                 self.pill_state = None;
                 self.glass = None;
                 self.pill.hide();
-            } else if pill.status.animated() {
+            } else if pill.status.animated()
+                || (self.caption.style == CaptionStyle::Glass
+                    && self
+                        .glass
+                        .as_ref()
+                        .is_some_and(|g| glass_is_old(g.taken, now, self.glass_is_frozen())))
+            {
                 self.draw_pill();
             }
         }
         self.update_timer();
+    }
+
+    /// While the caption is on screen and the overlay shows in captures, a new copy of the screen
+    /// would hold the caption itself: the glass already made is kept.
+    fn glass_is_frozen(&self) -> bool {
+        self.visible_to_capture && self.pill.visible
     }
 
     /// Frames run only while something is on screen.
@@ -801,12 +813,10 @@ impl Ui {
                 }
             }
         };
-        let pad = (6.0 * s) as i32;
-        let ring = Rect {
-            left: target.left - pad,
-            top: target.top - pad,
-            right: target.right + pad,
-            bottom: target.bottom + pad,
+        let around = ring_around(&target, (6.0 * s) as i32);
+        let ring = match point.mark {
+            Mark::Area(_) => within_monitor(&around, &monitor.rect, (2.0 * s) as i32),
+            Mark::Spot { .. } => around,
         };
         let radius = match point.mark {
             Mark::Area(_) => 8.0 * s,
@@ -963,11 +973,9 @@ impl Ui {
                     right: place.right + margin,
                     bottom: place.bottom + margin,
                 };
-                // While the caption is on screen and the overlay shows in captures, a new copy
-                // of the screen would hold the caption itself: keep the glass already made.
-                let frozen = self.visible_to_capture && self.pill.visible;
+                let frozen = self.glass_is_frozen();
                 let fresh = self.glass.as_ref().is_some_and(|g| {
-                    g.area == area && (frozen || g.taken.elapsed() < GLASS_REFRESH)
+                    g.area == area && !glass_is_old(g.taken, Instant::now(), frozen)
                 });
                 if !fresh {
                     let behind = (!frozen)
@@ -1064,6 +1072,11 @@ fn classic_surface(layout: &PillLayout, s: f32) -> Option<Pixmap> {
         stroke(&mut pixmap, &path, PANEL_EDGE, 1.0 * s);
     }
     Some(pixmap)
+}
+
+/// Whether the screen behind the glass is to be copied again: it may have moved since.
+fn glass_is_old(taken: Instant, now: Instant, frozen: bool) -> bool {
+    !frozen && now.duration_since(taken) >= GLASS_REFRESH
 }
 
 /// The room around the glass caption for its shadow (and for the blur to have pixels to take
@@ -1428,6 +1441,31 @@ fn monitor_for(rect: &Rect) -> Monitor {
     }
 }
 
+/// A ring's place: `pad` pixels out from what it goes around.
+fn ring_around(target: &Rect, pad: i32) -> Rect {
+    Rect {
+        left: target.left - pad,
+        top: target.top - pad,
+        right: target.right + pad,
+        bottom: target.bottom + pad,
+    }
+}
+
+/// The part of a ring that fits its monitor, `edge` pixels in so that its line shows. A control
+/// may be far larger than the screen (a table reports the height of all its rows), and the
+/// ring's picture is as large as the ring.
+fn within_monitor(ring: &Rect, monitor: &Rect, edge: i32) -> Rect {
+    // Not `clamp`, which panics on a monitor Windows says nothing of (an empty rectangle).
+    let x = |v: i32| v.max(monitor.left + edge).min(monitor.right - edge);
+    let y = |v: i32| v.max(monitor.top + edge).min(monitor.bottom - edge);
+    Rect {
+        left: x(ring.left),
+        top: y(ring.top),
+        right: x(ring.right),
+        bottom: y(ring.bottom),
+    }
+}
+
 fn union(a: &Rect, b: &Rect) -> Rect {
     Rect {
         left: a.left.min(b.left),
@@ -1621,6 +1659,49 @@ mod tests {
             until: Instant::now(),
         };
         assert_eq!(c.now(), (100.0, 50.0), "no time: it jumps");
+    }
+
+    #[test]
+    fn a_ring_is_never_larger_than_its_monitor() {
+        let monitor = Rect {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        let ring = |left, top, right, bottom| {
+            let target = Rect {
+                left,
+                top,
+                right,
+                bottom,
+            };
+            within_monitor(&ring_around(&target, 6), &monitor, 2)
+        };
+        // A table that reports all its rows, scrolled half way: the part on screen.
+        let table = ring(-1800, -15_000, -200, 15_000);
+        assert_eq!((table.left, table.right), (-1806, -194));
+        assert_eq!((table.top, table.bottom), (2, 1078));
+        // What fits is ringed as it is.
+        let button = ring(-1000, 500, -900, 530);
+        assert_eq!((button.left, button.top), (-1006, 494));
+        assert_eq!((button.right, button.bottom), (-894, 536));
+        // Scrolled out below: nothing larger than the monitor either.
+        let below = ring(-1000, 20_000, -900, 20_030);
+        assert_eq!((below.top, below.bottom), (1078, 1078));
+        // A monitor that went away as it was drawn.
+        let nowhere = within_monitor(&button, &Rect::default(), 2);
+        assert_eq!((nowhere.width(), nowhere.height()), (0, 0));
+    }
+
+    #[test]
+    fn the_glass_is_copied_again_while_it_stays() {
+        let taken = Instant::now();
+        assert!(!glass_is_old(taken, taken, false));
+        assert!(!glass_is_old(taken, taken + GLASS_REFRESH / 2, false));
+        assert!(glass_is_old(taken, taken + GLASS_REFRESH, false));
+        // A copy would hold the caption itself.
+        assert!(!glass_is_old(taken, taken + GLASS_REFRESH * 10, true));
     }
 
     #[test]

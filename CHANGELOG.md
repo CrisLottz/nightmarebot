@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- The glass caption now follows what moves behind it while an answer is shown, and pointing at a very tall list no longer uses hundreds of megabytes (#220, closes #132).
 - A window that failed to be read once is read the fast way again after a while, instead of staying slow until Wayfinder restarts (#219, closes #131).
 - Esc, Shift and the keys that pause a task now work when a program remaps your keyboard, and a Shift left pressed earlier is no longer taken for a tap (#218, closes #130).
 - Opening an app that is already open in a VM now brings its window forward instead of failing, and the first app opened in a VM has more time before the connection is given up (#217, closes #129).

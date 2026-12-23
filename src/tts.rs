@@ -48,7 +48,8 @@ pub const KOKORO_SCRIPT: &str = include_str!("../tts/kokoro_server.py");
 /// voice says what cannot wait.
 const KOKORO_LOAD: Duration = Duration::from_secs(15);
 /// How long the Kokoro server may take to make a part of a reply: a sentence with a local voice,
-/// and all of it with an online one (about 4 s).
+/// and all of it with an online one (about a second, and the server
+/// asks twice when it is late).
 const LOCAL_LIMIT: Duration = Duration::from_secs(20);
 const ONLINE_LIMIT: Duration = Duration::from_secs(10);
 /// A voice that failed is not tried again for this long, so each reply does not wait for it.

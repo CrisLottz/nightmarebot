@@ -302,7 +302,7 @@ Media requests skip the model: Wayfinder knows them by their words and uses Wind
 
 ## Tabs and windows
 
-These skip the model too, so they are done at once and cost nothing:
+These skip the model too, so they are done at once and cost nothing. Tabs and the window in front:
 
 | Say | It does |
 |---|---|
@@ -310,6 +310,15 @@ These skip the model too, so they are done at once and cost nothing:
 | "Go back", "vuelve atrás" · "go forward" · "recarga la página" | Back, forward and reload |
 | "Minimize", "maximiza la ventana", "restaura la ventana" | The window in front |
 | "Put the window on the left", "ponla a la derecha" | Half of its screen |
+
+The clock and the PC, the same way:
+
+| Say | It does |
+|---|---|
+| "What time is it?", "¿qué día es hoy?" | Says it |
+| "Tell me in 10 minutes", "recuérdame en media hora que saque la ropa", "remind me to call Ana in an hour" | Rings and says it then, up to 24 hours later; a timer outlives a restart, and one that ended meanwhile rings at the next start |
+| "How much time is left?", "cancela el temporizador" | Tells what is left, or cancels every timer |
+| "Lock the PC", "bloquea la compu" | Locks Windows |
 
 Tabs and pages work in the browsers, File Explorer and Windows Terminal, whose shortcuts are known; in any other app, inside a VM for the window itself, or with more words in the request ("open a new tab and look for the weather"), the model does it. Closing is asked about first (see [Safety](#safety)).
 

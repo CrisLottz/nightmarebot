@@ -45,6 +45,7 @@ mod stub;
 pub mod talk;
 pub mod teach;
 pub mod text;
+pub mod timers;
 pub mod tts;
 pub mod uia;
 pub mod voice;

@@ -361,6 +361,12 @@ pub fn run(config_path: PathBuf) -> Result<()> {
     };
     let overlay = remote_rx.recv().unwrap_or(None);
 
+    let ringer = overlay.clone();
+    let path = config_path.clone();
+    std::thread::Builder::new()
+        .name("timers".into())
+        .spawn(move || crate::timers::watch(ringer, &path))?;
+
     let icons = [
         icon::make(icon::IDLE)?,
         icon::make(icon::LISTENING)?,

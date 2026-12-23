@@ -413,6 +413,48 @@ fn without_fillers(text: &str) -> String {
     plain
 }
 
+/// Words after a request that say nothing of it.
+const POLITE_ENDS: &[&str] = &[
+    "please", "porfa", "porfavor", "now", "ahora", "thanks", "gracias",
+];
+
+/// How many of `words` (plain ones) come before the request and say nothing of it.
+pub fn fillers_before(words: &[&str]) -> usize {
+    let mut at = 0;
+    while let Some(n) = FILLERS
+        .iter()
+        .map(|f| f.split(' ').collect::<Vec<_>>())
+        .find(|f| words[at..].starts_with(f))
+        .map(|f| f.len())
+    {
+        at += n;
+    }
+    at
+}
+
+/// The same after it.
+pub fn fillers_after(words: &[&str]) -> usize {
+    let mut end = words.len();
+    loop {
+        if words[..end].ends_with(&["por", "favor"]) {
+            end -= 2;
+        } else if words[..end].last().is_some_and(|w| POLITE_ENDS.contains(w)) {
+            end -= 1;
+        } else {
+            return words.len() - end;
+        }
+    }
+}
+
+/// A request in plain words (see `apps::plain`; without "ñ") and nothing else, to be compared
+/// with whole phrases.
+pub fn said(text: &str) -> String {
+    let plain = apps::plain(text).replace('ñ', "n");
+    let words: Vec<&str> = plain.split_whitespace().collect();
+    let words = &words[fillers_before(&words)..];
+    words[..words.len() - fillers_after(words)].join(" ")
+}
+
 /// Whether `plain` starts with the words of `phrase` (whole words: "lee" is not "leer").
 fn starts_with_words(plain: &str, phrase: &str) -> bool {
     plain

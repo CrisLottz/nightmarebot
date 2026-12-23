@@ -43,6 +43,7 @@ use crate::servers::Servers;
 use crate::speech;
 use crate::strings::{self, Strings};
 use crate::teach::{self, Question, Sight};
+use crate::timers;
 use crate::uia::{ForegroundWindow, Rect, UiElement};
 use crate::wake;
 use crate::window_commands;
@@ -94,6 +95,10 @@ pub const CLEARED: &str = "cleared";
 pub const MEDIA: &str = "media";
 /// The same for a tab or the window in front ("next tab", "minimiza").
 pub const WINDOW: &str = "window";
+/// The same for the time, a timer or locking the PC.
+pub const CLOCK: &str = "clock";
+/// Places of what is done at once: neither kept in the conversation nor in the journal.
+const AT_ONCE: &[&str] = &[PREFERENCES, CLEARED, MEDIA, WINDOW, CLOCK];
 
 /// Set from other threads while a request runs.
 #[derive(Default)]
@@ -528,9 +533,7 @@ impl Assistant {
     /// Keeps an answered request in the conversation, for a follow-up.
     fn remember(&mut self, result: &Result<Outcome>, app: &str, private: bool) {
         let (request, reply, kind) = match result {
-            Ok(Outcome::Answered { place, .. })
-                if [PREFERENCES, CLEARED, MEDIA, WINDOW].contains(&place.as_str()) =>
-            {
+            Ok(Outcome::Answered { place, .. }) if AT_ONCE.contains(&place.as_str()) => {
                 return;
             }
             Ok(Outcome::Answered {
@@ -669,9 +672,7 @@ impl Assistant {
         let (ended, request, target, took, correction) = match result {
             Ok(Outcome::Blocked) => return,
             // What the user asked to keep in mind is in its own file, not in the session log.
-            Ok(Outcome::Answered { place, .. })
-                if [PREFERENCES, CLEARED, MEDIA, WINDOW].contains(&place.as_str()) =>
-            {
+            Ok(Outcome::Answered { place, .. }) if AT_ONCE.contains(&place.as_str()) => {
                 return;
             }
             Ok(Outcome::Answered {
@@ -837,6 +838,12 @@ impl Assistant {
         if intent::wants_clear(&text) {
             return Ok(self.clear(&text, lang));
         }
+        let obey = !State::load().obey_off;
+        let may_act = obey || mode == Mode::Do || agent::do_prefix(&text).is_some();
+        // "¿Qué hora es?", "avísame en 10 minutos", "lock the PC": at once, without the model.
+        if let Some(done) = self.clock(&text, lang, anchor, may_act) {
+            return Ok(done);
+        }
         // "Skip that song", "pausa la música", "volume 30%": at once, without the model.
         if let Some(done) = self.media(&text, lang, &window) {
             return Ok(done);
@@ -855,7 +862,6 @@ impl Assistant {
         // "Do it": by its hotkey, by starting with "hazlo…" / "do it…", or, unless it was turned
         // off in the menu, by asking for something to be done ("abre el explorador…"); a question
         // is answered by pointing. Just "hazlo" does what was shown last in this window.
-        let obey = !State::load().obey_off;
         // "Next tab", "minimiza", "go back": at once, without the model.
         if (obey || mode == Mode::Do)
             && let Some(done) = self.window_command(&text, lang, &window)
@@ -982,6 +988,85 @@ impl Assistant {
             from_memory: false,
             correction: false,
         })
+    }
+
+    /// What was answered or done at once, without the model.
+    fn at_once(request: &str, lang: Language, reply: String, place: &str) -> Outcome {
+        Outcome::Answered {
+            request: request.to_string(),
+            language: lang,
+            target: None,
+            reply,
+            label: String::new(),
+            place: place.into(),
+            took: Duration::ZERO,
+            from_memory: false,
+            correction: false,
+        }
+    }
+
+    /// The time, a timer or locking the PC. `None`: it is not one of them, or it failed, and the
+    /// request goes on as before. `may_act`: the user lets Wayfinder do things.
+    fn clock(
+        &mut self,
+        text: &str,
+        lang: Language,
+        anchor: Option<Rect>,
+        may_act: bool,
+    ) -> Option<Outcome> {
+        use timers::Command;
+        let asked = agent::do_prefix(text);
+        let command = timers::parse(asked.as_deref().unwrap_or(text))?;
+        let say = strings::for_language(lang);
+        let time = |t| timers::in_words(t, lang);
+        let reply = match command {
+            Command::Time => Ok(timers::time_in_words(Stamp::now(), lang)),
+            Command::Date => Ok(timers::date_in_words(Stamp::now(), lang)),
+            Command::Lock if !may_act => return None,
+            Command::Lock => {
+                self.hide();
+                timers::lock().map(|_| String::new())
+            }
+            // Only the app stays there to ring.
+            _ if !self.resident => return None,
+            Command::Set { after, what } => timers::add(after, what, lang, self.kokoro())
+                .map(|_| say.timer_set.replace("{time}", &time(after))),
+            Command::Left => match timers::left() {
+                // It may be about something on the screen: "¿cuánto falta?" of a download.
+                Ok(left) if left.is_empty() => return None,
+                Ok(left) => Ok(left
+                    .into_iter()
+                    .map(|(t, what)| {
+                        let left = say.timer_left.replace("{time}", &time(t));
+                        what.map_or(left.clone(), |what| format!("{what}: {left}"))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(". ")),
+                Err(e) => Err(e),
+            },
+            Command::Cancel => timers::cancel().map(|n| {
+                let done = if n == 0 {
+                    say.no_timers
+                } else {
+                    say.timers_cancelled
+                };
+                done.to_string()
+            }),
+        };
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(e) => {
+                warn!(
+                    "clock: {}; the model takes it",
+                    logged::unquoted(&format!("{e:#}"))
+                );
+                return None;
+            }
+        };
+        if !reply.is_empty() {
+            self.show_and_say(Status::Answer, &reply, &reply, anchor, lang);
+        }
+        Some(Self::at_once(text, lang, reply, CLOCK))
     }
 
     /// A media request ("skip that song", "pausa la música", "set volume to 30%"), done at once

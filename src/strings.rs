@@ -128,6 +128,13 @@ pub struct Strings {
     pub how_corrected: &'static str,
     pub how_observed: &'static str,
     /// Media requests (`media`): `{what}` is "title — artist", `{app}` a player, `{n}` a number.
+    /// `{time}` is how long: "10 minutos".
+    pub timer_set: &'static str,
+    pub timer_over: &'static str,
+    pub timer_reminder: &'static str,
+    pub timer_left: &'static str,
+    pub timers_cancelled: &'static str,
+    pub no_timers: &'static str,
     /// What was done to the window in front, in the order of `window_commands::Command`.
     pub window_done: [&'static str; 12],
     pub media_playing: &'static str,
@@ -258,6 +265,12 @@ pub static EN: Strings = Strings {
     how_clicked: "you clicked it",
     how_corrected: "after your correction",
     how_observed: "you clicked it twice",
+    timer_set: "I'll tell you in {time}",
+    timer_over: "Time's up",
+    timer_reminder: "Reminder: {what}",
+    timer_left: "{time} left",
+    timers_cancelled: "Timer cancelled",
+    no_timers: "There is no timer",
     window_done: [
         "New tab",
         "Next tab",
@@ -399,6 +412,12 @@ pub static ES: Strings = Strings {
     how_clicked: "le diste clic",
     how_corrected: "tras tu corrección",
     how_observed: "le diste clic dos veces",
+    timer_set: "Te aviso en {time}",
+    timer_over: "Se acabó el tiempo",
+    timer_reminder: "Recordatorio: {what}",
+    timer_left: "Faltan {time}",
+    timers_cancelled: "Temporizador cancelado",
+    no_timers: "No hay ningún temporizador",
     window_done: [
         "Pestaña nueva",
         "Pestaña siguiente",

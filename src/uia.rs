@@ -27,10 +27,11 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_BSTR};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationTreeWalker,
-    TreeScope_Subtree, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
-    UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
-    UIA_IsValuePatternAvailablePropertyId, UIA_NamePropertyId, UIA_ValueValuePropertyId,
+    CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationTextPattern,
+    IUIAutomationTreeWalker, TreeScope_Subtree, UIA_BoundingRectanglePropertyId,
+    UIA_ControlTypePropertyId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
+    UIA_IsPasswordPropertyId, UIA_IsValuePatternAvailablePropertyId, UIA_NamePropertyId,
+    UIA_TextPatternId, UIA_ValueValuePropertyId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW,
@@ -1005,6 +1006,47 @@ pub fn focused_element() -> Option<UiElement> {
     }
 }
 
+/// The text selected in the control that has the keyboard focus, or in the page or document
+/// around it: at most `max` characters, and whether there was more. `None` when nothing is, when
+/// the control does not say, or in a password field.
+pub fn selected_text(max: usize) -> Option<(String, bool)> {
+    unsafe {
+        let automation = automation(READ_LIMIT).ok()?;
+        let mut element = automation.GetFocusedElement().ok()?;
+        if element.CurrentIsPassword().is_ok_and(|p| p.as_bool()) {
+            return None;
+        }
+        let around = automation.ControlViewWalker().ok()?;
+        for _ in 0..SELECTION_DEPTH {
+            if let Some(found) = selection_of(&element, max) {
+                return Some(found);
+            }
+            element = around.GetParentElement(&element).ok()?;
+        }
+        None
+    }
+}
+
+/// How many controls around the focused one may be the one that knows of the selection.
+const SELECTION_DEPTH: usize = 12;
+
+fn selection_of(element: &IUIAutomationElement, max: usize) -> Option<(String, bool)> {
+    unsafe {
+        let text: IUIAutomationTextPattern = element.GetCurrentPatternAs(UIA_TextPatternId).ok()?;
+        let ranges = text.GetSelection().ok()?;
+        let mut parts = Vec::new();
+        for i in 0..ranges.Length().ok()? {
+            let part = ranges.GetElement(i).and_then(|r| r.GetText(max as i32 + 1));
+            parts.push(String::from_utf16_lossy(&part.ok()?));
+        }
+        let whole = parts.join("\n").replace("\r\n", "\n").replace('\r', "\n");
+        let more = whole.chars().count() > max;
+        let cut: String = whole.chars().take(max).collect();
+        let cut = cut.trim().to_string();
+        (!cut.is_empty()).then_some((cut, more))
+    }
+}
+
 /// The element under a screen point, and the top-level window it belongs to (as a raw handle).
 pub fn element_at(x: i32, y: i32) -> Result<(RawElement, isize)> {
     unsafe {
@@ -1527,5 +1569,58 @@ mod tests {
             snapshot.to_prompt(),
             "[1] button \"Settings\" at (950,50)\n"
         );
+    }
+
+    /// Reads the selection of a text box of its own, never shown.
+    #[test]
+    #[ignore = "needs Windows' UI Automation: `cargo test -- --ignored a_selection_is_read`"]
+    fn a_selection_is_read() {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DispatchMessageW, GetMessageW, MSG, PostThreadMessageW, SendMessageW,
+            WINDOW_EX_STYLE, WINDOW_STYLE, WM_QUIT, WS_OVERLAPPEDWINDOW,
+        };
+        use windows::core::w;
+        const EM_SETSEL: u32 = 0x00B1;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pump = std::thread::spawn(move || unsafe {
+            const ES_MULTILINE: u32 = 4;
+            let edit = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("EDIT"),
+                w!("one two three four"),
+                WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0 | ES_MULTILINE),
+                0,
+                0,
+                300,
+                200,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            tx.send((edit.0 as isize, GetCurrentThreadId())).unwrap();
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                DispatchMessageW(&msg);
+            }
+        });
+        let (hwnd, thread) = rx.recv().unwrap();
+        unsafe {
+            let edit = HWND(hwnd as *mut _);
+            let element = automation(READ_LIMIT)
+                .unwrap()
+                .ElementFromHandle(edit)
+                .unwrap();
+            assert_eq!(selection_of(&element, 100), None, "nothing is selected");
+            SendMessageW(edit, EM_SETSEL, Some(WPARAM(4)), Some(LPARAM(13)));
+            let read = selection_of(&element, 100);
+            assert_eq!(read, Some(("two three".into(), false)));
+            assert_eq!(selection_of(&element, 3), Some(("two".into(), true)));
+            PostThreadMessageW(thread, WM_QUIT, WPARAM(0), LPARAM(0)).unwrap();
+        }
+        pump.join().unwrap();
     }
 }

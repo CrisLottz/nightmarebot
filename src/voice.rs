@@ -45,6 +45,7 @@ use crate::strings::{self, Strings};
 use crate::teach::{self, Question, Sight};
 use crate::uia::{ForegroundWindow, Rect, UiElement};
 use crate::wake;
+use crate::window_commands;
 use crate::{capture, guest, tts, uia};
 
 /// How a task came to be done.
@@ -91,6 +92,8 @@ pub const TOUR: &str = "tour";
 pub const CLEARED: &str = "cleared";
 /// The `place` of a media request ("skip that song"), done without the model.
 pub const MEDIA: &str = "media";
+/// The same for a tab or the window in front ("next tab", "minimiza").
+pub const WINDOW: &str = "window";
 
 /// Set from other threads while a request runs.
 #[derive(Default)]
@@ -526,7 +529,7 @@ impl Assistant {
     fn remember(&mut self, result: &Result<Outcome>, app: &str, private: bool) {
         let (request, reply, kind) = match result {
             Ok(Outcome::Answered { place, .. })
-                if place == PREFERENCES || place == CLEARED || place == MEDIA =>
+                if [PREFERENCES, CLEARED, MEDIA, WINDOW].contains(&place.as_str()) =>
             {
                 return;
             }
@@ -667,7 +670,7 @@ impl Assistant {
             Ok(Outcome::Blocked) => return,
             // What the user asked to keep in mind is in its own file, not in the session log.
             Ok(Outcome::Answered { place, .. })
-                if place == PREFERENCES || place == CLEARED || place == MEDIA =>
+                if [PREFERENCES, CLEARED, MEDIA, WINDOW].contains(&place.as_str()) =>
             {
                 return;
             }
@@ -853,6 +856,12 @@ impl Assistant {
         // off in the menu, by asking for something to be done ("abre el explorador…"); a question
         // is answered by pointing. Just "hazlo" does what was shown last in this window.
         let obey = !State::load().obey_off;
+        // "Next tab", "minimiza", "go back": at once, without the model.
+        if (obey || mode == Mode::Do)
+            && let Some(done) = self.window_command(&text, lang, &window)
+        {
+            return Ok(done);
+        }
         // "Play Patience by Tame Impala": the player's search opens at once, and the model only
         // has to play the top result instead of finding the search, typing and running it.
         if (obey || mode == Mode::Do)
@@ -1011,6 +1020,46 @@ impl Assistant {
             reply: reply.text,
             label: String::new(),
             place: MEDIA.into(),
+            took: started.elapsed(),
+            from_memory: false,
+            correction: false,
+        })
+    }
+
+    /// A command about tabs or the window in front, done at once. `None`: it is not one, or this
+    /// app has no known way, and the request goes on as before.
+    fn window_command(
+        &mut self,
+        text: &str,
+        lang: Language,
+        window: &ForegroundWindow,
+    ) -> Option<Outcome> {
+        let asked = agent::do_prefix(text);
+        let command = window_commands::parse(asked.as_deref().unwrap_or(text))?;
+        let started = Instant::now();
+        match window_commands::run(command, window) {
+            Ok(true) => info!("window: {command:?} in {}", window.app),
+            Ok(false) => {
+                info!("window: no known way to do {command:?} here, so the model takes it");
+                return None;
+            }
+            Err(e) => {
+                warn!(
+                    "window: {}; the model takes it",
+                    logged::unquoted(&format!("{e:#}"))
+                );
+                return None;
+            }
+        }
+        let reply = strings::for_language(lang).window_done[command as usize];
+        self.show(Status::Answer, reply, Some(window.rect));
+        Some(Outcome::Answered {
+            request: text.to_string(),
+            language: lang,
+            target: None,
+            reply: reply.into(),
+            label: String::new(),
+            place: WINDOW.into(),
             took: started.elapsed(),
             from_memory: false,
             correction: false,

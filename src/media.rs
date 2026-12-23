@@ -129,7 +129,7 @@ const BROWSER_IDS: &[&str] = &[
     "opera",
     "vivaldi",
 ];
-const BROWSER_EXES: &[&str] = &[
+pub(crate) const BROWSER_EXES: &[&str] = &[
     "chrome.exe",
     "msedge.exe",
     "firefox.exe",

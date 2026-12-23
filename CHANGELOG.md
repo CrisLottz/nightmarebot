@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- "New tab", "next tab", "go back", "minimiza", "ponla a la izquierda" and the like are done at once, without asking the model (#243, closes #134).
 - A small model on your PC now tells your voice from music, instead of the loudness alone: a request over music ends when you stop talking, and music by itself is seldom taken for one (#242, closes #181).
 - What plays goes down while you talk and back up after, so fewer lyrics end up in your request; `[media] lower_while_listening` turns it off (#241, closes #133).
 - An online voice that is late (4 or 5 s now and then, instead of about one) is asked a second time, and whichever answer comes first is said (#240, closes #46).

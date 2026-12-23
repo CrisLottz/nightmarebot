@@ -56,7 +56,7 @@ Call it by name ("Wayfinder…", or any name you give it) or with a hotkey. By d
 
 - [At a glance](#at-a-glance): what it does, what it does not do yet, and how you talk to it
 - [Getting started](#getting-started) and [Use any model](#use-any-model)
-- **Using it:** [Using it](#using-it) · [Answers in words](#answers-in-words) · [Follow-ups](#follow-ups) · [Preferences](#preferences) · [Music](#music) · [Settings](#settings) · [Do it](#do-it) · [Windows without controls](#windows-without-controls) · [The wake word](#the-wake-word) · [Windows inside a VM](#windows-inside-a-vm) · [Spoken answers](#spoken-answers) · [What it draws](#what-it-draws)
+- **Using it:** [Using it](#using-it) · [Answers in words](#answers-in-words) · [Follow-ups](#follow-ups) · [Preferences](#preferences) · [Music](#music) · [Tabs and windows](#tabs-and-windows) · [Settings](#settings) · [Do it](#do-it) · [Windows without controls](#windows-without-controls) · [The wake word](#the-wake-word) · [Windows inside a VM](#windows-inside-a-vm) · [Spoken answers](#spoken-answers) · [What it draws](#what-it-draws)
 - **How it works:** [How it finds things](#how-it-finds-things) · [Claude, optional and paid](#claude-optional-and-paid) · [How it learns](#how-it-learns) · [Session log](#session-log) · [What runs](#what-runs) · [How well it points](#how-well-it-points) · [How fast a step is](#how-fast-a-step-is)
 - [Command line](#command-line) · [Roadmap](#roadmap) · [Versions](#versions) · [Development](#development) · [License](#license)
 
@@ -299,6 +299,19 @@ Media requests skip the model: Wayfinder knows them by their words and uses Wind
 - Shuffle, repeat and seeking depend on the app: when it does not offer them to Windows, the model does it in the app.
 - **Playing something by name** opens the search of the player named, the one in front, or the default one: Spotify's own search link, or the search page of YouTube Music, YouTube or SoundCloud. The model is told the search is open, so it plays the best match instead of finding the search box, typing and running it. "Pon…" counts only with a player named, a word such as "la canción" or "algo de", or a player in front, since it also means "put". What is on the screen is not searched for: "play the second video", "toca el botón Guardar" go to the model.
 - **The players** Wayfinder knows by name, with their search links, are data in [`src/players.toml`](src/players.toml). Add your own, or change one, in `%APPDATA%\wayfinder\players.toml` with the same format.
+
+## Tabs and windows
+
+These skip the model too, so they are done at once and cost nothing:
+
+| Say | It does |
+|---|---|
+| "Open a new tab", "abre otra pestaña" · "next tab", "pestaña anterior" · "reopen the last closed tab" | The app's own shortcut |
+| "Go back", "vuelve atrás" · "go forward" · "recarga la página" | Back, forward and reload |
+| "Minimize", "maximiza la ventana", "restaura la ventana" | The window in front |
+| "Put the window on the left", "ponla a la derecha" | Half of its screen |
+
+Tabs and pages work in the browsers, File Explorer and Windows Terminal, whose shortcuts are known; in any other app, inside a VM for the window itself, or with more words in the request ("open a new tab and look for the weather"), the model does it. Closing is asked about first (see [Safety](#safety)).
 
 ## Settings
 

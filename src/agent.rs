@@ -191,6 +191,9 @@ pub struct DoneStep {
     pub by_user: bool,
 }
 
+/// What the line of a step the user did begins with.
+const BY_USER: &str = "the user did it: ";
+
 #[derive(Debug)]
 pub struct Report {
     pub ending: Ending,
@@ -422,7 +425,11 @@ fn steps_until_the_end(
         }
         let view = View::of(&snapshot, picture.as_deref());
         if let Some(before) = shown_before.take() {
-            idle = if view.same_as(&before) { idle + 1 } else { 0 };
+            let same = view.same_as(&before);
+            idle = if same { idle + 1 } else { 0 };
+            if same && !task.teach {
+                did_not_show(&mut steps[..]);
+            }
         }
         // A step that changed the window can make the steps planned with it wrong even where
         // their controls are still there: a click opened a chat, and the message meant for it
@@ -988,6 +995,17 @@ impl View {
     }
 }
 
+/// The last step was the user's and the window looks as it did before it: the key or the click may
+/// have been for something else, so the model is not told that it is done.
+fn did_not_show(steps: &mut [DoneStep]) {
+    if let Some(last) = steps.last_mut()
+        && last.by_user
+        && let Some(step) = last.line.strip_prefix(BY_USER)
+    {
+        last.line = format!("left to the user, and the window has not changed since: {step}");
+    }
+}
+
 /// Whether the next step only repeats the last ones without getting anywhere: "+" pressed five
 /// times moves the display each time, and a button that does nothing leaves all as it was.
 /// `idle` is how many of the last steps, in a row, changed nothing in the window.
@@ -1282,7 +1300,7 @@ impl Planned {
 
     fn into_done(self, by_user: bool) -> DoneStep {
         let line = if by_user {
-            format!("the user did it: {}", self.line())
+            format!("{BY_USER}{}", self.line())
         } else {
             self.line()
         };
@@ -3064,6 +3082,23 @@ mod tests {
         assert!(!flags.paused.load(Ordering::Relaxed));
         hook.input(&flags);
         assert!(flags.paused.load(Ordering::Relaxed), "taking over pauses");
+    }
+
+    #[test]
+    fn a_step_of_the_user_that_changed_nothing_is_not_told_as_done() {
+        let press = || Planned::Press {
+            key: "ctrl+shift+w".into(),
+            shortcut: act::shortcut("ctrl+shift+w").unwrap(),
+        };
+        let mut steps = vec![press().into_done(true)];
+        assert!(steps[0].line.starts_with(BY_USER));
+        did_not_show(&mut steps);
+        assert!(!steps[0].line.contains("did it"), "{}", steps[0].line);
+        assert!(steps[0].line.ends_with("press ctrl+shift+w"));
+        // Wayfinder's own step stays as it is: `is_stuck` counts those.
+        let mut own = vec![press().into_done(false)];
+        did_not_show(&mut own);
+        assert_eq!(own[0].line, "press ctrl+shift+w");
     }
 
     #[test]

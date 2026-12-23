@@ -650,7 +650,38 @@ fn other_vms(window: isize) -> usize {
     others.len()
 }
 
+/// The name of the computer an agent that has just connected is on, or why it cannot be used.
+fn greeting(hello: Result<Reply>) -> Result<String, String> {
+    match hello {
+        Ok(Reply::Hello { protocol, computer }) if protocol == PROTOCOL => Ok(computer),
+        Ok(Reply::Hello { protocol, computer }) => Err(format!(
+            "the agent in {computer} speaks version {protocol}, this Wayfinder {PROTOCOL}: \
+             install the same version in the VM"
+        )),
+        Ok(_) => Err("a VM said something else instead of hello".into()),
+        Err(e) => Err(format!("a VM connected and said nothing: {e:#}")),
+    }
+}
+
+/// Why the agent of each VM was refused. A refused agent connects again a second later, for as long
+/// as it runs, and the log says it once for each reason.
+#[derive(Default)]
+struct Refused(HashSet<(GUID, String)>);
+
+impl Refused {
+    /// Whether the log does not have this yet.
+    fn is_news(&mut self, vm: GUID, why: &str) -> bool {
+        self.0.insert((vm, why.to_string()))
+    }
+
+    /// The VM has an agent that can be used: another one refused there later is news again.
+    fn forget(&mut self, vm: GUID) {
+        self.0.retain(|(refused, _)| *refused != vm);
+    }
+}
+
 fn accept_guests(listener: &Socket, links: &Mutex<Vec<Arc<Link>>>, stopping: &AtomicBool) {
+    let mut refused = Refused::default();
     while !stopping.load(Ordering::Relaxed) {
         let (mut socket, vm) = match listener.accept() {
             Ok(c) => c,
@@ -663,9 +694,10 @@ fn accept_guests(listener: &Socket, links: &Mutex<Vec<Arc<Link>>>, stopping: &At
             }
         };
         socket.set_timeout(ANSWER_TIMEOUT);
-        match socket.receive::<Reply>() {
-            Ok(Reply::Hello { protocol, computer }) if protocol == PROTOCOL => {
+        match greeting(socket.receive()) {
+            Ok(computer) => {
                 info!("the agent in {computer} connected");
+                refused.forget(vm);
                 let link = Arc::new(Link {
                     computer,
                     vm,
@@ -680,12 +712,8 @@ fn accept_guests(listener: &Socket, links: &Mutex<Vec<Arc<Link>>>, stopping: &At
                 links.retain(|l| l.is_alive());
                 links.push(link);
             }
-            Ok(Reply::Hello { protocol, computer }) => warn!(
-                "the agent in {computer} speaks version {protocol}, this Wayfinder {PROTOCOL}: \
-                 install the same version in the VM"
-            ),
-            Ok(_) => warn!("a VM said something else instead of hello"),
-            Err(e) => warn!("a VM connected and said nothing: {e:#}"),
+            Err(why) if refused.is_news(vm, &why) => warn!("{why}"),
+            Err(_) => {}
         }
     }
 }
@@ -1833,6 +1861,35 @@ mod tests {
     #[test]
     fn the_service_id_is_written_as_the_registry_wants_it() {
         assert_eq!(guid_text(&SERVICE), "137aa761-b6fc-45a7-94dc-631c8d7c486e");
+    }
+
+    #[test]
+    fn a_refused_agent_is_in_the_log_once() {
+        let hello = |protocol| {
+            Ok(Reply::Hello {
+                protocol,
+                computer: "TEST".into(),
+            })
+        };
+        assert_eq!(greeting(hello(PROTOCOL)), Ok("TEST".into()));
+        let older = greeting(hello(PROTOCOL - 1)).unwrap_err();
+        let newer = greeting(hello(PROTOCOL + 1)).unwrap_err();
+        assert!(older.contains("install the same version"), "{older}");
+        assert!(greeting(Ok(Reply::Where { rect: None })).is_err());
+        assert!(greeting(Err(anyhow::anyhow!("the VM hung up"))).is_err());
+
+        let (one, other) = (GUID::from_u128(1), GUID::from_u128(2));
+        let mut refused = Refused::default();
+        assert!(refused.is_news(one, &older));
+        // It connects again every second.
+        assert!((0..100).all(|_| !refused.is_news(one, &older)));
+        assert!(refused.is_news(other, &older), "another VM");
+        assert!(refused.is_news(one, &newer), "another version");
+        assert!(!refused.is_news(one, &older));
+        // The right one was installed there, and then the old one again.
+        refused.forget(one);
+        assert!(refused.is_news(one, &older));
+        assert!(!refused.is_news(other, &older));
     }
 
     /// A guest and a host on this PC's own partition. Skipped where Hyper-V is off (CI runners).

@@ -320,6 +320,23 @@ pub fn find(name: &str) -> Result<Option<App>> {
     }))
 }
 
+/// Whether `process` runs the app people call `name`, for the apps every Windows has: a window
+/// of "bloc de notas" is `Notepad.exe`'s, whatever language its title is in.
+pub fn runs_as(name: &str, process: &str) -> bool {
+    let name = plain(name);
+    let program = EVERYDAY
+        .iter()
+        .find(|(names, _)| names.contains(&name.as_str()))
+        .map(|(_, program)| *program);
+    match program {
+        // What starts these two is not what shows their window.
+        Some("ms-settings:") => process.eq_ignore_ascii_case("SystemSettings.exe"),
+        Some("calc.exe") => process.eq_ignore_ascii_case("CalculatorApp.exe"),
+        Some(program) => process.eq_ignore_ascii_case(program),
+        None => false,
+    }
+}
+
 impl App {
     /// Windows' Settings, open on `page` (an `ms-settings:` address) or on its home.
     pub fn settings(page: Option<&str>) -> Self {
@@ -451,6 +468,16 @@ pub(crate) fn launch(program: &str, arguments: Option<&str>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_everyday_app_is_known_by_its_program() {
+        assert!(runs_as("Bloc de notas", "Notepad.exe"));
+        assert!(runs_as("Settings", "SystemSettings.exe"));
+        assert!(runs_as("calculadora", "CalculatorApp.exe"));
+        assert!(runs_as("explorador", "explorer.exe"));
+        assert!(!runs_as("Bloc de notas", "WINWORD.EXE"));
+        assert!(!runs_as("Spotify", "Spotify.exe"));
+    }
 
     fn app(name: &str) -> StartApp {
         StartApp {

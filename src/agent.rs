@@ -33,6 +33,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use crate::act::{self, Shortcut};
 use crate::apps;
 use crate::brain::{Brain, Language, Step};
+use crate::cancel::unless_cancelled;
 use crate::config::Pace;
 use crate::intent;
 use crate::lessons::TYPED_KEYS;
@@ -1878,7 +1879,8 @@ fn open_app(
     say: &Strings,
 ) -> Result<ForegroundWindow, String> {
     if let Some(vm) = &from.vm {
-        return open_in_vm(app, from, vm, flags, blocked, say);
+        let new = asks_for_a_new_one(request);
+        return open_in_vm(app, new, from, vm, flags, blocked, say);
     }
     // Settings opens on the page asked for ("configuración de Bluetooth"): no clicking there.
     let page = apps::is_settings(app)
@@ -1954,24 +1956,44 @@ fn open_app(
 }
 
 /// Opens an app inside the VM `from` is in, by its Start-menu name there, and waits for the VM's
-/// front window to change to it.
+/// front window to be the app's. One that is open already is used as it is, unless `new` asks
+/// for another window.
 fn open_in_vm(
     app: &str,
+    new: bool,
     from: &ForegroundWindow,
     vm: &crate::guest::Vm,
     flags: &Flags,
     blocked: Blocked,
     say: &Strings,
 ) -> Result<ForegroundWindow, String> {
-    let name = crate::guest::open(vm, app).map_err(|e| format!("{e:#}"))?;
+    let page = apps::is_settings(app) && apps::settings_page(app).is_some();
+    if !new && !page && shows_app(app, from) {
+        info!("the app is already in front in the VM");
+        return Ok(from.clone());
+    }
+    // It takes seconds in the VM: Esc does not wait for it.
+    let (link, wanted) = (vm.clone(), app.to_string());
+    let opened = unless_cancelled(&flags.cancel, move || {
+        crate::guest::open(&link, &wanted, new)
+    });
+    let name = match opened {
+        Ok(name) => name,
+        // The next step sees it and ends the run.
+        Err(_) if flags.cancel.load(Ordering::Relaxed) => return Ok(from.clone()),
+        Err(e) => return Err(format!("{e:#}")),
+    };
     info!("opened \"{name}\" in the VM");
     let since = Instant::now();
     while since.elapsed() < APP_START {
         if flags.cancel.load(Ordering::Relaxed) {
             return Ok(from.clone());
         }
+        // The window the task was in, when it is the app's: the agent brought that one forward.
+        // With a new one asked for, it only counts once none has come.
+        let late = since.elapsed() > NEW_WINDOW_WAIT;
         if let Ok(front) = crate::guest::front_now(vm)
-            && front.hwnd != from.hwnd
+            && (front.hwnd != from.hwnd || ((!new || late) && shows_app(&name, &front)))
         {
             return match blocked(&front) {
                 Some(why) => Err(why),
@@ -1981,6 +2003,26 @@ fn open_in_vm(
         std::thread::sleep(Duration::from_millis(200));
     }
     Err(say.app_not_front.replace("{app}", &name))
+}
+
+/// How long another window of an app has to come forward in a VM, after its agent opened it.
+const NEW_WINDOW_WAIT: Duration = Duration::from_secs(3);
+
+/// Whether a window is one of the app called `name` in the Start menu or by people
+/// (`is_window_of`, and the apps every Windows has by their program). The desktop and the taskbar
+/// are File Explorer's program too, and none of its windows.
+fn shows_app(name: &str, window: &ForegroundWindow) -> bool {
+    let desktop = window.app.eq_ignore_ascii_case("explorer.exe")
+        && matches!(window.title.as_str(), "" | "Program Manager");
+    !desktop && (is_window_of(name, window) || apps::runs_as(name, &window.app))
+}
+
+/// The frontmost window of an app among those `open`.
+pub(crate) fn open_window_of<'a>(
+    name: &str,
+    open: &'a [ForegroundWindow],
+) -> Option<&'a ForegroundWindow> {
+    open.iter().find(|w| shows_app(name, w))
 }
 
 /// Whether a request only asks to get to the place just reached ("abre Spotify", "ve a la
@@ -2802,6 +2844,26 @@ mod tests {
         assert!(!is_window_of(
             "Notepad",
             &window("notepad tips - Word", "WINWORD.EXE")
+        ));
+    }
+
+    #[test]
+    fn an_app_open_in_a_vm_is_found_by_its_name_or_its_program() {
+        let open = [
+            window("Informe - Word", "WINWORD.EXE"),
+            window("Sin título", "Notepad.exe"),
+            window("Configuración", "SystemSettings.exe"),
+            window("Notes - Notepad", "Notepad.exe"),
+        ];
+        let title = |name: &str| open_window_of(name, &open).map(|w| w.title.as_str());
+        assert_eq!(title("bloc de notas"), Some("Sin título"));
+        assert_eq!(title("Settings"), Some("Configuración"));
+        assert_eq!(title("Word"), Some("Informe - Word"));
+        assert_eq!(title("Spotify"), None);
+        assert!(shows_app("explorador", &window("Fotos", "explorer.exe")));
+        assert!(!shows_app(
+            "explorador",
+            &window("Program Manager", "explorer.exe")
         ));
     }
 

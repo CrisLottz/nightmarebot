@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- "Repeat that", "copy your answer" and "what did you do?" work from memory: they say the last answer again, put it on the clipboard or tell the steps of the last task (#247, closes #136).
 - "What time is it?", "avísame en 10 minutos", "remind me in an hour to call Ana" and "lock the PC" are done at once, without the model (#246, closes #138).
 - "Open File Explorer" with the desktop in front opens a window, instead of taking the desktop for one (#245, closes #194).
 - "New tab", "next tab", "go back", "minimiza", "ponla a la izquierda" and the like are done at once, without asking the model (#243, closes #134).

@@ -9,8 +9,9 @@
 //! - `kokoro`: Kokoro-82M (Apache 2.0), a small neural voice that sounds far more natural, in
 //!   English and Spanish among others. The same server also says replies in Microsoft's online
 //!   neural voices (a voice named `edge:<name>`, through edge-tts, when it is installed in that
-//!   Python): free and natural, but the reply's text goes to Microsoft, so the menu says so. `kokoro_server.py` runs it with a Python that has
-//!   kokoro-onnx; it starts and stops with the model servers, on the CPU at low priority (about
+//!   Python): free and natural, but the reply's text goes to Microsoft, so the menu says so, and
+//!   a reply about a private window is never said by them (see `private_voice_for`).
+//!   `kokoro_server.py` runs it with a Python that has kokoro-onnx; it starts and stops with the model servers, on the CPU at low priority (about
 //!   1.5 s for a sentence with 2 threads, 1.2 s with 4). With onnxruntime-directml it tries the
 //!   GPU first, but Kokoro's model does not run on DirectML today.
 //!
@@ -394,6 +395,26 @@ pub fn voice_for(
         voice
     };
     (settings, voice)
+}
+
+/// `voice_for`, for a reply about a private window: when the voice picked is an online one, the
+/// local Kokoro voice says it, since the reply's text would leave the computer.
+pub fn private_voice_for(
+    lang: Language,
+    settings: &VoiceConfig,
+    state: &crate::config::State,
+) -> (VoiceConfig, String) {
+    let (settings, voice) = voice_for(lang, settings, state);
+    if is_online(&voice) {
+        (settings, kokoro_default(lang).to_string())
+    } else {
+        (settings, voice)
+    }
+}
+
+/// Whether a voice is one of Microsoft's online ones.
+fn is_online(voice: &str) -> bool {
+    voice.starts_with("edge:")
 }
 
 /// Kokoro's voice for the language when the settings name none.
@@ -785,7 +806,7 @@ fn speak_replies(rx: Receiver<Say>) {
 /// (most of it is the trip to the service), so it says it in one part; Kokoro takes time in
 /// proportion to the text, so it says it sentence by sentence.
 fn parts_for(text: &str, voice: &str) -> Vec<String> {
-    if voice.starts_with("edge:") {
+    if is_online(voice) {
         vec![text.to_string()]
     } else {
         parts(text)
@@ -940,6 +961,45 @@ mod tests {
         // A Spanish voice is never used for English.
         state.voice_en = "ef_dora".into();
         assert_eq!(voice_for(Language::English, &settings, &state).1, "Zira");
+    }
+
+    #[test]
+    fn a_reply_about_a_private_window_is_never_said_online() {
+        let mut settings = VoiceConfig {
+            engine: "kokoro".into(),
+            spanish: "edge:es-MX-DaliaNeural".into(),
+            ..VoiceConfig::default()
+        };
+        let mut state = crate::config::State {
+            voice_en: "edge:en-US-AvaNeural".into(),
+            ..Default::default()
+        };
+        let private = |lang, settings: &VoiceConfig, state: &crate::config::State| {
+            let (s, voice) = private_voice_for(lang, settings, state);
+            (s.engine, voice)
+        };
+        let kokoro = |voice: &str| ("kokoro".to_string(), voice.to_string());
+        // One set in the settings, and one picked in the menu.
+        assert_eq!(
+            private(Language::Spanish, &settings, &state),
+            kokoro("ef_dora")
+        );
+        assert_eq!(
+            private(Language::English, &settings, &state),
+            kokoro("af_heart")
+        );
+        // A local voice is kept.
+        state.voice_en = "am_michael".into();
+        assert_eq!(
+            private(Language::English, &settings, &state),
+            kokoro("am_michael")
+        );
+        settings.engine = "windows".into();
+        settings.spanish = "Sabina".into();
+        assert_eq!(
+            private(Language::Spanish, &settings, &state),
+            ("windows".to_string(), "Sabina".to_string())
+        );
     }
 
     /// The user takes the turn while a question is being made or said: nobody waits for its end,

@@ -145,6 +145,7 @@ speed = 1.0
 dir = ""
 file = "wayfinder_{yyyy}_{mm}.md"
 header = "# Wayfinder {yyyy}-{mm}\n"
-# Windows logged only as "work (details omitted)": substrings of the title or process name.
+# Windows logged only as "work (details omitted)": substrings of the title or process name. They are
+# never shown to a cloud model, nor is anything about them said by an online voice.
 private = []
 idle_minutes = 10

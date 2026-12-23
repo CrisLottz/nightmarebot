@@ -128,6 +128,9 @@ pub struct Task<'a> {
     pub teach: bool,
     /// Says a sentence out loud (a lesson's instructions).
     pub say_aloud: Option<&'a SayAloud<'a>>,
+    /// Told each window the task looks at, with each title it had, before anything read in it is
+    /// used: a task may go through a private one.
+    pub looked_at: Option<&'a dyn Fn(&ForegroundWindow)>,
     /// Makes the sound of a question ahead of time (the send it reads back), so it is said the
     /// moment it is asked.
     pub ready: Option<&'a dyn Fn(&str)>,
@@ -176,9 +179,6 @@ pub struct DoneStep {
 pub struct Report {
     pub ending: Ending,
     pub steps: Vec<DoneStep>,
-    /// The windows it looked at, with each title they had: a task may go through a private one,
-    /// and then nothing of it is learned.
-    pub windows: Vec<ForegroundWindow>,
     pub took: Duration,
 }
 
@@ -194,24 +194,12 @@ pub fn run(
 ) -> Result<Report> {
     let started = Instant::now();
     let mut steps = Vec::new();
-    let mut windows = Vec::new();
     gate.watch(true);
-    let ending = steps_until_the_end(
-        brain,
-        task,
-        flags,
-        gate,
-        overlay,
-        say,
-        blocked,
-        &mut steps,
-        &mut windows,
-    );
+    let ending = steps_until_the_end(brain, task, flags, gate, overlay, say, blocked, &mut steps);
     gate.watch(false);
     Ok(Report {
         ending: ending?,
         steps,
-        windows,
         took: started.elapsed(),
     })
 }
@@ -226,7 +214,6 @@ fn steps_until_the_end(
     say: &Strings,
     blocked: Blocked,
     steps: &mut Vec<DoneStep>,
-    windows: &mut Vec<ForegroundWindow>,
 ) -> Result<Ending> {
     let show = |status: Status, text: &str, anchor: Option<Rect>| {
         if let Some(o) = overlay {
@@ -401,11 +388,8 @@ fn steps_until_the_end(
                 }
             );
         }
-        if !windows
-            .iter()
-            .any(|w| w.hwnd == window.hwnd && w.title == window.title)
-        {
-            windows.push(window.clone());
+        if let Some(looked_at) = task.looked_at {
+            looked_at(&window);
         }
         let view = View::of(&snapshot, picture.as_deref());
         if let Some(before) = shown_before.take() {

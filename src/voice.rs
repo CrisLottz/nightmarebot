@@ -23,7 +23,7 @@ use log::{info, warn};
 
 use crate::agent::{self, DoneStep, Ending, Gate, NoGate, Task};
 use crate::audio::{self, Recorder, Vad, Voice};
-use crate::brain::{Brain, Language};
+use crate::brain::{self, Brain, Language, Selected};
 use crate::cancel::unless_cancelled;
 use crate::claude::Claude;
 use crate::clock::Stamp;
@@ -590,7 +590,7 @@ impl Assistant {
             }
             let reply = say.nothing_to_repeat.to_string();
             self.show_and_say(Status::Answer, &reply, &reply, anchor, lang);
-            return Some(Self::at_once(text, lang, reply, AGAIN));
+            return Some(Self::answered(text, lang, reply, AGAIN));
         };
         let (reply, spoken_in) = match what {
             intent::Again::Say => (last.reply.clone(), last.lang),
@@ -612,7 +612,7 @@ impl Assistant {
             self.saw_private.set(true);
         }
         self.show_and_say(Status::Answer, &reply, &reply, anchor, spoken_in);
-        Some(Self::at_once(text, lang, reply, AGAIN))
+        Some(Self::answered(text, lang, reply, AGAIN))
     }
 
     /// Keeps an answered request in the conversation, for a follow-up.
@@ -1080,8 +1080,8 @@ impl Assistant {
         })
     }
 
-    /// What was answered or done at once, without the model.
-    fn at_once(request: &str, lang: Language, reply: String, place: &str) -> Outcome {
+    /// An answer that points at nothing; `place` says what kind it is.
+    fn answered(request: &str, lang: Language, reply: String, place: &str) -> Outcome {
         Outcome::Answered {
             request: request.to_string(),
             language: lang,
@@ -1156,7 +1156,7 @@ impl Assistant {
         if !reply.is_empty() {
             self.show_and_say(Status::Answer, &reply, &reply, anchor, lang);
         }
-        Some(Self::at_once(text, lang, reply, CLOCK))
+        Some(Self::answered(text, lang, reply, CLOCK))
     }
 
     /// A media request ("skip that song", "pausa la música", "set volume to 30%"), done at once
@@ -1556,6 +1556,50 @@ impl Assistant {
             note_private(journal, saw, w);
             off_limits(config, journal, say, local, w)
         };
+        // "Traduce lo que seleccioné": that text is all the model needs.
+        if let Some(how) = intent::about_selection(request).filter(|_| window.vm.is_none()) {
+            screen::check(&mut window, &blocked)?;
+            let selected = selected_in(&window, how);
+            if let Some(selected) = selected {
+                let loading = format!("{}: {request}", say.loading);
+                let Some(waited) =
+                    self.wait_for_local(brain.runs_here(), &loading, &thinking, anchor, flags)?
+                else {
+                    return Ok(Outcome::Cancelled);
+                };
+                let mut notes = preferences::notes(&preferences::load());
+                notes.extend(self.earlier(local));
+                let words = brain.answer_about_selection(request, lang, &selected, &notes);
+                self.servers.touch();
+                let words = words?;
+                if flags.cancelled() {
+                    return Ok(Outcome::Cancelled);
+                }
+                info!(
+                    "answer about the selected text ({}) in {} ms ({} characters)",
+                    logged::length(&selected.text),
+                    words.took.as_millis(),
+                    words.reply.chars().count()
+                );
+                self.show_and_say(Status::Answer, &words.reply, &words.reply, anchor, lang);
+                return Ok(Outcome::Answered {
+                    request: request.to_string(),
+                    language: lang,
+                    target: None,
+                    reply: words.reply,
+                    label: String::new(),
+                    place: WORDS.into(),
+                    took: started.elapsed().saturating_sub(waited),
+                    from_memory: false,
+                    correction: false,
+                });
+            }
+            if how == intent::Selection::Named {
+                let reply = say.nothing_selected;
+                self.show_and_say(Status::Error, reply, reply, anchor, lang);
+                return Ok(Self::answered(request, lang, reply.into(), AGAIN));
+            }
+        }
         let snapshot = screen::read(&mut window, WORDS_ELEMENTS, &blocked, &flags.cancel)?;
         // Some windows draw nothing a capture can see (they come out black), and a text-only
         // model reads none: the text alone then.
@@ -2670,6 +2714,23 @@ impl Drop for TapGuard {
 /// about the task, and there is nothing left to stop or go on with.
 fn next_request(said: Option<String>) -> Option<String> {
     said.filter(|s| !intent::is_stop(s) && !intent::is_go_on(s))
+}
+
+/// The text selected in `window`, which must be in front. For a request that does not name it
+/// ("translate this"), one word alone is more likely an address or a file's name left selected.
+fn selected_in(window: &ForegroundWindow, how: intent::Selection) -> Option<Selected> {
+    if uia::foreground_window().ok()?.hwnd != window.hwnd {
+        return None;
+    }
+    let (text, cut) = uia::selected_text(brain::WORDS_TEXT_CHARS)?;
+    if how == intent::Selection::Maybe && !text.contains(char::is_whitespace) {
+        return None;
+    }
+    Some(Selected {
+        title: window.title.clone(),
+        text,
+        cut,
+    })
 }
 
 /// The last steps of a task, as they are told to the user.

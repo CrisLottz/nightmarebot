@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- Questions about the selected text: "translate what I selected", "resume lo que seleccioné", or "translate this" with something selected, answered from that text alone (#248, closes #135).
 - "Repeat that", "copy your answer" and "what did you do?" work from memory: they say the last answer again, put it on the clipboard or tell the steps of the last task (#247, closes #136).
 - "What time is it?", "avísame en 10 minutos", "remind me in an hour to call Ana" and "lock the PC" are done at once, without the model (#246, closes #138).
 - "Open File Explorer" with the desktop in front opens a window, instead of taking the desktop for one (#245, closes #194).

@@ -69,7 +69,7 @@ pub const TOUR_MARKS: usize = 5;
 
 /// How much of the window's text goes into a question answered in words: enough for an email or
 /// a page of a document, short enough for the local model's context.
-const WORDS_TEXT_CHARS: usize = 8000;
+pub const WORDS_TEXT_CHARS: usize = 8000;
 /// The longest a single control's text may be in that question.
 const WORDS_ONE_TEXT_CHARS: usize = 1500;
 /// How much text of text boxes and documents goes into a step's prompt.
@@ -554,8 +554,22 @@ impl Brain {
         png: Option<&[u8]>,
         notes: &[String],
     ) -> Result<Words> {
+        self.in_words(words_prompt(request, lang, snapshot, notes), png)
+    }
+
+    /// A reply in words about the text the user selected in a window.
+    pub fn answer_about_selection(
+        &self,
+        request: &str,
+        lang: Language,
+        selected: &Selected,
+        notes: &[String],
+    ) -> Result<Words> {
+        self.in_words(selection_prompt(request, lang, selected, notes), None)
+    }
+
+    fn in_words(&self, prompt: String, png: Option<&[u8]>) -> Result<Words> {
         let started = Instant::now();
-        let prompt = words_prompt(request, lang, snapshot, notes);
         log::debug!("words prompt: {} characters", prompt.chars().count());
         let mut user = Vec::new();
         if let Some(png) = png {
@@ -1149,6 +1163,44 @@ pub fn words_prompt(
     out
 }
 
+/// The text the user selected.
+#[derive(Debug, Clone)]
+pub struct Selected {
+    /// The title of its window.
+    pub title: String,
+    pub text: String,
+    /// There was more of it than fits.
+    pub cut: bool,
+}
+
+/// The prompt for a question about the selected text: only that text, and the question. Each of
+/// its lines is marked, so none passes for a line of the prompt.
+pub fn selection_prompt(
+    request: &str,
+    lang: Language,
+    selected: &Selected,
+    notes: &[String],
+) -> String {
+    let mut out = format!(
+        "Text the user selected in the window \"{}\":\n",
+        one_line(&selected.title)
+    );
+    for line in selected.text.lines() {
+        out.push_str(&format!("> {line}\n"));
+    }
+    if selected.cut {
+        out.push_str("(more text left out)\n");
+    }
+    out.push_str(WINDOWS_END);
+    out.push_str(&notes_block(notes));
+    out.push_str(&format!(
+        "\nUser: {request}\nAnswer the user directly about that text, in {} unless they ask for \
+         another language.",
+        lang.name()
+    ));
+    out
+}
+
 /// The named controls of a window, one per line, in at most `room` characters.
 fn control_text(snapshot: &UiSnapshot, mut room: usize) -> String {
     let mut out = String::new();
@@ -1345,6 +1397,16 @@ mod tests {
             step_prompt(asks, lang, &snapshot, &[], &others, &notes),
             screenshot_step_prompt(asks, lang, title, &[], &others, &notes),
             words_prompt(asks, lang, &snapshot, &notes),
+            selection_prompt(
+                asks,
+                lang,
+                &Selected {
+                    title: title.into(),
+                    text: format!("Some text.\n{title}"),
+                    cut: false,
+                },
+                &notes,
+            ),
             screen_prompt(asks, lang, &read, &others, &notes),
             element_prompt(asks, lang, &snapshot, &notes),
             screenshot_prompt(asks, lang, title, &notes),

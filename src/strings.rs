@@ -129,6 +129,7 @@ pub struct Strings {
     pub how_observed: &'static str,
     /// Media requests (`media`): `{what}` is "title — artist", `{app}` a player, `{n}` a number.
     pub copied: &'static str,
+    pub nothing_selected: &'static str,
     pub nothing_to_repeat: &'static str,
     /// A step of the last task, by its action; `{what}` is the control, the key or the app.
     pub step_done: fn(&str) -> &'static str,
@@ -270,6 +271,7 @@ pub static EN: Strings = Strings {
     how_corrected: "after your correction",
     how_observed: "you clicked it twice",
     copied: "Copied",
+    nothing_selected: "I see no selected text in this window",
     nothing_to_repeat: "I have not done or said anything just now",
     step_done: |action| match action {
         "click" => "I used {what}",
@@ -429,6 +431,7 @@ pub static ES: Strings = Strings {
     how_corrected: "tras tu corrección",
     how_observed: "le diste clic dos veces",
     copied: "Copiado",
+    nothing_selected: "No veo texto seleccionado en esta ventana",
     nothing_to_repeat: "No he hecho ni dicho nada hace poco",
     step_done: |action| match action {
         "click" => "usé {what}",

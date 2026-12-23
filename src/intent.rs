@@ -455,6 +455,63 @@ pub fn said(text: &str) -> String {
     words[..words.len() - fillers_after(words)].join(" ")
 }
 
+/// How a request is about the text the user selected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Selection {
+    /// It says so: "translate what I selected".
+    Named,
+    /// It may be: "translate this", when something is selected.
+    Maybe,
+}
+
+/// Whether a question to answer in words is about the selected text.
+pub fn about_selection(text: &str) -> Option<Selection> {
+    const NAMES: &[&str] = &[
+        "selected",
+        "selection",
+        "highlighted",
+        "seleccione",
+        "seleccionado",
+        "seleccionada",
+        "seleccion",
+        "seleccionando",
+        "resaltado",
+        "resalte",
+        "subrayado",
+        "subraye",
+    ];
+    const VERBS: &[&str] = &[
+        "translate",
+        "summarize",
+        "summarise",
+        "explain",
+        "traduce",
+        "traduceme",
+        "resume",
+        "resumeme",
+        "explica",
+        "explicame",
+    ];
+    if !wants_answer(text) {
+        return None;
+    }
+    let said = said(text);
+    let words: Vec<&str> = said.split(' ').collect();
+    if words.iter().any(|w| NAMES.contains(w)) {
+        return Some(Selection::Named);
+    }
+    match words.as_slice() {
+        // "Translate this", "traduce esto al inglés"; "explain this error" is of the window.
+        [verb, "this" | "esto", rest @ ..]
+            if VERBS.contains(verb)
+                && matches!(rest, [] | ["to" | "into" | "in" | "al" | "a" | "en", ..]) =>
+        {
+            Some(Selection::Maybe)
+        }
+        _ => None,
+    }
+}
+
 /// What is asked about the last answer or task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Again {
@@ -1477,6 +1534,37 @@ mod tests {
             "¿qué hiciste ayer?",
         ] {
             assert_eq!(about_the_last(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_question_may_be_about_the_selected_text() {
+        for text in [
+            "Translate what I selected",
+            "resume lo que seleccioné",
+            "explain the highlighted text",
+            "¿qué significa el texto seleccionado?",
+            "traduce la selección al inglés",
+        ] {
+            assert_eq!(about_selection(text), Some(Selection::Named), "{text}");
+            assert!(!is_command(text) && !wants_tour(text), "{text}");
+            assert!(crate::media::parse(text).is_none(), "{text}");
+        }
+        for text in [
+            "traduce esto",
+            "Summarize this, please",
+            "translate this to English",
+        ] {
+            assert_eq!(about_selection(text), Some(Selection::Maybe), "{text}");
+        }
+        for text in [
+            "explain this error",
+            "explain this window",
+            "resume este correo",
+            "delete what I selected",
+            "¿qué dice el correo?",
+        ] {
+            assert_eq!(about_selection(text), None, "{text}");
         }
     }
 }

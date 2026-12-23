@@ -288,7 +288,7 @@ pub fn save(config_path: &Path, changes: &Changes) -> Result<Saved> {
             || old_state.caption_size != new_state.caption_size,
     };
     if new_text != text {
-        write_whole(config_path, &new_text)?;
+        crate::config::replace_file(config_path, &new_text)?;
     }
     if new_state != old_state {
         new_state.save()?;
@@ -326,7 +326,7 @@ pub fn write_config(config_path: &Path, new: &Config) -> Result<()> {
         bail!("the settings would not read back as they were set");
     }
     if new_text != text {
-        write_whole(config_path, &new_text)?;
+        crate::config::replace_file(config_path, &new_text)?;
     }
     Ok(())
 }
@@ -350,13 +350,6 @@ fn check(config: &Config) -> Result<()> {
         bail!("the name is empty");
     }
     Ok(())
-}
-
-/// Writes through a file beside it, so a failure halfway leaves the old one.
-fn write_whole(path: &Path, text: &str) -> Result<()> {
-    let part = path.with_extension("toml.part");
-    std::fs::write(&part, text).with_context(|| format!("writing {}", part.display()))?;
-    std::fs::rename(&part, path).with_context(|| format!("replacing {}", path.display()))
 }
 
 /// `text` with the values that differ between `old` and `new` changed, and nothing else.

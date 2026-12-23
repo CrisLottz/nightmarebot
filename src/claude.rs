@@ -9,14 +9,21 @@
 //! `claude_spend.json` and stops asking Claude for the month at `[claude] monthly_limit_usd`.
 //! That count is worked out from the token counts the API returns; the account's own prepaid
 //! balance is the limit that cannot be passed.
+//!
+//! The most a question can cost is set aside before it is sent (see [`Ledger`]), so the limit
+//! also holds for the ones whose cost is never known: no answer in time, or Wayfinder closed
+//! meanwhile. One the user cancels goes on in the background until its cost is known.
 
 use std::path::PathBuf;
-use std::sync::Mutex;
-use std::time::Instant;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
+use anthropic::error::CallError;
 use anthropic::types::messages::{
     Base64ImageSource, Base64ImageSourceMediaType, ContentBlockParam, EffortLevel, ImageBlockParam,
-    JsonOutputFormat, MessageCreateParams, MessageParam, OutputConfig, StopReason,
+    JsonOutputFormat, Message, MessageCreateParams, MessageParam, OutputConfig, StopReason,
     ThinkingConfigAdaptive, ThinkingConfigBetweenTools, ThinkingConfigDisabled,
     ThinkingConfigParam, Usage,
 };
@@ -40,7 +47,7 @@ use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::core::{HSTRING, PWSTR};
 
 use crate::clock::Stamp;
-use crate::config::data_dir;
+use crate::config::{data_dir, replace_file};
 
 /// The entry in the Windows Credential Manager that holds the API key.
 pub const CREDENTIAL: &str = "Wayfinder/Anthropic API key";
@@ -53,6 +60,20 @@ pub struct Claude {
     model: String,
     prices: Prices,
     limit_usd: f64,
+    ledger: Ledger,
+    /// The saved key it was made with; `None` for one from the environment.
+    key: Option<String>,
+}
+
+/// How often a question under way looks at whether it was cancelled.
+const LOOK_EVERY: Duration = Duration::from_millis(50);
+/// The longest wait the API can ask for before the second try; the user is waiting too.
+const LONGEST_WAIT: Duration = Duration::from_secs(5);
+
+/// How long one try may take: the time to read the question, and to write `room` tokens at the
+/// pace of the slowest models.
+fn time_for(room: i64) -> Duration {
+    Duration::from_secs(20 + room.max(0) as u64 / 60)
 }
 
 /// US$ per million tokens.
@@ -72,15 +93,35 @@ impl Claude {
                      (US$ per million tokens) in its [[models]] entry"
             )
         })?;
-        let client = match stored_key() {
-            Some(key) => anthropic::Client::new(key)?,
-            None => anthropic::Client::from_env().map_err(|_| {
-                anyhow!(
-                    "there is no Claude API key: run `wayfinder-cli cloud key` and paste it \
-                     (or set ANTHROPIC_API_KEY)"
-                )
-            })?,
+        let key = stored_key();
+        // No retries of the SDK's own: it also sends again what may have been billed already (a
+        // question that got no answer in time).
+        let client = match &key {
+            Some(key) => anthropic::Client::builder()
+                .api_key(key)
+                .max_retries(0)
+                .build()?,
+            None => anthropic::ClientBuilder::from_env()
+                .max_retries(0)
+                .build()
+                .map_err(|_| {
+                    anyhow!(
+                        "there is no Claude API key: run `wayfinder-cli cloud key` and paste it \
+                         (or set ANTHROPIC_API_KEY)"
+                    )
+                })?,
         };
+        Self::with(client, key, model, prices, limit_usd, Ledger::open())
+    }
+
+    fn with(
+        client: anthropic::Client,
+        key: Option<String>,
+        model: &str,
+        prices: Prices,
+        limit_usd: f64,
+        ledger: Ledger,
+    ) -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .thread_name("claude")
@@ -92,6 +133,8 @@ impl Claude {
             model: model.to_string(),
             prices,
             limit_usd,
+            ledger,
+            key,
         })
     }
 
@@ -99,18 +142,26 @@ impl Claude {
         &self.model
     }
 
+    /// Whether another key was saved (or this one deleted) since it was made.
+    pub fn key_changed(&self) -> bool {
+        stored_key() != self.key
+    }
+
     /// One question: `system`, then `parts` (text, and a PNG screenshot as a `data:` URL, in the
-    /// shape the local model server takes), answered as JSON that matches `schema`.
-    pub fn ask(&self, system: &str, parts: &[Value], schema: &str, think: bool) -> Result<String> {
-        let spent = Spend::load();
-        if spent.usd >= self.limit_usd {
-            bail!(
-                "Claude has used this month's limit (US${:.2} of US${:.2}, [claude] \
-                 monthly_limit_usd): choose a local model in the menu",
-                spent.usd,
-                self.limit_usd
-            );
+    /// shape the local model server takes), answered as JSON that matches `schema`. Returns as
+    /// soon as `cancel` is set.
+    pub fn ask(
+        &self,
+        system: &str,
+        parts: &[Value],
+        schema: &str,
+        think: bool,
+        cancel: &AtomicBool,
+    ) -> Result<String> {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("cancelled");
         }
+        let most_input = most_input_tokens(system, parts, schema);
         let schema: Value = serde_json::from_str(schema).context("the answer's schema")?;
         let mut content: Vec<ContentBlockParam> = Vec::new();
         for part in parts {
@@ -151,21 +202,34 @@ impl Claude {
                 .system(system)
                 .output_config(output)
                 .thinking(thinking);
-        let started = Instant::now();
-        let message = self
-            .runtime
-            .block_on(async { self.client.messages().create(&params).await })
-            .map_err(|e| anyhow!("Claude: {e}"))?;
-        let cost = self.cost(&message.usage);
-        let total = self.record(cost, &message.usage);
-        info!(
-            "{}: {} tokens in, {} out, US${cost:.5} ({}/month: US${total:.5}), {} ms",
-            self.model,
-            message.usage.input_tokens,
-            message.usage.output_tokens,
-            Stamp::now().month(),
-            started.elapsed().as_millis()
-        );
+        let most = cost(&self.model, self.prices, most_input, 0, 0, room as u64);
+        let given_up = Arc::new(AtomicBool::new(false));
+        let question = Question {
+            client: self.client.clone(),
+            params,
+            limit: time_for(room),
+            model: self.model.clone(),
+            prices: self.prices,
+            aside: self.ledger.set_aside(most, self.limit_usd)?,
+            given_up: given_up.clone(),
+        };
+        let (answered, answer) = mpsc::channel();
+        self.runtime.spawn(async move {
+            // Nobody listens any more when it was cancelled: its cost is counted all the same.
+            let _ = answered.send(question.ask().await);
+        });
+        let message = loop {
+            match answer.recv_timeout(LOOK_EVERY) {
+                Ok(message) => break message?,
+                Err(RecvTimeoutError::Timeout) if cancel.load(Ordering::Relaxed) => {
+                    given_up.store(true, Ordering::Relaxed);
+                    info!("cancelled while Claude was being asked");
+                    bail!("cancelled");
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => bail!("the question to Claude was dropped"),
+            }
+        };
         match message.stop_reason {
             Some(StopReason::EndTurn) => Ok(message.text()),
             Some(StopReason::Refusal) => bail!("Claude declined to answer"),
@@ -173,36 +237,121 @@ impl Claude {
             other => bail!("Claude stopped early: {other:?}"),
         }
     }
+}
 
-    /// What one answer cost, from the token counts the API returned.
-    fn cost(&self, usage: &Usage) -> f64 {
-        let written = usage.cache_creation_input_tokens.unwrap_or(0);
-        let read = usage.cache_read_input_tokens.unwrap_or(0);
-        let mut prices = self.prices;
-        // Claude Haiku 5.5 costs five times as much for a prompt over 100,000 tokens.
-        if self.model.starts_with("claude-haiku-5-5")
-            && usage.input_tokens + written + read > 100_000
-        {
-            prices = Prices {
-                input: prices.input * 5.0,
-                output: prices.output * 5.0,
+/// What the tokens of one question cost: `written` to the API's cache and `read` from it.
+fn cost(model: &str, prices: Prices, input: u64, written: u64, read: u64, output: u64) -> f64 {
+    let mut prices = prices;
+    // Claude Haiku 5.5 costs five times as much for a prompt over 100,000 tokens.
+    if model.starts_with("claude-haiku-5-5") && input + written + read > 100_000 {
+        prices = Prices {
+            input: prices.input * 5.0,
+            output: prices.output * 5.0,
+        };
+    }
+    let input = input as f64 + written as f64 * 1.25 + read as f64 * 0.1;
+    (input * prices.input + output as f64 * prices.output) / 1_000_000.0
+}
+
+/// A question on its way to Claude, with the money set aside for it. It runs on the runtime to its
+/// end, also after the user cancelled: the API may bill it either way, and its answer says how
+/// much.
+struct Question {
+    client: anthropic::Client,
+    params: MessageCreateParams,
+    limit: Duration,
+    model: String,
+    prices: Prices,
+    aside: Aside,
+    given_up: Arc<AtomicBool>,
+}
+
+impl Question {
+    /// Asks, and once more when the first try failed without being billed.
+    async fn ask(self) -> Result<Message> {
+        let started = Instant::now();
+        let mut again = true;
+        loop {
+            let asked = self
+                .client
+                .messages()
+                .create(&self.params)
+                .timeout(self.limit)
+                .await;
+            let error = match asked {
+                Ok(message) => {
+                    self.count(&message.usage, started);
+                    return Ok(message);
+                }
+                Err(error) => error,
             };
+            if may_be_billed(&error) {
+                info!("Claude did not answer and may bill it: counted as the most it can cost");
+                return Err(match error {
+                    CallError::Timeout(_) => {
+                        anyhow!("Claude did not answer within {} s", self.limit.as_secs())
+                    }
+                    error => anyhow!("Claude: {error}"),
+                });
+            }
+            let wait = match &error {
+                CallError::Api(e) if e.is_retryable() => {
+                    Some(e.retry_after().unwrap_or(Duration::from_millis(500)))
+                }
+                e if e.is_connect() => Some(Duration::from_millis(500)),
+                _ => None,
+            };
+            if let Some(wait) = wait.filter(|wait| again && *wait <= LONGEST_WAIT) {
+                info!("asking Claude again in {} ms: {error}", wait.as_millis());
+                again = false;
+                tokio::time::sleep(wait).await;
+                if !self.given_up.load(Ordering::Relaxed) {
+                    continue;
+                }
+            }
+            self.aside.give_back();
+            return Err(anyhow!("Claude: {error}"));
         }
-        let input = usage.input_tokens as f64 + written as f64 * 1.25 + read as f64 * 0.1;
-        (input * prices.input + usage.output_tokens as f64 * prices.output) / 1_000_000.0
     }
 
-    /// Adds an answer to the month's count; returns the month's total.
-    fn record(&self, cost: f64, usage: &Usage) -> f64 {
-        Ledger::open().add(
-            cost,
-            usage.input_tokens.max(0) as u64,
-            usage.output_tokens.max(0) as u64,
-        )
+    /// Counts what an answer cost, whatever it says, in place of what was set aside for it.
+    fn count(&self, usage: &Usage, started: Instant) {
+        let tokens = |n: i64| n.max(0) as u64;
+        let (input, output) = (tokens(usage.input_tokens), tokens(usage.output_tokens));
+        let cost = cost(
+            &self.model,
+            self.prices,
+            input,
+            tokens(usage.cache_creation_input_tokens.unwrap_or(0)),
+            tokens(usage.cache_read_input_tokens.unwrap_or(0)),
+            output,
+        );
+        self.aside
+            .settle(&self.model, cost, input, output, started.elapsed());
     }
 }
 
+/// Whether a question that failed can have been billed all the same: it reached the API, and no
+/// error came back from it.
+fn may_be_billed(error: &CallError) -> bool {
+    match error {
+        CallError::Api(e) => e.status().is_success() || gave_up_waiting(e.status().as_u16()),
+        CallError::Request(_) => false,
+        e => !e.is_connect(),
+    }
+}
+
+/// The statuses of a server on the way that stopped waiting for the model: it may have answered,
+/// and been billed, all the same.
+pub(crate) fn gave_up_waiting(status: u16) -> bool {
+    matches!(status, 408 | 504 | 524)
+}
+
 /// Where what the paid models cost is kept, `claude_spend.json`; another file in the tests.
+///
+/// The most a question can cost is set aside in it before the question is sent, and what it did
+/// cost takes its place once the answer says so. What never gets an answer stays counted: the
+/// limit holds even when the cost is not known.
 #[derive(Debug, Clone)]
 pub(crate) struct Ledger(pub(crate) PathBuf);
 
@@ -211,48 +360,134 @@ impl Ledger {
         Self(data_dir().unwrap_or_default().join("claude_spend.json"))
     }
 
-    /// The count of the month under way.
-    pub(crate) fn load(&self) -> Spend {
+    /// The count of the month under way. A file that is there and cannot be read is an error, not
+    /// a month without a cent spent.
+    pub(crate) fn load(&self) -> Result<Spend> {
+        let saved: Spend = match std::fs::read_to_string(&self.0) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Spend::default(),
+            read => read
+                .map_err(anyhow::Error::from)
+                .and_then(|text| Ok(serde_json::from_str(&text)?))
+                .with_context(|| {
+                    format!(
+                        "what the paid models cost this month cannot be read, so the limit cannot \
+                         be kept: mend or delete {}",
+                        self.0.display()
+                    )
+                })?,
+        };
         let month = Stamp::now().month();
-        let saved: Option<Spend> = std::fs::read_to_string(&self.0)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok());
-        match saved {
-            Some(spend) if spend.month == month => spend,
-            _ => Spend {
-                month,
-                ..Spend::default()
-            },
+        if saved.month == month {
+            return Ok(saved);
         }
+        Ok(Spend {
+            month,
+            ..Spend::default()
+        })
     }
 
-    /// Adds a paid answer (Claude's, or a paid endpoint's) to the month's count; returns the
-    /// month's total. Requests from the tray and the terminal must not add to it at once.
-    pub(crate) fn add(&self, cost: f64, input_tokens: u64, output_tokens: u64) -> f64 {
-        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-        let _one_at_a_time = ONE_AT_A_TIME.lock();
-        let mut spend = self.load();
-        spend.usd += cost;
-        spend.requests += 1;
-        spend.input_tokens += input_tokens;
-        spend.output_tokens += output_tokens;
-        if let Err(e) = self.save(&spend) {
-            log::warn!("could not save what the paid models cost: {e:#}");
-        }
-        spend.usd
+    /// Sets aside `most` US$ for a question about to be sent; an error when the month's `limit`
+    /// has no room for it.
+    pub(crate) fn set_aside(&self, most: f64, limit: f64) -> Result<Aside> {
+        let spend = self.change(|spend| {
+            if spend.usd >= limit {
+                bail!(
+                    "the paid models have used this month's limit (US${:.2} of US${limit:.2}, \
+                         [claude] monthly_limit_usd): choose a local model in the menu",
+                    spend.usd
+                );
+            }
+            if spend.usd + most > limit {
+                bail!(
+                    "this question can cost up to US${most:.4}, more than what is left of this \
+                         month's limit (US${:.4} of US${limit:.2}, [claude] monthly_limit_usd): \
+                         choose a local model in the menu",
+                    limit - spend.usd
+                );
+            }
+            spend.usd += most;
+            Ok(())
+        })?;
+        Ok(Aside {
+            ledger: self.clone(),
+            month: spend.month,
+            usd: most,
+        })
     }
 
-    fn save(&self, spend: &Spend) -> Result<()> {
+    /// Reads the count, changes it and writes it, one at a time: the tray and the terminal can
+    /// ask at once, and a question the user cancelled ends while the next one is asked.
+    fn change(&self, change: impl FnOnce(&mut Spend) -> Result<()>) -> Result<Spend> {
         if let Some(dir) = self.0.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(&self.0, serde_json::to_string_pretty(spend)?)?;
-        Ok(())
+        let one_at_a_time = std::fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.0.with_extension("lock"))?;
+        one_at_a_time.lock()?;
+        let mut spend = self.load()?;
+        change(&mut spend)?;
+        replace_file(&self.0, &serde_json::to_string_pretty(&spend)?)?;
+        Ok(spend)
+    }
+}
+
+/// The money set aside for a question. Dropped without a word, it stays counted: what the
+/// question cost is not known.
+#[derive(Debug)]
+pub(crate) struct Aside {
+    ledger: Ledger,
+    month: String,
+    usd: f64,
+}
+
+impl Aside {
+    /// `model` answered: `cost` takes the place of what was set aside.
+    pub(crate) fn settle(&self, model: &str, cost: f64, input: u64, output: u64, took: Duration) {
+        let counted = self.replace_with(cost, |spend| {
+            spend.requests += 1;
+            spend.input_tokens += input;
+            spend.output_tokens += output;
+        });
+        if let Some(spend) = counted {
+            info!(
+                "{model}: {input} tokens in, {output} out, US${cost:.5} ({}/month: US${:.5}), {} ms",
+                spend.month,
+                spend.usd,
+                took.as_millis()
+            );
+        }
+    }
+
+    /// The question was not billed: what was set aside for it is free again.
+    pub(crate) fn give_back(&self) {
+        self.replace_with(0.0, |_| {});
+    }
+
+    fn replace_with(&self, cost: f64, also: impl FnOnce(&mut Spend)) -> Option<Spend> {
+        self.ledger
+            .change(|spend| {
+                // A month that ended meanwhile took what was set aside with it.
+                if spend.month == self.month {
+                    spend.usd = (spend.usd - self.usd).max(0.0);
+                }
+                spend.usd += cost;
+                also(spend);
+                Ok(())
+            })
+            .map_err(|e| log::warn!("could not save what the paid models cost: {e:#}"))
+            .ok()
     }
 }
 
 /// The most tokens one picture takes, on the models that see it at full size.
 const PICTURE_TOKENS: u64 = 4_784;
+
+/// What the API adds to a question of its own, such as the instructions that keep an answer to its
+/// schema.
+const ADDED_TOKENS: u64 = 500;
 
 /// The most tokens a question can take, for when nothing says how many it took: one for every
 /// two bytes of its text (they are three or four letters long in most), and a whole picture's
@@ -266,7 +501,7 @@ pub(crate) fn most_input_tokens(system: &str, parts: &[Value], schema: &str) -> 
             None => pictures += 1,
         }
     }
-    text as u64 / 2 + pictures * PICTURE_TOKENS
+    text as u64 / 2 + pictures * PICTURE_TOKENS + ADDED_TOKENS
 }
 
 /// How a model answers without thinking, which differs between models.
@@ -329,7 +564,7 @@ pub struct Spend {
 }
 
 impl Spend {
-    pub fn load() -> Self {
+    pub fn load() -> Result<Self> {
         Ledger::open().load()
     }
 }
@@ -491,6 +726,7 @@ pub fn read_hidden_line() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn each_model_is_asked_not_to_think_in_the_way_it_takes() {
@@ -556,6 +792,187 @@ mod tests {
         // The order of the properties is kept: what the step is comes before the action.
         let keys: Vec<&String> = fixed["properties"].as_object().unwrap().keys().collect();
         assert_eq!(keys, ["reply", "action", "name", "text"]);
+    }
+
+    const ANSWER: &str = r#"{"id":"msg_1","type":"message","role":"assistant",
+        "model":"claude-haiku-5-5","content":[{"type":"text","text":"{\"reply\":\"ok\"}"}],
+        "stop_reason":"end_turn","stop_sequence":null,
+        "usage":{"input_tokens":1000,"output_tokens":100}}"#;
+    const BUSY: &str = r#"{"type":"error","error":{"type":"overloaded_error","message":"busy"}}"#;
+    /// 1,000 tokens in at US$1 and 100 out at US$10 per million.
+    const COST: f64 = 0.002;
+
+    /// A Claude that asks a server on this PC, with a count of its own. `answers` come one after
+    /// the other: a status, a body and how long it takes. The number says how many were asked.
+    fn stub(
+        name: &str,
+        limit_usd: f64,
+        answers: &'static [(u16, &'static str, u64)],
+    ) -> (Claude, Arc<AtomicUsize>) {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        let url = crate::stub::serve(move |asked, out| {
+            assert!(asked.head.starts_with("post /v1/messages"));
+            let i = count.fetch_add(1, Ordering::Relaxed);
+            let (status, body, ms) = answers[i.min(answers.len() - 1)];
+            std::thread::sleep(Duration::from_millis(ms));
+            crate::stub::json(out, status, body);
+        });
+        let client = anthropic::Client::builder()
+            .api_key("not a real key")
+            .base_url(url)
+            .max_retries(0)
+            .build()
+            .unwrap();
+        let prices = Prices {
+            input: 1.0,
+            output: 10.0,
+        };
+        let ledger = Ledger(crate::stub::folder(name).join("spend.json"));
+        let claude =
+            Claude::with(client, None, "claude-haiku-5-5", prices, limit_usd, ledger).unwrap();
+        (claude, asked)
+    }
+
+    fn ask(claude: &Claude, cancel: &AtomicBool) -> Result<String> {
+        let hi = [json!({ "type": "text", "text": "hi" })];
+        let schema = r#"{"type":"object","properties":{"reply":{"type":"string"}}}"#;
+        claude.ask("system", &hi, schema, false, cancel)
+    }
+
+    fn spent(claude: &Claude) -> Spend {
+        claude.ledger.load().unwrap()
+    }
+
+    fn near(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
+    }
+
+    #[test]
+    fn an_answer_is_counted_at_its_cost() {
+        let (claude, asked) = stub("claude-cost", 5.0, &[(200, ANSWER, 0)]);
+        let never = AtomicBool::new(false);
+        assert_eq!(ask(&claude, &never).unwrap(), r#"{"reply":"ok"}"#);
+        let spend = spent(&claude);
+        assert!(near(spend.usd, COST), "{spend:?}");
+        assert_eq!(
+            (spend.requests, spend.input_tokens, spend.output_tokens),
+            (1, 1000, 100)
+        );
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_cancelled_question_returns_at_once_and_its_cost_is_counted_later() {
+        let (claude, asked) = stub("claude-cancel", 5.0, &[(200, ANSWER, 1500)]);
+        let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(300));
+                cancel.store(true, Ordering::Relaxed);
+            });
+            assert!(ask(&claude, &cancel).is_err());
+        });
+        assert!(started.elapsed() < Duration::from_millis(1200));
+        // Until the answer says what it cost, the most it can be is set aside.
+        let held = spent(&claude);
+        assert!(held.usd > COST && held.requests == 0, "{held:?}");
+        while spent(&claude).requests == 0 && started.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(near(spent(&claude).usd, COST), "{:?}", spent(&claude));
+        // Cancelled before it was asked: nothing is sent.
+        assert!(ask(&claude, &cancel).is_err());
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_busy_api_is_asked_once_more_and_costs_nothing() {
+        let never = AtomicBool::new(false);
+        let (claude, asked) = stub("claude-busy", 5.0, &[(529, BUSY, 0), (200, ANSWER, 0)]);
+        assert!(ask(&claude, &never).is_ok());
+        assert_eq!(asked.load(Ordering::Relaxed), 2);
+        assert!(near(spent(&claude).usd, COST));
+
+        let (claude, asked) = stub("claude-down", 5.0, &[(529, BUSY, 0)]);
+        assert!(ask(&claude, &never).is_err());
+        assert_eq!(asked.load(Ordering::Relaxed), 2);
+        assert!(near(spent(&claude).usd, 0.0), "{:?}", spent(&claude));
+    }
+
+    #[test]
+    fn no_answer_in_time_is_not_asked_again_and_stays_counted() {
+        let (claude, asked) = stub("claude-slow", 5.0, &[(200, ANSWER, 3000)]);
+        let question = Question {
+            client: claude.client.clone(),
+            params: MessageCreateParams::new("claude-haiku-5-5", [MessageParam::user("hi")], 100),
+            limit: Duration::from_millis(300),
+            model: claude.model.clone(),
+            prices: claude.prices,
+            aside: claude.ledger.set_aside(0.5, 5.0).unwrap(),
+            given_up: Arc::new(AtomicBool::new(false)),
+        };
+        let error = claude.runtime.block_on(question.ask()).unwrap_err();
+        assert!(error.to_string().contains("did not answer"), "{error}");
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+        assert!(near(spent(&claude).usd, 0.5), "{:?}", spent(&claude));
+    }
+
+    #[test]
+    fn a_question_that_could_pass_the_limit_is_not_sent() {
+        // It costs US$0.002, but can cost up to 1,024 tokens out: US$0.01.
+        let (claude, asked) = stub("claude-limit", 0.005, &[(200, ANSWER, 0)]);
+        let error = ask(&claude, &AtomicBool::new(false)).unwrap_err();
+        assert!(error.to_string().contains("limit"), "{error}");
+        assert_eq!(asked.load(Ordering::Relaxed), 0);
+        assert!(near(spent(&claude).usd, 0.0));
+    }
+
+    #[test]
+    fn the_count_survives_questions_at_once_and_a_new_month() {
+        let ledger = Ledger(crate::stub::folder("ledger").join("spend.json"));
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for i in 0..5 {
+                        let aside = ledger.set_aside(0.5, 100.0).unwrap();
+                        if i % 2 == 0 {
+                            aside.settle("m", 0.25, 10, 1, Duration::ZERO);
+                        } else {
+                            aside.give_back();
+                        }
+                    }
+                });
+            }
+        });
+        let spend = ledger.load().unwrap();
+        assert_eq!((spend.requests, spend.input_tokens), (12, 120));
+        assert!(near(spend.usd, 3.0), "{spend:?}");
+
+        // Last month's count, and money set aside in it: the new one starts from zero.
+        let old = Aside {
+            ledger: ledger.clone(),
+            month: "2001-01".into(),
+            usd: 9.0,
+        };
+        let saved = r#"{"month":"2001-01","usd":9.0,"requests":7}"#;
+        std::fs::write(&ledger.0, saved).unwrap();
+        assert!(near(ledger.load().unwrap().usd, 0.0));
+        old.settle("m", 0.25, 10, 1, Duration::ZERO);
+        assert!(near(ledger.load().unwrap().usd, 0.25));
+    }
+
+    #[test]
+    fn a_count_that_cannot_be_read_is_not_a_month_without_spending() {
+        let ledger = Ledger(crate::stub::folder("ledger-broken").join("spend.json"));
+        std::fs::write(&ledger.0, "{ \"month\": \"20").unwrap();
+        assert!(ledger.load().is_err());
+        assert!(ledger.set_aside(0.1, 5.0).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&ledger.0).unwrap(),
+            "{ \"month\": \"20"
+        );
     }
 
     #[test]

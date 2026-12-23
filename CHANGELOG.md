@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- A headset that is not connected is in the log once, instead of one warning every 5 seconds (#229, closes #226).
 - A VM whose agent is another version is now in the log once, instead of one warning every second (#222, closes #88).
 - The tests of the keys that are left to the user no longer depend on what has the keyboard focus on the PC that runs them (#221, closes #82).
 - The glass caption now follows what moves behind it while an answer is shown, and pointing at a very tall list no longer uses hundreds of megabytes (#220, closes #132).

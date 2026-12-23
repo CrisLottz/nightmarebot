@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,6 +16,9 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 /// Whisper's sample rate.
 pub const RATE: u32 = 16_000;
+
+/// The microphone of the settings was not there the last time it was looked for.
+static MISSING: AtomicBool = AtomicBool::new(false);
 
 /// Records the microphone (or, for tests, plays a WAV file as if it were the microphone) into a
 /// buffer that the caller drains as it goes.
@@ -62,10 +65,18 @@ impl Recorder {
             })
         };
         let device = match chosen {
-            Some(d) => d,
+            Some(d) => {
+                if MISSING.swap(false, Ordering::Relaxed) {
+                    log::info!("the microphone in the settings is connected again");
+                }
+                d
+            }
             None => {
                 if !wanted.is_empty() {
-                    log::warn!("no microphone matches {device:?}; using the default one");
+                    // The wake word tries again every few seconds: said once while it lasts.
+                    if !MISSING.swap(true, Ordering::Relaxed) {
+                        log::warn!("no microphone matches {device:?}; using the default one");
+                    }
                 }
                 host.default_input_device()
                     .context("there is no microphone")?

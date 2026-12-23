@@ -2,7 +2,10 @@
 //!
 //! Saving changes `config.toml` in place: only the values that changed are written, so its
 //! comments, its order and the lines left alone stay as they were. The menu's choices go to
-//! `state.json`, the preferences to `preferences.md`. A template is a named copy of the settings
+//! `state.json`, the preferences to `preferences.md`. What counts as changed is what the user
+//! changed in the window since it read the settings: the files are read again on saving, so a
+//! model picked in the menu, a preference told by voice or a line edited by hand meanwhile stays.
+//! A template is a named copy of the settings
 //! and the menu's choices; loading one, or the defaults, only fills the window, and nothing is
 //! written until Save.
 //!
@@ -12,7 +15,8 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table};
 
@@ -60,13 +64,169 @@ pub fn snapshot(config_path: &Path) -> Result<Value> {
     }))
 }
 
-/// What the window sends to save: the whole of each part, as it shows it.
-#[derive(Debug, Deserialize)]
-pub struct Changes {
+/// What the window can change, as it shows it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Shown {
     pub config: Value,
     pub state: Value,
-    pub preferences: Option<Vec<String>>,
-    pub autostart: Option<bool>,
+    pub prefs: Vec<String>,
+    pub autostart: bool,
+}
+
+impl Shown {
+    /// What the files say now.
+    fn current(config: &Config, state: &State) -> Result<Self> {
+        Ok(Self {
+            config: serde_json::to_value(config)?,
+            state: serde_json::to_value(state)?,
+            prefs: crate::preferences::load(),
+            autostart: crate::autostart::is_enabled(),
+        })
+    }
+}
+
+/// What the window sends to save: what it showed when it read the settings, and what it shows
+/// now. The difference is what the user changed in it.
+#[derive(Debug, Deserialize)]
+pub struct Changes {
+    pub was: Shown,
+    pub now: Shown,
+}
+
+impl Changes {
+    /// What the user changed in the window, on top of `current`: a value changed in both places
+    /// is the window's, and anything else changed elsewhere since the window read it stays.
+    fn over(&self, current: Shown) -> Result<Shown> {
+        let config = "a setting has a value of the wrong kind";
+        let state = "a menu choice has a wrong value";
+        let list = |prefs: &[String]| {
+            let kept = prefs.iter().map(|p| p.trim()).filter(|p| !p.is_empty());
+            json!(kept.collect::<Vec<_>>())
+        };
+        let prefs = with_changes(
+            &list(&self.was.prefs),
+            &list(&self.now.prefs),
+            &json!(current.prefs),
+        );
+        Ok(Shown {
+            config: with_changes(
+                &whole::<Config>(&self.was.config).context(config)?,
+                &whole::<Config>(&self.now.config).context(config)?,
+                &current.config,
+            ),
+            state: with_changes(
+                &whole::<State>(&self.was.state).context(state)?,
+                &whole::<State>(&self.now.state).context(state)?,
+                &current.state,
+            ),
+            prefs: serde_json::from_value(prefs)?,
+            autostart: if self.was.autostart == self.now.autostart {
+                current.autostart
+            } else {
+                self.now.autostart
+            },
+        })
+    }
+}
+
+/// `value` with every field a `T` has, so two of them compare field by field: a model added in
+/// the window comes with only the fields it shows.
+fn whole<T: DeserializeOwned + Serialize>(value: &Value) -> Result<Value> {
+    Ok(serde_json::to_value(serde_json::from_value::<T>(
+        value.clone(),
+    )?)?)
+}
+
+/// `current` with what changed between `was` and `now`, and nothing else.
+fn with_changes(was: &Value, now: &Value, current: &Value) -> Value {
+    if was == now {
+        return current.clone();
+    }
+    if was == current {
+        return now.clone();
+    }
+    match (was, now, current) {
+        (Value::Object(was), Value::Object(now), Value::Object(current)) => {
+            let mut out = current.clone();
+            for key in was.keys().filter(|k| !now.contains_key(*k)) {
+                out.remove(key);
+            }
+            for (key, n) in now {
+                let w = was.get(key).unwrap_or(&Value::Null);
+                if w == n {
+                    continue;
+                }
+                let c = current.get(key).unwrap_or(&Value::Null);
+                // A command line means something only as a whole: the window's, not a mix.
+                let value = if key == "extra_args" {
+                    n.clone()
+                } else {
+                    with_changes(w, n, c)
+                };
+                out.insert(key.clone(), value);
+            }
+            Value::Object(out)
+        }
+        (Value::Array(was), Value::Array(now), Value::Array(current)) => {
+            Value::Array(list_with_changes(was, now, current))
+        }
+        _ => now.clone(),
+    }
+}
+
+/// A list with its changes: entries added, removed or edited in the window, and those added or
+/// removed elsewhere.
+fn list_with_changes(was: &[Value], now: &[Value], current: &[Value]) -> Vec<Value> {
+    let mut out = Vec::new();
+    for (n, pick) in now.iter().zip(pair(now, was)) {
+        let Some(w) = pick.map(|i| &was[i]) else {
+            out.push(n.clone());
+            continue;
+        };
+        match current.iter().find(|c| same_entry(c, w)) {
+            Some(c) => out.push(with_changes(w, n, c)),
+            // Removed elsewhere, and left alone in the window.
+            None if w == n => {}
+            None => out.push(n.clone()),
+        }
+    }
+    for c in current {
+        let known = was.iter().chain(&out).any(|e| same_entry(e, c));
+        if !known {
+            out.push(c.clone());
+        }
+    }
+    out
+}
+
+/// Whether two entries of a list are the same one: by name for a table (`[[models]]`), else by
+/// value.
+fn same_entry(a: &Value, b: &Value) -> bool {
+    match (a.as_object(), b.as_object()) {
+        (Some(a), Some(b)) => a.get("name") == b.get("name"),
+        _ => a == b,
+    }
+}
+
+/// Which entry of `old` each one of `new` was: the same one, else the first left (it was renamed
+/// or edited), else none (it is new).
+fn pair(new: &[Value], old: &[Value]) -> Vec<Option<usize>> {
+    let mut used = vec![false; old.len()];
+    let mut picks: Vec<Option<usize>> = new
+        .iter()
+        .map(|n| {
+            let i = (0..old.len()).find(|&i| !used[i] && same_entry(&old[i], n))?;
+            used[i] = true;
+            Some(i)
+        })
+        .collect();
+    for pick in picks.iter_mut().filter(|p| p.is_none()) {
+        if let Some(i) = used.iter().position(|used| !used) {
+            used[i] = true;
+            *pick = Some(i);
+        }
+    }
+    picks
 }
 
 /// What saving changed, for the running app.
@@ -79,13 +239,28 @@ pub struct Saved {
     pub caption: bool,
 }
 
-/// Checks `changes` and writes what differs from the files. Nothing is written when a value is
-/// wrong.
-pub fn save(config_path: &Path, changes: Changes) -> Result<Saved> {
-    let text = std::fs::read_to_string(config_path).unwrap_or_default();
+/// The settings read again, with what the user changed in the window and has not saved on top:
+/// `snapshot` as at the start, and `now`, what the window shows from here on.
+pub fn refresh(config_path: &Path, changes: &Changes) -> Result<Value> {
+    let snapshot = snapshot(config_path)?;
+    let current = Shown {
+        config: snapshot["config"].clone(),
+        state: snapshot["state"].clone(),
+        prefs: serde_json::from_value(snapshot["preferences"].clone())?,
+        autostart: snapshot["autostart"] == true,
+    };
+    let now = changes.over(current)?;
+    Ok(json!({ "snapshot": snapshot, "now": now }))
+}
+
+/// Checks `changes` and writes them over what the files say now. Nothing is written when a value
+/// is wrong.
+pub fn save(config_path: &Path, changes: &Changes) -> Result<Saved> {
+    let text = read_config(config_path)?;
     let old = Config::parse(&text)?;
-    let new: Config = serde_json::from_value(changes.config)
-        .context("a setting has a value of the wrong kind")?;
+    let old_state = State::load();
+    let asked = changes.over(Shown::current(&old, &old_state)?)?;
+    let new: Config = serde_json::from_value(asked.config)?;
     check(&new)?;
     let new_text = merged(
         &text,
@@ -97,9 +272,7 @@ pub fn save(config_path: &Path, changes: Changes) -> Result<Saved> {
     if serde_json::to_value(&reread)? != serde_json::to_value(&new)? {
         bail!("the settings would not read back as they were set");
     }
-    let old_state = State::load();
-    let new_state: State =
-        serde_json::from_value(changes.state).context("a menu choice has a wrong value")?;
+    let new_state: State = serde_json::from_value(asked.state)?;
 
     let saved = Saved {
         restart: old.hotkey != new.hotkey
@@ -120,28 +293,28 @@ pub fn save(config_path: &Path, changes: Changes) -> Result<Saved> {
     if new_state != old_state {
         new_state.save()?;
     }
-    if let Some(list) = changes.preferences {
-        let list: Vec<String> = list
-            .iter()
-            .map(|p| p.trim().to_string())
-            .filter(|p| !p.is_empty())
-            .collect();
-        if list != crate::preferences::load() {
-            crate::preferences::save(&list)?;
-        }
+    if asked.prefs != crate::preferences::load() {
+        crate::preferences::save(&asked.prefs)?;
     }
-    if let Some(on) = changes.autostart
-        && on != crate::autostart::is_enabled()
-    {
-        crate::autostart::set(on)?;
+    if asked.autostart != crate::autostart::is_enabled() {
+        crate::autostart::set(asked.autostart)?;
     }
     Ok(saved)
+}
+
+/// The settings file's text; empty when there is none. One that is there and cannot be read (a
+/// program holds it) is an error: taken for an empty one, it would be written over.
+fn read_config(path: &Path) -> Result<String> {
+    match std::fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        read => read.with_context(|| format!("reading {}", path.display())),
+    }
 }
 
 /// Writes `new` over the settings file as `save` does: only the values that differ change, the
 /// rest of the file (comments, order) stays, and nothing is written unless it reads back as `new`.
 pub fn write_config(config_path: &Path, new: &Config) -> Result<()> {
-    let text = std::fs::read_to_string(config_path).unwrap_or_default();
+    let text = read_config(config_path)?;
     let old = Config::parse(&text)?;
     let new_text = merged(
         &text,
@@ -262,39 +435,13 @@ fn apply_tables(
         table.remove(key);
         return Ok(());
     }
-    let name = |v: &Value| {
-        v.get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string()
-    };
     let old_values: Vec<Value> = old.as_array().cloned().unwrap_or_default();
     let mut old_tables: Vec<Option<Table>> = match table.get(key) {
         Some(Item::ArrayOfTables(a)) => a.iter().cloned().map(Some).collect(),
         Some(_) => bail!("{} is not written as [[{key}]] tables", at.join(".")),
         None => Vec::new(),
     };
-    let mut used = vec![false; old_values.len()];
-    // Each new entry: the old one with its name, else the first old one left, else a new table.
-    let mut picks: Vec<Option<usize>> = new
-        .iter()
-        .map(|n| {
-            let i = old_values
-                .iter()
-                .enumerate()
-                .position(|(i, o)| !used[i] && name(o) == name(n) && i < old_tables.len());
-            if let Some(i) = i {
-                used[i] = true;
-            }
-            i
-        })
-        .collect();
-    for pick in picks.iter_mut().filter(|p| p.is_none()) {
-        if let Some(i) = (0..old_values.len().min(old_tables.len())).find(|&i| !used[i]) {
-            used[i] = true;
-            *pick = Some(i);
-        }
-    }
+    let picks = pair(new, &old_values[..old_values.len().min(old_tables.len())]);
     let fresh = serde_json::to_value(ModelChoice::default())?;
     let mut out = ArrayOfTables::new();
     for (n, pick) in new.iter().zip(picks) {
@@ -522,6 +669,139 @@ claude = \"claude-haiku-5-5\"
         let tail = &text[text.find("name = \"Other\"").unwrap()..];
         assert_eq!(tail.lines().count(), 2, "{tail}");
         assert_eq!(values(&text), new);
+    }
+
+    fn shown(text: &str, state: &State, prefs: &[&str]) -> Shown {
+        Shown {
+            config: values(text),
+            state: serde_json::to_value(state).unwrap(),
+            prefs: prefs.iter().map(|p| p.to_string()).collect(),
+            autostart: false,
+        }
+    }
+
+    #[test]
+    fn only_what_was_changed_in_the_window_is_saved() {
+        let was = shown(FILE, &State::default(), &["Prefer Outlook", "Be brief"]);
+        let mut now = was.clone();
+        now.config["idle_unload_minutes"] = json!(45);
+        now.config["blocked_windows"] = json!(["Bank"]);
+        now.state["pace"] = json!("fast");
+        now.prefs = vec!["Prefer Thunderbird".into(), "Be brief".into()];
+        // Meanwhile: lines edited by hand, a model picked in the menu, a preference by voice and
+        // Wayfinder set to start with Windows.
+        let edited = FILE.replace(
+            "hotkey = \"Ctrl+Alt+Space\"",
+            "hotkey = \"Ctrl+Alt+K\"\nblocked_windows = [\"Passwords\"]",
+        );
+        let menu = State {
+            model: "Cloud".into(),
+            ..State::default()
+        };
+        let told = ["Prefer Outlook", "Be brief", "Use metric units"];
+        let mut current = shown(&edited, &menu, &told);
+        current.autostart = true;
+        let saved = Changes { was, now }.over(current.clone()).unwrap();
+        assert_eq!(saved.config["idle_unload_minutes"], json!(45));
+        assert_eq!(saved.config["hotkey"], json!("Ctrl+Alt+K"));
+        assert_eq!(
+            saved.config["blocked_windows"],
+            json!(["Bank", "Passwords"])
+        );
+        assert_eq!(saved.state["pace"], json!("fast"));
+        assert_eq!(saved.state["model"], json!("Cloud"));
+        assert_eq!(
+            saved.prefs,
+            ["Prefer Thunderbird", "Be brief", "Use metric units"]
+        );
+        assert!(saved.autostart);
+        // What is written keeps the lines edited by hand.
+        let text = merged(&edited, &current.config, &saved.config).unwrap();
+        assert!(text.contains("hotkey = \"Ctrl+Alt+K\""), "{text}");
+        assert_eq!(values(&text), saved.config);
+    }
+
+    #[test]
+    fn nothing_changed_in_the_window_leaves_what_changed_elsewhere() {
+        let was = shown(FILE, &State::default(), &["Be brief"]);
+        let menu = State {
+            speak_off: true,
+            ..State::default()
+        };
+        let current = shown(&FILE.replace("8231", "9000"), &menu, &[]);
+        let changes = Changes {
+            now: was.clone(),
+            was,
+        };
+        assert_eq!(changes.over(current.clone()).unwrap(), current);
+    }
+
+    #[test]
+    fn a_model_edited_in_the_window_keeps_what_was_set_in_it_elsewhere() {
+        let was = shown(FILE, &State::default(), &[]);
+        let mut now = was.clone();
+        now.config["models"][1]["name"] = json!("Haiku");
+        // As the page adds one: only the fields it shows.
+        now.config["models"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "name": "New", "model": "D:\\m\\c.gguf" }));
+        let edited = FILE
+            .replace("a.gguf'", "a.gguf'\nmmproj = 'D:\\m\\a-mmproj.gguf'")
+            .replace(
+                "claude-haiku-5-5\"",
+                "claude-haiku-5-5\"\ninput_price = 1.0",
+            )
+            + "\n[[models]]\nname = \"Setup's\"\nmodel = 'D:\\m\\holo.gguf'\n";
+        let saved = Changes { was, now }
+            .over(shown(&edited, &State::default(), &[]))
+            .unwrap();
+        let models = saved.config["models"].as_array().unwrap();
+        let names: Vec<_> = models.iter().map(|m| m["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["Local", "Haiku", "New", "Setup's"]);
+        assert_eq!(models[0]["mmproj"], json!("D:\\m\\a-mmproj.gguf"));
+        assert_eq!(models[1]["input_price"], json!(1.0));
+        assert_eq!(models[2]["vision"], json!(true));
+    }
+
+    #[test]
+    fn what_was_removed_on_either_side_stays_removed() {
+        let list = |items: &[&str]| json!(items);
+        let merged = |was: &[&str], now: &[&str], current: &[&str]| {
+            with_changes(&list(was), &list(now), &list(current))
+        };
+        assert_eq!(
+            merged(&["a", "b", "c"], &["b", "c"], &["a", "b", "d"]),
+            list(&["b", "d"])
+        );
+        assert_eq!(
+            merged(&["a"], &["a", "b"], &["a", "b", "c"]),
+            list(&["a", "b", "c"]),
+            "added on both sides: once"
+        );
+        // A command line is not mixed.
+        let args = |a: &[&str]| json!({ "extra_args": a, "port": 1 });
+        assert_eq!(
+            with_changes(
+                &args(&["-t", "4"]),
+                &args(&["-t", "8"]),
+                &args(&["-t", "6"])
+            ),
+            args(&["-t", "8"])
+        );
+    }
+
+    #[test]
+    fn a_settings_file_that_cannot_be_read_is_not_taken_for_an_empty_one() {
+        let dir = std::env::temp_dir().join(format!("wf-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        assert_eq!(read_config(&path).unwrap(), "");
+        std::fs::write(&path, b"name = \"caf\xe9\"\n").unwrap();
+        assert!(read_config(&path).is_err());
+        assert!(write_config(&path, &Config::default()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"name = \"caf\xe9\"\n");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

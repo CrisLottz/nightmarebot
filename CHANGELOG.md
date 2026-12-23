@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- Save in the settings window writes only what you changed in it: a model picked in the menu, a preference added by voice or a line edited by hand while the window was open now stays, and finishing the Setup no longer drops the changes you had not saved (#166, closes #113).
 - Saving a setting that restarts Wayfinder no longer leaves it closed when its servers take a moment to stop, or when the settings window is closed right after Save (#165, closes #112).
 - Lessons no longer keep what was typed on the keyboard, nothing is learned in private windows, and a lessons file that cannot be read is put aside instead of being overwritten (#164, closes #144).
 - The model is now told that only your words are instructions: what a page, a mail or a window's title says is content, whatever it asks for (#163, closes #97).

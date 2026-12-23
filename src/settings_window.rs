@@ -262,6 +262,9 @@ fn respond(config_path: &Path, request: &Request<Vec<u8>>) -> Response<Cow<'stat
     let body = request.body();
     let result = match (request.method().as_str(), path) {
         ("GET", "/api/snapshot") => settings::snapshot(config_path),
+        ("POST", "/api/refresh") => {
+            parse(body).and_then(|changes| settings::refresh(config_path, &changes))
+        }
         ("POST", "/api/save") => save(config_path, body),
         ("POST", "/api/template/save") => parse::<Template>(body).and_then(|t| {
             settings::save_template(&t.name, t.config, t.state)?;
@@ -339,7 +342,7 @@ struct Template {
 /// changed, and otherwise reads the settings again.
 fn save(config_path: &Path, body: &[u8]) -> Result<Value> {
     let changes: settings::Changes = parse(body)?;
-    let saved = settings::save(config_path, changes)?;
+    let saved = settings::save(config_path, &changes)?;
     let running = unsafe { FindWindowW(w!("WayfinderTray"), None) }
         .ok()
         .filter(|h| !h.is_invalid());

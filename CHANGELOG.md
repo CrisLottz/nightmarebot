@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- A step left to you counts as done only when the window shows a change, so closing something is not taken as done while it is still open (#231, closes #224).
 - The log says when a step it lists was not done because you took over or called (#230, closes #227).
 - A headset that is not connected is in the log once, instead of one warning every 5 seconds (#229, closes #226).
 - A VM whose agent is another version is now in the log once, instead of one warning every second (#222, closes #88).

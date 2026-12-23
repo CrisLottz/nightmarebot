@@ -729,7 +729,8 @@ fn keep_trying<T>(
     let mut told = false;
     while !stop.load(Ordering::Relaxed) {
         match attempt() {
-            Ok(done) => return Some(done),
+            // Stopped while it was being opened: the microphone is closed again.
+            Ok(done) => return (!stop.load(Ordering::Relaxed)).then_some(done),
             Err(e) if !told => {
                 log::warn!("wake word: {e:#}; trying until it works");
                 waiting(&e);
@@ -1053,6 +1054,18 @@ mod tests {
             bail!("there is no network")
         });
         assert_eq!(never, None);
+        // The PC is locked while the microphone is being opened, and then before another try.
+        let opened = Cell::new(0);
+        stop.store(false, Ordering::Relaxed);
+        for _ in 0..2 {
+            let microphone = keep_trying(every, &stop, &waiting, || {
+                opened.set(opened.get() + 1);
+                stop.store(true, Ordering::Relaxed);
+                Ok("headset")
+            });
+            assert_eq!(microphone, None);
+        }
+        assert_eq!(opened.get(), 1, "closed, and not opened again");
     }
 
     #[test]
@@ -1079,6 +1092,13 @@ mod tests {
         shared.open_tap(16_000, None, SHIFT_UNCLAIMED, Vec::new());
         assert_eq!(shared.take_tap().unwrap().before, [2.0, 3.0, 4.0]);
         assert_eq!(shared.drain(), [5.0], "apart from the sound since");
+
+        // Nothing is left of it once the listener stops (the PC is locked).
+        shared.close_tap();
+        shared.open_tap(16_000, None, TAP_UNCLAIMED, vec![1.0]);
+        shared.close_tap();
+        assert!(shared.take_tap().is_none());
+        assert!(shared.tap.lock().unwrap().before.is_empty());
     }
 
     /// The hotkey while the listener holds the microphone: the request reads the listener's sound.

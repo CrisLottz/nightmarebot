@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- The wake word lets the microphone go while another app uses it (a call) or a game fills the screen, and listens again after; the menu says why, and turns it off (#253, closes #141).
 - Routines: "cuando diga modo trabajo, abre el correo, el chat y el navegador" keeps one, and "modo trabajo" runs it; opening apps needs no model (#252, closes #137).
 - The menu shows what the paid models cost this month against the limit, the settings too, and Wayfinder warns once a month at 80 % of it (#251, closes #139).
 - Dictation: "dicta…" / "dictate…" types your words into the focused text field without the model; alone, it types what you say next (#250, closes #143).

@@ -31,6 +31,7 @@ pub mod lessons;
 pub mod local_http;
 pub mod logged;
 pub mod media;
+pub mod occupied;
 pub mod overlay;
 pub mod preferences;
 pub mod quieter;

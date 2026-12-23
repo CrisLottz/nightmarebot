@@ -98,9 +98,11 @@ pub const WINDOW: &str = "window";
 /// The same for the time, a timer or locking the PC.
 pub const CLOCK: &str = "clock";
 /// Places of what is done at once: neither kept in the conversation nor in the journal.
-const AT_ONCE: &[&str] = &[PREFERENCES, CLEARED, MEDIA, WINDOW, CLOCK, AGAIN];
+const AT_ONCE: &[&str] = &[PREFERENCES, CLEARED, MEDIA, WINDOW, CLOCK, AGAIN, PRIVACY];
 /// The place of a request about the last answer or task ("repeat that", "copy that").
 pub const AGAIN: &str = "again";
+/// The place of a request that keeps a window away from Wayfinder.
+pub const PRIVACY: &str = "privacy";
 /// How long the last answer can be asked for again.
 const LAST_SAID_KEPT: Duration = Duration::from_secs(10 * 60);
 /// The most steps of a task told back: its last ones.
@@ -944,6 +946,10 @@ impl Assistant {
         if self.blocked(&window) {
             return Ok(Outcome::Blocked);
         }
+        // "Esta ventana es privada", "never read this window".
+        if let Some(keep) = intent::keeps_away(&text) {
+            return self.keep_away(keep, &text, lang, &window);
+        }
         // "¿Puedes ver mis dos pantallas?" reads like a request ("puedes…") but asks about the
         // screen: it is answered from pictures of every monitor, not done as a task.
         if agent::do_prefix(&text).is_none() && intent::wants_screen(&text) {
@@ -1093,6 +1099,47 @@ impl Assistant {
             from_memory: false,
             correction: false,
         }
+    }
+
+    /// Adds the window in front to the settings' private windows, or to those never read.
+    fn keep_away(
+        &mut self,
+        keep: intent::Keep,
+        text: &str,
+        lang: Language,
+        window: &ForegroundWindow,
+    ) -> Result<Outcome> {
+        let say = strings::for_language(lang);
+        let anchor = Some(window.rect);
+        // Its name is said by a voice on this PC, now too.
+        self.saw_private.set(true);
+        let Some(what) = lasting_name(window) else {
+            let reply = say.cannot_name_window;
+            self.show_and_say(Status::Error, reply, reply, anchor, lang);
+            return Ok(Self::answered(text, lang, reply.into(), PRIVACY));
+        };
+        let mut config = Config::load(&self.config_path)?;
+        let (list, reply) = match keep {
+            intent::Keep::Private => (&mut config.journal.private, say.now_private),
+            intent::Keep::Unread => (&mut config.blocked_windows, say.now_unread),
+        };
+        if !list.iter().any(|w| w.eq_ignore_ascii_case(&what)) {
+            list.push(what.clone());
+            crate::settings::write_config(&self.config_path, &config)?;
+        }
+        info!("a window was added to those kept away ({keep:?})");
+        self.journal.set_settings(config.journal.clone());
+        self.config = config;
+        // What was said about it before is not told to a cloud model any more.
+        self.conversation = Conversation::default();
+        self.last = None;
+        if let Some(last) = &mut self.last_said {
+            last.private = true;
+        }
+        let what = app_name(&what);
+        let reply = reply.replace("{what}", &what);
+        self.show_and_say(Status::Answer, &reply, &reply, anchor, lang);
+        Ok(Self::answered(text, lang, reply, PRIVACY))
     }
 
     /// The time, a timer or locking the PC. `None`: it is not one of them, or it failed, and the
@@ -2785,6 +2832,49 @@ fn app_name(process: &str) -> String {
         .to_string()
 }
 
+/// What tells a window in the settings' lists (part of its title, or its program): the program of
+/// an app; in a browser, the site its title ends with, since the program is that of every page.
+/// `None` when neither would do: a new tab, the desktop, a title that says too little.
+fn lasting_name(window: &ForegroundWindow) -> Option<String> {
+    let app = window.app.to_lowercase();
+    let browser = media::BROWSER_EXES.contains(&app.as_str());
+    let framed = app == "applicationframehost.exe";
+    if app == "explorer.exe" || guest::is_vm_window(window) {
+        return None;
+    }
+    if !browser && !framed {
+        return (app.len() > ".exe".len() + 1).then(|| window.app.clone());
+    }
+    let title = window.title.replace(['—', '–'], "-");
+    let mut parts: Vec<&str> = title.split(" - ").map(str::trim).collect();
+    if browser {
+        parts.pop();
+        // Edge puts the profile's name before its own.
+        if app == "msedge.exe" && parts.len() > 1 {
+            parts.pop();
+        }
+    }
+    let mut site = parts.pop()?;
+    // "(3) Chat" counts what is not read.
+    if let Some((count, rest)) = site.strip_prefix('(').and_then(|s| s.split_once(')'))
+        && count.chars().all(|c| c.is_ascii_digit() || c == '+')
+    {
+        site = rest.trim();
+    }
+    // Edge: "Chat and 3 more pages", "Chat y 3 páginas más".
+    for more in [" and ", " y "] {
+        if let Some((name, rest)) = site.rsplit_once(more)
+            && rest.starts_with(|c: char| c.is_ascii_digit())
+            && (rest.contains("page") || rest.contains("página"))
+        {
+            site = name;
+        }
+    }
+    const NOTHING: &[&str] = &["new tab", "nueva pestaña", "nueva pestana", "google"];
+    let says_enough = site.chars().count() >= 4 && !NOTHING.contains(&site.to_lowercase().as_str());
+    says_enough.then(|| site.to_string())
+}
+
 /// Whether a setting such as `blocked_windows` names a window: by its own title or process, or by
 /// those of a window that owns it, since a dialog's title ("Save as") does not say whose it is.
 fn is_named(
@@ -2955,6 +3045,43 @@ mod tests {
         let vm = window("WORK on HOST - Virtual Machine Connection", "vmconnect.exe");
         assert!(seen(&vm));
         assert!(!is_listed_private(&journal, &vm), "its agent may vouch");
+    }
+
+    #[test]
+    fn a_window_kept_away_is_named_by_its_app_or_its_site() {
+        for (title, app, name) in [
+            ("Ana - Messages", "Chat.exe", Some("Chat.exe")),
+            (
+                "Inbox (3) - ana@example.com - Mail - Google Chrome",
+                "chrome.exe",
+                Some("Mail"),
+            ),
+            (
+                "(2) Messenger - Google Chrome",
+                "chrome.exe",
+                Some("Messenger"),
+            ),
+            (
+                "My Bank and 3 more pages - Personal - Microsoft Edge",
+                "msedge.exe",
+                Some("My Bank"),
+            ),
+            (
+                "Mi banco y 2 páginas más - Personal - Microsoft Edge",
+                "msedge.exe",
+                Some("Mi banco"),
+            ),
+            ("My Bank — Mozilla Firefox", "firefox.exe", Some("My Bank")),
+            ("New Tab - Google Chrome", "chrome.exe", None),
+            ("Google Chrome", "chrome.exe", None),
+            ("Program Manager", "explorer.exe", None),
+        ] {
+            assert_eq!(
+                lasting_name(&window(title, app)).as_deref(),
+                name,
+                "{title}"
+            );
+        }
     }
 
     #[test]

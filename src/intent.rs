@@ -455,6 +455,64 @@ pub fn said(text: &str) -> String {
     words[..words.len() - fillers_after(words)].join(" ")
 }
 
+/// How the window in front is to be kept from Wayfinder from now on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keep {
+    /// Only a model on this PC sees it: "this window is private".
+    Private,
+    /// It is never read: "never read this window".
+    Unread,
+}
+
+/// "Esta ventana es privada", "never read this window".
+pub fn keeps_away(text: &str) -> Option<Keep> {
+    // "This app" loses its last word in `said`.
+    const THIS: &[&str] = &["this", "this window", "this page", "this chat", "this site"];
+    const ESTA: &[&str] = &[
+        "esto",
+        "esta",
+        "esta ventana",
+        "esta pagina",
+        "esta conversacion",
+        "este chat",
+        "este sitio",
+    ];
+    let said = said(text);
+    let around = |before: &[&str], what: &[&str], after: &[&str]| {
+        before.iter().any(|b| {
+            after.iter().any(|a| {
+                said.strip_prefix(b)
+                    .and_then(|s| s.strip_suffix(a))
+                    .is_some_and(|s| what.contains(&s))
+            })
+        })
+    };
+    if around(&[""], THIS, &[" is private"])
+        || around(&["keep ", "make "], THIS, &[" private"])
+        || around(&["mark "], THIS, &[" as private"])
+        || around(&[""], ESTA, &[" es privada", " es privado"])
+        || around(&["marca "], ESTA, &[" como privada", " como privado"])
+    {
+        return Some(Keep::Private);
+    }
+    let never = [
+        "never read ",
+        "never look at ",
+        "don t read ",
+        "do not read ",
+        "don t look at ",
+    ];
+    let nunca = [
+        "nunca leas ",
+        "no leas ",
+        "nunca mires ",
+        "no mires ",
+        "no vuelvas a leer ",
+    ];
+    (around(&never, THIS, &["", " again"]) || around(&nunca, ESTA, &["", " nunca", " nunca mas"]))
+        .then_some(Keep::Unread)
+}
+
 /// How a request is about the text the user selected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Selection {
@@ -1565,6 +1623,37 @@ mod tests {
             "¿qué dice el correo?",
         ] {
             assert_eq!(about_selection(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_window_is_kept_away_by_voice() {
+        for text in [
+            "This window is private.",
+            "this app is private",
+            "Esta ventana es privada",
+            "esta app es privada, por favor",
+            "marca esta ventana como privada",
+        ] {
+            assert_eq!(keeps_away(text), Some(Keep::Private), "{text}");
+        }
+        for text in [
+            "Never read this window",
+            "don't read this page again",
+            "nunca leas esta ventana",
+            "no leas esta página nunca más",
+        ] {
+            assert_eq!(keeps_away(text), Some(Keep::Unread), "{text}");
+        }
+        for text in [
+            "is this window private?",
+            "open a private window",
+            "abre una ventana privada",
+            "no leas",
+            "read this window",
+            "esta ventana es privada y ciérrala",
+        ] {
+            assert_eq!(keeps_away(text), None, "{text}");
         }
     }
 }

@@ -258,6 +258,8 @@ La suma de los artículos de la lista es de 20.50.
 
 **The selected text.** "Translate what I selected", "resume lo que seleccioné" and "explain this" with something selected are answered from that text alone, which is quicker and cheaper than reading the window. It works where the app tells Windows what is selected, and not inside a VM.
 
+**Windows to keep away.** "This window is private" / "esta ventana es privada" adds the app in front (in a browser, the site its title ends with) to `[journal] private`: from then on only a model and a voice on this PC deal with it. "Never read this window" / "nunca leas esta ventana" adds it to `blocked_windows`. Wayfinder says what it added; it is taken out in the settings.
+
 ## Follow-ups
 
 Wayfinder keeps the last four exchanges for five minutes after the last one, so a request can go on from the one before:

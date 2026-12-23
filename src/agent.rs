@@ -42,7 +42,7 @@ use crate::overlay::{Mark, Overlay, Status};
 use crate::screen::{self, Blocked, OffLimits};
 use crate::strings::{self, Strings};
 use crate::teach::{MAX_ELEMENTS, MIN_ELEMENTS};
-use crate::uia::{ForegroundWindow, Rect, UiElement, UiSnapshot};
+use crate::uia::{ForegroundWindow, Rect, UiElement, UiSnapshot, focus_is_text};
 use crate::voice::Flags;
 
 /// A pause longer than this ends the run.
@@ -648,7 +648,7 @@ fn steps_until_the_end(
             _ => None,
         };
         let used = key_uses(&planned, field.as_ref(), &snapshot);
-        let risk = risky(&planned, field.as_ref()).or_else(|| match &planned {
+        let risk = risky(&planned, field.as_ref(), focus_is_text).or_else(|| match &planned {
             Planned::Press { shortcut, .. }
                 if used.is_some()
                     || (window.vm.is_some() && blind_space(shortcut, field.as_ref(), steps)) =>
@@ -1570,8 +1570,14 @@ fn what_it_does(element: &UiElement) -> &str {
 }
 
 /// Whether a step is left to the user, and what confirms it: a click on the control, or the key.
+/// `focus_is_text` says whether the keyboard focus is in a text (`uia::focus_is_text`); it is asked
+/// only when that decides.
 #[allow(clippy::type_complexity)]
-fn risky(planned: &Planned, typed_into: Option<&UiElement>) -> Option<(Option<Rect>, Option<u16>)> {
+fn risky(
+    planned: &Planned,
+    typed_into: Option<&UiElement>,
+    focus_is_text: fn() -> bool,
+) -> Option<(Option<Rect>, Option<u16>)> {
     match planned {
         Planned::Use {
             action, element, ..
@@ -1590,8 +1596,7 @@ fn risky(planned: &Planned, typed_into: Option<&UiElement>) -> Option<(Option<Re
         }
         // Delete in a text box or a document deletes text, which Ctrl+Z brings back.
         Planned::Press { shortcut, .. }
-            if is_risky_shortcut(shortcut)
-                && !(shortcut.key == VK_DELETE && crate::uia::focus_is_text()) =>
+            if is_risky_shortcut(shortcut) && !(shortcut.key == VK_DELETE && focus_is_text()) =>
         {
             Some((None, Some(shortcut.key.0)))
         }
@@ -2708,6 +2713,12 @@ pub fn do_prefix(text: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// `risky` with the keyboard focus out of any text, whatever has it on this desktop.
+    #[allow(clippy::type_complexity)]
+    fn risky(planned: &Planned, typed: Option<&UiElement>) -> Option<(Option<Rect>, Option<u16>)> {
+        super::risky(planned, typed, || false)
+    }
+
     fn window(title: &str, app: &str) -> ForegroundWindow {
         ForegroundWindow {
             hwnd: 1,
@@ -3671,6 +3682,18 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn delete_is_left_to_the_user_except_in_a_text() {
+        let press = |key: &str| plan(&step("press", None, key), &[], &[]).unwrap();
+        let delete = press("Delete");
+        assert!(super::risky(&delete, None, || false).is_some());
+        assert!(super::risky(&delete, None, || true).is_none());
+        // What else sends, deletes or closes is the user's wherever the focus is.
+        for key in ["Enter", "ctrl+enter", "ctrl+d", "ctrl+w", "alt+F4"] {
+            assert!(super::risky(&press(key), None, || true).is_some(), "{key}");
+        }
     }
 
     #[test]

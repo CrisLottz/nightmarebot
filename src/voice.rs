@@ -37,6 +37,7 @@ use crate::logged;
 use crate::media;
 use crate::overlay::{Mark, Overlay, Status};
 use crate::preferences;
+use crate::quieter::Quieter;
 use crate::screen::{self, OffLimits};
 use crate::servers::Servers;
 use crate::speech;
@@ -2225,6 +2226,9 @@ impl Assistant {
                 (Source::Mic(Box::new(recorder)), rate, floor_db)
             }
         };
+        // Until the end of the function: what plays is down while the user talks.
+        let _quieter = (self.config.media.lower_while_listening && media::anything_playing())
+            .then(Quieter::while_listening);
         let mut vad = Vad::new(rate, END_SILENCE).with_floor(floor);
         let mut recorded = Vec::with_capacity(rate as usize * 8);
         let max = Duration::from_secs(self.config.max_listen_seconds.max(2));

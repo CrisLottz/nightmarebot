@@ -269,6 +269,8 @@ fn steps_until_the_end(
     // What the window showed when the last step was done, until it is read again, and how many
     // steps in a row left it as it was.
     let mut shown_before: Option<View> = None;
+    // The window and its controls when the model last chose a step.
+    let mut chosen_on: Option<(isize, Vec<(&'static str, String)>)> = None;
     let mut idle = 0;
     if task.teach {
         notes.push(
@@ -463,6 +465,14 @@ fn steps_until_the_end(
                 seen = texts(&snapshot);
                 let mut said = notes.clone();
                 said.extend(retry_note.take());
+                let now = controls(&snapshot.elements);
+                if !steps.is_empty()
+                    && let Some((hwnd, before)) = &chosen_on
+                    && *hwnd == window.hwnd
+                {
+                    said.extend(what_changed(before, &now));
+                }
+                chosen_on = Some((window.hwnd, now));
                 let (step, then) = match &picture {
                     Some(png) => {
                         let step = brain.step_from_screenshot(
@@ -1627,6 +1637,51 @@ fn risky(
 /// The controls of a window by kind and name: what steps planned ahead were chosen from.
 fn controls(elements: &[UiElement]) -> Vec<(&'static str, String)> {
     elements.iter().map(|e| (e.kind, e.name.clone())).collect()
+}
+
+/// The most controls that came or went for the model to be told of them: with more it is another
+/// view, which it sees by itself.
+const FEW_CHANGES: usize = 6;
+
+/// What a step changed, for the model: in a list where a tab of the same name was there already, a
+/// new one is easy to miss, and it opened a second. Only the kinds are told: names are the
+/// window's words, and notes are the user's and Wayfinder's.
+fn what_changed(
+    before: &[(&'static str, String)],
+    now: &[(&'static str, String)],
+) -> Option<String> {
+    let extra = |a: &[(&'static str, String)], b: &[(&'static str, String)]| -> Vec<&'static str> {
+        let mut left: HashMap<(&str, &str), usize> = HashMap::new();
+        for (kind, name) in b {
+            *left.entry((kind, name.as_str())).or_default() += 1;
+        }
+        a.iter()
+            .filter(|(kind, name)| match left.get_mut(&(*kind, name.as_str())) {
+                Some(n) if *n > 0 => {
+                    *n -= 1;
+                    false
+                }
+                _ => true,
+            })
+            .map(|(kind, _)| *kind)
+            .collect()
+    };
+    let (new, gone) = (extra(now, before), extra(before, now));
+    if new.len() + gone.len() == 0 || new.len() + gone.len() > FEW_CHANGES {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if !new.is_empty() {
+        parts.push(format!("new in the list: {}", new.join(", ")));
+    }
+    if !gone.is_empty() {
+        parts.push(format!("no longer in it: {}", gone.join(", ")));
+    }
+    Some(format!(
+        "What your last steps changed in this window: {}. If that is what was asked for, do not \
+         do it again.",
+        parts.join("; ")
+    ))
 }
 
 /// A control text is typed into.
@@ -3099,6 +3154,26 @@ mod tests {
         let mut own = vec![press().into_done(false)];
         did_not_show(&mut own);
         assert_eq!(own[0].line, "press ctrl+shift+w");
+    }
+
+    #[test]
+    fn the_model_is_told_what_a_step_changed() {
+        let list = |tabs: usize| {
+            let mut all = vec![("splitbutton", "New Tab".to_string())];
+            for _ in 0..tabs {
+                all.push(("tab", "Shell".into()));
+                all.push(("button", "Close Tab".into()));
+            }
+            all
+        };
+        // A second tab of the same name, which the names alone do not show.
+        let note = what_changed(&list(1), &list(2)).unwrap();
+        assert!(note.contains("new in the list: tab, button"), "{note}");
+        assert!(!note.contains("Shell"), "no words of the window: {note}");
+        let note = what_changed(&list(2), &list(1)).unwrap();
+        assert!(note.contains("no longer in it: tab, button"), "{note}");
+        assert_eq!(what_changed(&list(2), &list(2)), None);
+        assert_eq!(what_changed(&list(1), &list(9)), None, "another view");
     }
 
     #[test]

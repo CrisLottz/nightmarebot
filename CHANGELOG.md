@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- Dictation: "dicta…" / "dictate…" types your words into the focused text field without the model; alone, it types what you say next (#250, closes #143).
 - "This window is private" and "never read this window" add the app or site in front to the right list of the settings (#249, closes #140).
 - Questions about the selected text: "translate what I selected", "resume lo que seleccioné", or "translate this" with something selected, answered from that text alone (#248, closes #135).
 - "Repeat that", "copy your answer" and "what did you do?" work from memory: they say the last answer again, put it on the clipboard or tell the steps of the last task (#247, closes #136).

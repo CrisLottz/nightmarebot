@@ -455,6 +455,39 @@ pub fn said(text: &str) -> String {
     words[..words.len() - fillers_after(words)].join(" ")
 }
 
+/// "Dicta: nos vemos a las 5", "dictate": what to type, in the user's words. Empty when it is yet
+/// to be said.
+pub fn dictation(text: &str) -> Option<String> {
+    /// Alone: what is said next is typed.
+    const NEXT: &[&str] = &[
+        "dictate",
+        "dictation",
+        "start dictation",
+        "take dictation",
+        "type what i say",
+        "write what i say",
+        "dicta",
+        "dictado",
+        "dictar",
+        "quiero dictar",
+        "toma dictado",
+        "escribe lo que diga",
+        "escribe lo que te diga",
+        "escribe lo que digo",
+    ];
+    if NEXT.contains(&said(text).as_str()) {
+        return Some(String::new());
+    }
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let plain: Vec<String> = words.iter().map(|w| apps::plain(w)).collect();
+    let plain: Vec<&str> = plain.iter().map(String::as_str).collect();
+    let at = fillers_before(&plain);
+    if !matches!(plain.get(at), Some(&("dictate" | "dicta"))) {
+        return None;
+    }
+    Some(words[at + 1..].join(" "))
+}
+
 /// How the window in front is to be kept from Wayfinder from now on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Keep {
@@ -1654,6 +1687,31 @@ mod tests {
             "esta ventana es privada y ciérrala",
         ] {
             assert_eq!(keeps_away(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn what_is_dictated_is_kept_as_said() {
+        for (text, typed) in [
+            ("Dicta.", ""),
+            ("escribe lo que diga", ""),
+            ("Dictate, please", ""),
+            ("Dicta: Nos vemos a las 5, ¿ok?", "Nos vemos a las 5, ¿ok?"),
+            (
+                "Oye, dicta el informe está listo.",
+                "el informe está listo.",
+            ),
+            ("dictate See you tomorrow", "See you tomorrow"),
+        ] {
+            assert_eq!(dictation(text).as_deref(), Some(typed), "{text}");
+        }
+        for text in [
+            "dictado médico",
+            "abre el dictado",
+            "escribe hola",
+            "dictaminar",
+        ] {
+            assert_eq!(dictation(text), None, "{text}");
         }
     }
 }

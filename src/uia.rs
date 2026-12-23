@@ -28,10 +28,10 @@ use windows::Win32::System::Threading::{
 use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_BSTR};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationTextPattern,
-    IUIAutomationTreeWalker, TreeScope_Subtree, UIA_BoundingRectanglePropertyId,
-    UIA_ControlTypePropertyId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
-    UIA_IsPasswordPropertyId, UIA_IsValuePatternAvailablePropertyId, UIA_NamePropertyId,
-    UIA_TextPatternId, UIA_ValueValuePropertyId,
+    IUIAutomationTreeWalker, IUIAutomationValuePattern, TreeScope_Subtree,
+    UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_IsEnabledPropertyId,
+    UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_IsValuePatternAvailablePropertyId,
+    UIA_NamePropertyId, UIA_TextPatternId, UIA_ValuePatternId, UIA_ValueValuePropertyId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW,
@@ -959,6 +959,28 @@ pub fn focus_is_text() -> bool {
             .GetFocusedElement()
             .and_then(|e| e.CurrentControlType())
             .is_ok_and(|t| t.0 == EDIT || t.0 == DOCUMENT)
+    }
+}
+
+/// Whether what is typed now goes into a text: a box or a document that can be written in. A web
+/// page is a document too, one that takes letters for shortcuts.
+pub fn focus_takes_text() -> bool {
+    // UIA_ComboBoxControlTypeId, UIA_EditControlTypeId and UIA_DocumentControlTypeId.
+    const KINDS: [i32; 3] = [50003, 50004, 50030];
+    unsafe {
+        let Ok(focused) =
+            automation(READ_LIMIT).and_then(|a| a.GetFocusedElement().map_err(anyhow::Error::from))
+        else {
+            return false;
+        };
+        let known = focused
+            .CurrentControlType()
+            .is_ok_and(|t| KINDS.contains(&t.0));
+        let read_only = focused
+            .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            .and_then(|v| v.CurrentIsReadOnly())
+            .is_ok_and(|r| r.as_bool());
+        known && !read_only
     }
 }
 

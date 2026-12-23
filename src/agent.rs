@@ -262,6 +262,8 @@ fn steps_until_the_end(
     // The field the step just before typed into: Enter after typing into a search box searches.
     let mut typed_into: Option<UiElement> = None;
     let mut notes = task.notes.clone();
+    // Closing is asked about by voice only when the user asked to close something.
+    let mut wants_closing = intent::asks_to_close(task.request);
     // Said to the model once, with the next call: what went wrong with the step before.
     let mut retry_note: Option<String> = None;
     // Steps in a row that could not be used (a name not in the list, a control gone).
@@ -343,6 +345,7 @@ fn steps_until_the_end(
                         &say.added.replace("{what}", &said),
                         Some(window.rect),
                     );
+                    wants_closing |= intent::asks_to_close(&said);
                     notes.push(format!(
                         "While you worked, the user said this. It changes only what it names: \
                          the rest of the original request still stands, and what is already \
@@ -721,6 +724,43 @@ fn steps_until_the_end(
                 }
             }
         }
+        // Closing what the user asked to close: the same, and what closes is said by its name.
+        let closes = if !task.teach && !send && risk.is_some() && wants_closing {
+            closing(&planned, &snapshot)
+        } else {
+            None
+        };
+        if let Some(what) = &closes
+            && let Some(ask) = task.ask
+        {
+            info!("asking by voice before closing: {}", planned.for_log());
+            let answer = ask(&close_question(say, &step.reply, what), anchor);
+            if flags.cancel.load(Ordering::Relaxed) {
+                return Ok(Ending::Cancelled);
+            }
+            match answer.as_deref().map(intent::yes_or_no_to_close) {
+                Some(Some(true)) => {
+                    info!("the user said yes");
+                    said_yes = true;
+                }
+                Some(Some(false)) => {
+                    info!("the user said no");
+                    return Ok(Ending::Stopped(say.not_closed.into()));
+                }
+                Some(None) => {
+                    info!("the user answered with more to the task");
+                    if let Some(said) = answer {
+                        notes.push(format!(
+                            "Asked whether to close it, the user said (it goes before the \
+                             original request where they differ): {said}"
+                        ));
+                    }
+                    queue.clear();
+                    continue;
+                }
+                None => info!("no answer heard: closing is left to the user"),
+            }
+        }
         let lesson = if task.teach {
             lesson_turn(&planned)
         } else {
@@ -922,6 +962,8 @@ fn steps_until_the_end(
         }
         match screen::current(&window) {
             Some(now) => window = now,
+            // Closing the window, or its last tab, was the step.
+            None if closes.is_some() => return Ok(Ending::Done(step.reply.clone())),
             None => return Ok(Ending::Stopped(say.window_closed.into())),
         }
     }
@@ -1877,6 +1919,68 @@ fn sends(name: &str) -> bool {
     apps::plain(name)
         .split_whitespace()
         .any(|w| SEND.contains(&w))
+}
+
+/// What a step closes, when that is all it does: a button that only says "Close" (a tab, the
+/// window), Ctrl+W, Ctrl+Shift+W, Ctrl+F4 or Alt+F4. What it closes is told by its name, empty when
+/// it is not known. `None` for anything else, such as "Close account" or "Close without saving".
+fn closing(planned: &Planned, snapshot: &UiSnapshot) -> Option<String> {
+    const CLOSE: &[&str] = &["close", "cerrar", "cierra"];
+    const WITH_CLOSE: &[&str] = &[
+        "tab", "window", "pestaña", "ventana", "ctrl", "shift", "alt", "w", "f4",
+    ];
+    let title = || snapshot.window.title.trim().to_string();
+    match planned {
+        Planned::Press { shortcut, .. } => {
+            let (ctrl, alt) = (shortcut.has(VK_CONTROL), shortcut.has(VK_MENU));
+            let w = shortcut.key == VIRTUAL_KEY(b'W' as u16);
+            let f4 = shortcut.key == VIRTUAL_KEY(0x73);
+            ((ctrl && !alt && w) || ((ctrl || alt) && f4)).then(title)
+        }
+        Planned::Use {
+            action, element, ..
+        } if action == "click" => {
+            let name = apps::plain(what_it_does(element));
+            let words: Vec<&str> = name.split_whitespace().collect();
+            let closes = words.iter().any(|w| CLOSE.contains(w))
+                && words
+                    .iter()
+                    .all(|w| CLOSE.contains(w) || WITH_CLOSE.contains(w));
+            if !closes {
+                return None;
+            }
+            let (x, y) = element.rect.center();
+            let names = crate::brain::step_names(&snapshot.elements);
+            let holds = |r: &Rect| r.left <= x && x < r.right && r.top <= y && y < r.bottom;
+            let tab = snapshot
+                .elements
+                .iter()
+                .zip(names)
+                .find(|(e, _)| e.kind == "tab" && holds(&e.rect));
+            Some(match tab {
+                Some((_, name)) => name,
+                None if is_title_bar_control(element, snapshot.window.rect.top)
+                    && words.len() == 1 =>
+                {
+                    title()
+                }
+                None => String::new(),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// The question before closing: what the step does, in the model's words, and what closes, by the
+/// name the window gives it.
+fn close_question(say: &Strings, what: &str, name: &str) -> String {
+    let what = what.trim().trim_end_matches(['.', '…', ' ']);
+    if name.is_empty() {
+        return say.close_question_bare.replace("{what}", what);
+    }
+    say.close_question
+        .replace("{what}", what)
+        .replace("{name}", &short(name, TITLE_CHARS))
 }
 
 /// The question read back before a send: what is done (the model's words, which say who it goes
@@ -3228,6 +3332,58 @@ mod tests {
         assert!(is_risky_control(
             named(&list, "Close Tab (3 of 3)").unwrap()
         ));
+    }
+
+    #[test]
+    fn what_closes_is_asked_about_by_its_name() {
+        let mut shot = UiSnapshot {
+            window: open(1, "terminal.exe", "Shell"),
+            elements: three_tabs(),
+            values: Vec::new(),
+            unread: Vec::new(),
+            took_ms: 0,
+            total: 0,
+        };
+        let press = |key: &str| Planned::Press {
+            key: key.into(),
+            shortcut: act::shortcut(key).unwrap(),
+        };
+        let click = |e: &UiElement| Planned::Use {
+            action: "click".into(),
+            element: e.clone(),
+            text: String::new(),
+        };
+        let third = click(&shot.elements[5]);
+        assert_eq!(closing(&third, &shot).as_deref(), Some("Shell (2 of 2)"));
+        for key in ["ctrl+w", "ctrl+shift+w", "ctrl+f4", "alt+f4"] {
+            assert_eq!(
+                closing(&press(key), &shot).as_deref(),
+                Some("Shell"),
+                "{key}"
+            );
+        }
+        for key in ["enter", "delete", "ctrl+q", "ctrl+d"] {
+            assert_eq!(closing(&press(key), &shot), None, "{key}");
+        }
+        for name in ["Close", "Cerrar pestaña", "Close Tab (Ctrl+W)"] {
+            let button = element(9, "button", name);
+            assert!(closing(&click(&button), &shot).is_some(), "{name}");
+        }
+        // More than closing: still the user's own click.
+        for name in [
+            "Close account",
+            "Close without saving",
+            "Cerrar sesión",
+            "Delete",
+        ] {
+            shot.elements = vec![element(1, "button", name)];
+            assert_eq!(closing(&click(&shot.elements[0]), &shot), None, "{name}");
+        }
+        let say = crate::strings::for_language(Language::Spanish);
+        assert_eq!(
+            close_question(say, "Cierro la tercera pestaña.", "Shell (2 of 2)"),
+            "Cierro la tercera pestaña: «Shell (2 of 2)». ¿Lo cierro?"
+        );
     }
 
     #[test]

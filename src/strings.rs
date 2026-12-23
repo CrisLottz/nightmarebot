@@ -42,6 +42,10 @@ pub struct Strings {
     /// The same, with the names off.
     pub send_waits_shift: &'static str,
     pub not_sent: &'static str,
+    /// Asked before closing something the user asked to close: what the step does, and what closes.
+    pub close_question: &'static str,
+    pub close_question_bare: &'static str,
+    pub not_closed: &'static str,
     /// A risky step waited a minute and the user did nothing.
     pub not_confirmed_in_time: &'static str,
     pub no_controls: &'static str,
@@ -179,6 +183,9 @@ pub static EN: Strings = Strings {
     send_waits: "Not sent yet. To send it, say “{name}, yes”, or Shift and “yes”. Esc: stop.",
     send_waits_shift: "Not sent yet. To send it, press Shift and say “yes”. Esc: stop.",
     not_sent: "I didn't send it.",
+    close_question: "{what}: “{name}”. Shall I close it?",
+    close_question_bare: "{what}. Shall I close it?",
+    not_closed: "I left it open.",
     not_confirmed_in_time: "Stopped: I waited a minute for you to confirm.",
     no_controls: "This window does not expose its controls; here I can only point.",
     drag_risky: "A drag with \"{name}\" could delete or send something: do that one yourself.",
@@ -303,6 +310,9 @@ pub static ES: Strings = Strings {
     send_waits: "Aún no lo envié. Para enviarlo, di «{name}, sí», o Shift y «sí». Esc: parar.",
     send_waits_shift: "Aún no lo envié. Para enviarlo, pulsa Shift y di «sí». Esc: parar.",
     not_sent: "No lo envié.",
+    close_question: "{what}: «{name}». ¿Lo cierro?",
+    close_question_bare: "{what}. ¿Lo cierro?",
+    not_closed: "Lo dejé abierto.",
     not_confirmed_in_time: "Paré: esperé un minuto a que confirmaras.",
     no_controls: "Esta ventana no expone sus controles; aquí solo puedo señalar.",
     drag_risky: "Arrastrar con «{name}» podría borrar o enviar algo: ese hazlo tú.",
@@ -418,6 +428,7 @@ pub fn is_a_reason(why: &str) -> bool {
                 s.not_confirmed,
                 s.not_confirmed_in_time,
                 s.not_sent,
+                s.not_closed,
                 s.no_controls,
                 s.stuck,
                 s.window_closed,

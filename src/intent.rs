@@ -669,6 +669,33 @@ pub fn yes_or_no(text: &str) -> Option<bool> {
     yes.then_some(true)
 }
 
+/// "Close", as an order, an answer or what is not to be done.
+const CLOSE: &[&str] = &[
+    "close", "closes", "closing", "cerrar", "cierra", "cierre", "cierres", "cierralo", "cierrala",
+    "cierrame", "cerrarlo", "cerrarla", "cierro",
+];
+
+/// Whether what the user said asks to close something.
+pub fn asks_to_close(text: &str) -> bool {
+    apps::plain(text)
+        .split_whitespace()
+        .any(|w| CLOSE.contains(&w))
+}
+
+/// The answer to "shall I close it?": as `yes_or_no`, where "close it" and "cierra la pestaña" are
+/// a plain yes too. Naming another one ("close the second one") is more to the task.
+pub fn yes_or_no_to_close(text: &str) -> Option<bool> {
+    if text.contains('?') {
+        return None;
+    }
+    let words: Vec<String> = apps::plain(text)
+        .split_whitespace()
+        .filter(|w| !matches!(*w, "tab" | "window" | "pestaña" | "ventana"))
+        .map(|w| if CLOSE.contains(&w) { "do" } else { w }.to_string())
+        .collect();
+    yes_or_no(&words.join(" "))
+}
+
 /// Whether a question is about the whole screen: "what do I have open?", "resume mi pantalla".
 /// A command or a lesson that only mentions it is not one ("cambia el fondo de mi pantalla",
 /// "enséñame a compartir mi pantalla").
@@ -955,6 +982,36 @@ mod tests {
         assert_eq!(yes_or_no("Sí."), Some(true));
         assert_eq!(yes_or_no("Sí, envíalo"), Some(true));
         assert_eq!(yes_or_no("Dale"), Some(true));
+        for yes in [
+            "Sí",
+            "Yes, close it.",
+            "Ciérrala",
+            "Sí, cierra la pestaña",
+            "Close the tab",
+        ] {
+            assert_eq!(yes_or_no_to_close(yes), Some(true), "{yes}");
+        }
+        for no in [
+            "No",
+            "Don't close it",
+            "No la cierres",
+            "No, no lo cierres todavía",
+            "Cancela",
+        ] {
+            assert_eq!(yes_or_no_to_close(no), Some(false), "{no}");
+        }
+        for more in [
+            "Close the second one",
+            "Sí, pero guarda antes",
+            "Close it?",
+            "La otra",
+            "",
+        ] {
+            assert_eq!(yes_or_no_to_close(more), None, "{more}");
+        }
+        assert!(asks_to_close("I want you to close the tab yourself"));
+        assert!(asks_to_close("Cierra la tercera pestaña"));
+        assert!(!asks_to_close("Abre una pestaña"));
         assert_eq!(yes_or_no("Yes, send it."), Some(true));
         assert_eq!(yes_or_no("No."), Some(false));
         assert_eq!(yes_or_no("No, no lo envíes todavía"), Some(false));

@@ -108,6 +108,8 @@ pub enum Part {
     SpeechServer,
     /// The Whisper model (`[whisper] model`).
     SpeechModel,
+    /// A new version of Wayfinder (see `updates`).
+    Update,
 }
 
 /// One exact file, from its maker.
@@ -121,7 +123,7 @@ pub struct Download {
     pub url: &'static str,
     pub sha256: &'static str,
     pub size: u64,
-    /// A zip, unpacked into this folder of `tools\`, with this program somewhere in it.
+    /// A zip, unpacked into this folder next to it, with this program somewhere in it.
     pub unzip: Option<(&'static str, &'static str)>,
 }
 
@@ -348,6 +350,7 @@ pub fn folder(part: Part) -> Result<PathBuf> {
     let base = data_dir()?;
     Ok(match part {
         Part::ScreenServer | Part::SpeechServer => base.join("tools"),
+        Part::Update => base.join("updates"),
         _ => base.join("models"),
     })
 }

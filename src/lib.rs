@@ -51,6 +51,7 @@ pub mod text;
 pub mod timers;
 pub mod tts;
 pub mod uia;
+pub mod updates;
 pub mod voice;
 pub mod wake;
 pub mod window_commands;

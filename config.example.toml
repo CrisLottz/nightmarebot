@@ -7,6 +7,10 @@ name = "Wayfinder"
 # Minutes without a request before the model servers stop, to free VRAM and RAM (0 = never).
 idle_unload_minutes = 30
 
+# Ask GitHub once a day whether there is a new version, and offer it in the icon's menu. Off by
+# default, since it is a request to the internet.
+check_updates = false
+
 # Longest side, in pixels, of the screenshot sent to the model. Fewer pixels, faster answers.
 screenshot_max_side = 1280
 

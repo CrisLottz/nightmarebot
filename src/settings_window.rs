@@ -11,7 +11,8 @@ use std::num::NonZeroIsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use log::{info, warn};
@@ -61,6 +62,8 @@ const CLASSIC: COLORREF = COLORREF(0x001E_1818);
 const QUIT_WAIT: Duration = Duration::from_secs(20);
 
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
+/// The restart under way after a save, on a thread of its own so the page does not wait for it.
+static RESTART: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 static SCALE: AtomicIsize = AtomicIsize::new(100);
 
 /// Opens the window, or brings the open one to the front, and returns when it is closed.
@@ -122,6 +125,11 @@ pub fn run(config_path: PathBuf, section: Option<String>) -> Result<()> {
     }
     drop(webview);
     info!("settings window closed");
+    // Closed right after Save: this process ends only once Wayfinder has been started again.
+    let restart = RESTART.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(restart) = restart {
+        let _ = restart.join();
+    }
     Ok(())
 }
 
@@ -345,12 +353,16 @@ fn save(config_path: &Path, body: &[u8]) -> Result<Value> {
         }
     );
     if restart {
-        let path = config_path.to_path_buf();
-        std::thread::spawn(move || {
-            if let Err(e) = start_again(&path) {
-                warn!("could not start Wayfinder again: {e:#}");
-            }
-        });
+        let mut under_way = RESTART.lock().unwrap_or_else(|e| e.into_inner());
+        // Saved again while the app closes: the one it starts reads these settings too.
+        if under_way.as_ref().is_none_or(JoinHandle::is_finished) {
+            let path = config_path.to_path_buf();
+            *under_way = Some(std::thread::spawn(move || {
+                if let Err(e) = start_again(&path) {
+                    warn!("could not start Wayfinder again: {e:#}");
+                }
+            }));
+        }
     } else if let Some(app) = running {
         unsafe {
             let _ = PostMessageW(
@@ -364,16 +376,9 @@ fn save(config_path: &Path, body: &[u8]) -> Result<Value> {
     Ok(json!({ "restart": restart }))
 }
 
-/// Closes the running app as its menu's Quit does, waits for it, and starts it again.
+/// Closes the running app as its menu's Quit does, waits until it has ended, and starts it again.
 fn start_again(config_path: &Path) -> Result<()> {
-    crate::app::quit_running();
-    let since = Instant::now();
-    while unsafe { FindWindowW(w!("WayfinderTray"), None) }.is_ok_and(|h| !h.is_invalid()) {
-        if since.elapsed() > QUIT_WAIT {
-            bail!("it did not close within {} s", QUIT_WAIT.as_secs());
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
+    crate::app::quit_and_wait(QUIT_WAIT)?;
     let mut command = std::process::Command::new(std::env::current_exe()?);
     if default_path().ok().as_deref() != Some(config_path) {
         command.arg("--config").arg(config_path);

@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- Saving a setting that restarts Wayfinder no longer leaves it closed when its servers take a moment to stop, or when the settings window is closed right after Save (#165, closes #112).
 - Lessons no longer keep what was typed on the keyboard, nothing is learned in private windows, and a lessons file that cannot be read is put aside instead of being overwritten (#164, closes #144).
 - The model is now told that only your words are instructions: what a page, a mail or a window's title says is content, whatever it asks for (#163, closes #97).
 - Pressing Down several times, clicking "+" five times or scrolling a long page no longer stops a task as stuck: only repeats that change nothing in the window count (#162, closes #101).

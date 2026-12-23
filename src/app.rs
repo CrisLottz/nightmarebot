@@ -16,14 +16,16 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, AtomicU32,
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use log::{error, info, warn};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, LPARAM,
-    LRESULT, POINT, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HANDLE, HWND,
+    LPARAM, LRESULT, POINT, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{
+    CreateMutexW, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, VK_ESCAPE,
 };
@@ -33,15 +35,16 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, HC_ACTION, HHOOK,
-    HICON, HMENU, KBDLLHOOKSTRUCT, KillTimer, LLKHF_INJECTED, LLMHF_INJECTED, MF_CHECKED,
-    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, MSLLHOOKSTRUCT, PostMessageW,
-    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SW_SHOWNORMAL, SetForegroundWindow,
-    SetTimer, SetWindowsHookExW, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
-    TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_CLOSE,
-    WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
+    DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW,
+    GetWindowThreadProcessId, HC_ACTION, HHOOK, HICON, HMENU, KBDLLHOOKSTRUCT, KillTimer,
+    LLKHF_INJECTED, LLMHF_INJECTED, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG,
+    MSLLHOOKSTRUCT, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+    SW_SHOWNORMAL, SetForegroundWindow, SetTimer, SetWindowsHookExW, TPM_BOTTOMALIGN,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, UnhookWindowsHookEx,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN,
+    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -342,6 +345,49 @@ pub fn quit_running() {
     unsafe {
         if let Ok(hwnd) = FindWindowW(w!("WayfinderTray"), None) {
             let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Closes the Wayfinder running in this session, if there is one, and waits until its process has
+/// ended. Its window goes first, but it holds the one-per-session mutex while it stops its
+/// servers: a Wayfinder started before the end of that would take it for one still running, open
+/// the settings window and exit.
+pub fn quit_and_wait(limit: Duration) -> Result<()> {
+    let Ok(hwnd) = (unsafe { FindWindowW(w!("WayfinderTray"), None) }) else {
+        return Ok(());
+    };
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    // Opened before it is asked to close: afterwards its number could be another program's.
+    let running = Running::open(pid)?;
+    quit_running();
+    if !running.ended_within(limit) {
+        bail!("Wayfinder did not close within {} s", limit.as_secs());
+    }
+    Ok(())
+}
+
+/// Another process, to wait for its end.
+struct Running(HANDLE);
+
+impl Running {
+    fn open(pid: u32) -> Result<Self> {
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }
+            .context("the running Wayfinder cannot be waited for")?;
+        Ok(Self(handle))
+    }
+
+    fn ended_within(&self, limit: Duration) -> bool {
+        let limit = u32::try_from(limit.as_millis()).unwrap_or(u32::MAX);
+        unsafe { WaitForSingleObject(self.0, limit) == WAIT_OBJECT_0 }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
         }
     }
 }
@@ -1666,6 +1712,29 @@ fn ask(assistant: &mut Assistant, window: ForegroundWindow, flags: &Flags, mode:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_process_is_waited_for_until_it_has_ended() {
+        // Windows' ping waits a second between one answer and the next: a process that lasts.
+        let start = |answers: &str| {
+            std::process::Command::new("ping")
+                .args(["-n", answers, "127.0.0.1"])
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        let mut long = start("30");
+        let running = Running::open(long.id()).unwrap();
+        assert!(!running.ended_within(Duration::from_millis(100)));
+        long.kill().unwrap();
+        assert!(running.ended_within(Duration::from_secs(10)));
+        long.wait().unwrap();
+
+        let mut short = start("2");
+        let running = Running::open(short.id()).unwrap();
+        assert!(running.ended_within(Duration::from_secs(20)));
+        assert!(matches!(short.try_wait(), Ok(Some(_))), "it had ended");
+    }
 
     #[test]
     fn long_text_is_cut_to_fit_and_ends_with_nul() {

@@ -963,8 +963,22 @@ fn steps_until_the_end(
         }
         match screen::current(&window) {
             Some(now) => window = now,
-            // Closing the window, or its last tab, was the step.
-            None if closes.is_some() => return Ok(Ending::Done(step.reply.clone())),
+            // Closing the window, or its last tab, was the step: the task, or a part of it, which
+            // goes on in the window that is in front now.
+            None if closes.is_some() => {
+                let next = (window.vm.is_none() && intent::asks_for_more(task.request))
+                    .then(window_in_front)
+                    .flatten();
+                let Some(front) = next else {
+                    return Ok(Ending::Done(step.reply.clone()));
+                };
+                if let Some(why) = blocked(&front) {
+                    return Ok(Ending::Stopped(why));
+                }
+                info!("it closed; going on in another window ({})", front.app);
+                queue.clear();
+                window = front;
+            }
             None => return Ok(Ending::Stopped(say.window_closed.into())),
         }
     }
@@ -1933,7 +1947,8 @@ fn sends(name: &str) -> bool {
 }
 
 /// What a step closes, when that is all it does: a button that only says "Close" (a tab, the
-/// window), Ctrl+W, Ctrl+Shift+W, Ctrl+F4 or Alt+F4. What it closes is told by its name, empty when
+/// window), one of the title bar that adds the window's own name ("Close Calculator"), Ctrl+W,
+/// Ctrl+Shift+W, Ctrl+F4 or Alt+F4. What it closes is told by its name, empty when
 /// it is not known. `None` for anything else, such as "Close account" or "Close without saving".
 fn closing(planned: &Planned, snapshot: &UiSnapshot) -> Option<String> {
     const CLOSE: &[&str] = &["close", "cerrar", "cierra"];
@@ -1957,6 +1972,20 @@ fn closing(planned: &Planned, snapshot: &UiSnapshot) -> Option<String> {
                 && words
                     .iter()
                     .all(|w| CLOSE.contains(w) || WITH_CLOSE.contains(w));
+            // "Close Account" is the window's own button only when the window is called that.
+            let in_bar = is_title_bar_control(element, snapshot.window.rect.top);
+            let rest: Vec<&str> = words
+                .iter()
+                .copied()
+                .filter(|w| !CLOSE.contains(w))
+                .collect();
+            if in_bar
+                && rest.len() + 1 == words.len()
+                && !rest.is_empty()
+                && rest.join(" ") == apps::plain(&snapshot.window.title)
+            {
+                return Some(title());
+            }
             if !closes {
                 return None;
             }
@@ -1970,11 +1999,7 @@ fn closing(planned: &Planned, snapshot: &UiSnapshot) -> Option<String> {
                 .find(|(e, _)| e.kind == "tab" && holds(&e.rect));
             Some(match tab {
                 Some((_, name)) => name,
-                None if is_title_bar_control(element, snapshot.window.rect.top)
-                    && words.len() == 1 =>
-                {
-                    title()
-                }
+                None if in_bar && words.len() == 1 => title(),
                 None => String::new(),
             })
         }
@@ -3401,6 +3426,29 @@ mod tests {
             let button = element(9, "button", name);
             assert!(closing(&click(&button), &shot).is_some(), "{name}");
         }
+        // The title bar's button with the window's own name, and only there.
+        let bar = |name: &str, title: &str| {
+            let mut button = element(9, "button", name);
+            button.rect = Rect {
+                left: 300,
+                top: shot.window.rect.top,
+                right: 340,
+                bottom: shot.window.rect.top + 32,
+            };
+            let mut shot = shot.clone();
+            shot.window.title = title.into();
+            shot.elements = vec![button];
+            closing(&click(&shot.elements[0]), &shot)
+        };
+        assert_eq!(
+            bar("Close Calculator", "Calculator").as_deref(),
+            Some("Calculator")
+        );
+        assert_eq!(
+            bar("Cerrar Calculadora", "Calculadora").as_deref(),
+            Some("Calculadora")
+        );
+        assert_eq!(bar("Close account", "Settings"), None);
         // More than closing: still the user's own click.
         for name in [
             "Close account",

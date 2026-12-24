@@ -950,6 +950,16 @@ pub fn asks_to_close(text: &str) -> bool {
         .any(|w| CLOSE.contains(&w))
 }
 
+/// Whether a request asks for more than one thing: "close the calculator and the notepad".
+pub fn asks_for_more(text: &str) -> bool {
+    apps::plain(text).split_whitespace().skip(1).any(|w| {
+        matches!(
+            w,
+            "and" | "then" | "also" | "y" | "e" | "luego" | "despues" | "tambien"
+        )
+    })
+}
+
 /// The answer to "shall I close it?": as `yes_or_no`, where "close it" and "cierra la pestaña" are
 /// a plain yes too. Naming another one ("close the second one") is more to the task.
 pub fn yes_or_no_to_close(text: &str) -> Option<bool> {
@@ -1343,6 +1353,20 @@ mod tests {
             "Ya",
         ] {
             assert_eq!(yes_or_no(more), None, "{more}");
+        }
+    }
+
+    #[test]
+    fn a_request_may_ask_for_more_than_one_thing() {
+        for more in [
+            "Cierra la calculadora y el bloc de notas.",
+            "Close this tab and open Word",
+            "cierra esto, luego abre el correo",
+        ] {
+            assert!(asks_for_more(more), "{more}");
+        }
+        for one in ["Cierra la calculadora, por favor", "close it", "¿Y esto?"] {
+            assert!(!asks_for_more(one), "{one}");
         }
     }
 

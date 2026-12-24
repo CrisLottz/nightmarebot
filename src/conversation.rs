@@ -15,7 +15,7 @@ const KEEP: usize = 4;
 /// A conversation ends this long after its last exchange.
 const IDLE: Duration = Duration::from_secs(5 * 60);
 /// A follow-up of an answer in words is answered in words too, this soon after it.
-const FOLLOW_WORDS: Duration = Duration::from_secs(2 * 60);
+pub(crate) const FOLLOW_WORDS: Duration = Duration::from_secs(2 * 60);
 /// The longest a reply is when it is told back to the model.
 const REPLY_CHARS: usize = 300;
 

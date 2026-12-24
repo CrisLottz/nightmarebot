@@ -681,6 +681,15 @@ pub fn about_the_last(text: &str) -> Option<Again> {
     }
 }
 
+/// Whether a task is also to answer something: "select the text and tell me what it says".
+pub fn asks_to_be_told(request: &str) -> bool {
+    let plain = apps::plain(request);
+    let words: Vec<&str> = plain.split_whitespace().collect();
+    words
+        .split(|w| matches!(*w, "and" | "then" | "y" | "luego"))
+        .any(|part| wants_answer(&part.join(" ")))
+}
+
 /// Whether `plain` starts with the words of `phrase` (whole words: "lee" is not "leer").
 fn starts_with_words(plain: &str, phrase: &str) -> bool {
     plain
@@ -1649,6 +1658,20 @@ mod tests {
             "¿qué hiciste ayer?",
         ] {
             assert_eq!(about_the_last(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_task_may_end_in_an_answer() {
+        for told in [
+            "Selecciona el texto en el editor y dime lo que dice en inglés.",
+            "Open the report and tell me what it says",
+            "abre el informe y resúmelo",
+        ] {
+            assert!(asks_to_be_told(told), "{told}");
+        }
+        for done in ["Abre el editor y escribe hola", "Select all and copy it"] {
+            assert!(!asks_to_be_told(done), "{done}");
         }
     }
 

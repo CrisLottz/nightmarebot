@@ -300,6 +300,8 @@ struct LastSaid {
     reply: String,
     lang: Language,
     steps: Vec<DoneStep>,
+    /// A task that was also to tell something: its end is the answer.
+    told: bool,
     /// It was about a private window: only a voice on this PC says it.
     private: bool,
 }
@@ -581,19 +583,23 @@ impl Assistant {
 
     /// Keeps the answer, or the task's end and its steps, to be asked for again.
     fn keep_said(&mut self, result: &Result<Outcome>, private: bool) {
-        let (reply, lang, steps) = match result {
+        let (reply, lang, steps, told) = match result {
             Ok(Outcome::Answered {
                 reply,
                 language,
                 place,
                 ..
-            }) if !AT_ONCE.contains(&place.as_str()) => (reply, language, Vec::new()),
+            }) if !AT_ONCE.contains(&place.as_str()) => (reply, language, Vec::new(), false),
             Ok(Outcome::Did {
-                ending: Ending::Done(reply) | Ending::Stopped(reply),
+                request,
+                ending: ending @ (Ending::Done(reply) | Ending::Stopped(reply)),
                 language,
                 steps,
                 ..
-            }) => (reply, language, steps.clone()),
+            }) => {
+                let told = matches!(ending, Ending::Done(_)) && intent::asks_to_be_told(request);
+                (reply, language, steps.clone(), told)
+            }
             _ => return,
         };
         self.last_said = Some(LastSaid {
@@ -601,6 +607,7 @@ impl Assistant {
             reply: reply.clone(),
             lang: *lang,
             steps,
+            told,
             private: private || self.told_private,
         });
     }
@@ -625,7 +632,10 @@ impl Assistant {
         let (reply, spoken_in) = match what {
             intent::Again::Say => (last.reply.clone(), last.lang),
             intent::Again::Copy { sure } => {
-                if !sure && !self.conversation.last_in_words() {
+                // "Copy that" is about the answer just given, or else about the window.
+                let answered = self.conversation.last_in_words()
+                    || (last.told && last.at.elapsed() < conversation::FOLLOW_WORDS);
+                if !sure && !answered {
                     return None;
                 }
                 if let Err(e) = crate::clipboard::set(&last.reply, last.private) {

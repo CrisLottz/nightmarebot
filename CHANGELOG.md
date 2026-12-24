@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- "Copy that" after a task that also had to tell something ("select the text and tell me what it says") copies the answer, not the window's text (#266, closes #260).
 - An app whose name was heard in two parts ("calcul adora") is found, so a routine with it opens without the model; a routine that names an app that is not here says so when it is kept (#265, closes #259).
 - "Close the calculator and the notepad" asks by voice for each one, also where the button says "Close Calculator", and goes on after the first instead of stopping (#264, closes #258).
 - "Open a new tab in the browser" and "abre una pestaña nueva en Chrome" work at once from any other app, instead of ending as done with no new tab (#263, closes #257).

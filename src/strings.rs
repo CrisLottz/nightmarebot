@@ -151,6 +151,7 @@ pub struct Strings {
     pub cost_near_limit: &'static str,
     /// `{name}` is a routine's.
     pub routine_kept: &'static str,
+    pub routine_unknown_app: &'static str,
     pub routine_forgotten: &'static str,
     pub no_routine: &'static str,
     pub no_routines: &'static str,
@@ -315,6 +316,7 @@ pub static EN: Strings = Strings {
     cost_this_month: "Paid models this month: US${usd} of US${limit}",
     cost_near_limit: "The paid models have used US${usd} of this month's US${limit}. At the limit they stop answering until next month.",
     routine_kept: "Done: say «{name}» and I do it",
+    routine_unknown_app: "I find no app called {apps}, so the model will look for it each time",
     routine_forgotten: "I forgot the routine «{name}»",
     no_routine: "There is no routine called «{name}»",
     no_routines: "There are no routines yet. Say, for example: when I say work mode, open mail and the browser",
@@ -497,6 +499,7 @@ pub static ES: Strings = Strings {
     cost_this_month: "Modelos de pago este mes: US${usd} de US${limit}",
     cost_near_limit: "Los modelos de pago llevan US${usd} de los US${limit} de este mes. Al llegar al límite dejan de responder hasta el mes siguiente.",
     routine_kept: "Listo: di «{name}» y lo hago",
+    routine_unknown_app: "No encuentro ninguna app que se llame {apps}: la buscará el modelo cada vez",
     routine_forgotten: "Olvidé la rutina «{name}»",
     no_routine: "No hay ninguna rutina que se llame «{name}»",
     no_routines: "Todavía no hay rutinas. Di, por ejemplo: cuando diga modo trabajo, abre el correo y el navegador",

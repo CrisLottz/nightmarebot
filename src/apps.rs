@@ -261,13 +261,20 @@ pub fn is_settings_place(text: &str) -> bool {
         .all(|w| is_settings(w) || AROUND.contains(&w) || page_words.contains(&w))
 }
 
+/// Whether two plain names are the same one: speech recognition splits a word now and then
+/// ("calcul adora").
+fn same(a: &str, b: &str) -> bool {
+    let letters = |s: &str| s.chars().filter(|c| *c != ' ').collect::<String>();
+    a == b || letters(a) == letters(b)
+}
+
 /// The names of the app `name` is one of the everyday names of ("bloc de notas" → "notepad" too),
 /// or just `name`.
 pub fn names_of(name: &str) -> Vec<String> {
     let wanted = plain(name);
     EVERYDAY
         .iter()
-        .find(|(names, _)| names.iter().any(|n| *n == wanted))
+        .find(|(names, _)| names.iter().any(|n| same(n, &wanted)))
         .map(|(names, _)| names.iter().map(|n| n.to_string()).collect())
         .unwrap_or_else(|| vec![wanted])
 }
@@ -300,7 +307,7 @@ pub fn find(name: &str) -> Result<Option<App>> {
     }
     if let Some((_, program)) = EVERYDAY
         .iter()
-        .find(|(names, _)| names.iter().any(|n| *n == wanted))
+        .find(|(names, _)| names.iter().any(|n| same(n, &wanted)))
     {
         return Ok(Some(App {
             name: name.trim().to_string(),
@@ -326,7 +333,7 @@ pub fn runs_as(name: &str, process: &str) -> bool {
     let name = plain(name);
     let program = EVERYDAY
         .iter()
-        .find(|(names, _)| names.contains(&name.as_str()))
+        .find(|(names, _)| names.iter().any(|n| same(n, &name)))
         .map(|(_, program)| *program);
     match program {
         // What starts these two is not what shows their window.
@@ -360,7 +367,7 @@ pub fn best_match<'a>(wanted: &str, apps: &'a [StartApp]) -> Option<&'a StartApp
     apps.iter()
         .filter_map(|app| {
             let name = plain(&app.name);
-            let score = if name == wanted {
+            let score = if same(&name, wanted) {
                 4
             } else if name.starts_with(wanted) {
                 3
@@ -483,6 +490,11 @@ mod tests {
         assert!(runs_as("Settings", "SystemSettings.exe"));
         assert!(runs_as("calculadora", "CalculatorApp.exe"));
         assert!(runs_as("explorador", "explorer.exe"));
+        assert!(runs_as("la calcul adora", "CalculatorApp.exe"));
+        assert_eq!(
+            find("la calcul adora").unwrap().unwrap().program,
+            "calc.exe"
+        );
         assert!(!runs_as("Bloc de notas", "WINWORD.EXE"));
         assert!(!runs_as("Spotify", "Spotify.exe"));
     }
@@ -540,6 +552,8 @@ mod tests {
         assert_eq!(pick("youtube music"), Some("YouTube Music"));
         assert_eq!(pick("music youtube"), Some("YouTube Music"));
         assert_eq!(pick("edge"), Some("Microsoft Edge"));
+        assert_eq!(pick("you tube music"), Some("YouTube Music"));
+        assert_eq!(pick("spoti fy"), Some("Spotify"));
         assert_eq!(pick("Photoshop"), None);
     }
 

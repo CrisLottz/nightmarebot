@@ -1164,7 +1164,22 @@ impl Assistant {
             routines::Command::Add(routine) => {
                 routines::save(&routine)?;
                 info!("a routine was kept");
-                say.routine_kept.replace("{name}", &routine.name)
+                let kept = say.routine_kept.replace("{name}", &routine.name);
+                // Said now, while a name heard wrong can still be said again.
+                let unknown: Vec<String> = routines::apps_of(&routine.does)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|n| !apps::is_settings(n) && matches!(apps::find(n), Ok(None)))
+                    .map(|n| format!("«{n}»"))
+                    .collect();
+                if unknown.is_empty() {
+                    kept
+                } else {
+                    let unknown = say
+                        .routine_unknown_app
+                        .replace("{apps}", &unknown.join(", "));
+                    format!("{kept}. {unknown}")
+                }
             }
             routines::Command::Forget(name) => {
                 let done = if routines::forget(&name)? {

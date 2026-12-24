@@ -6,6 +6,8 @@
 //! - **Tabs and pages** are the app's own shortcuts, only in apps whose shortcuts are known
 //!   (browsers, File Explorer, Windows Terminal). In any other the model does it, as before.
 //! - **The window** is moved through Windows, without keys. One inside a VM is left to the model.
+//! - **A new tab in the browser** may be asked for from any other app: the browser comes to the
+//!   front first ([`new_tab_in`]).
 //! - Closing is not here: it is asked about first (see `agent`).
 
 use anyhow::{Result, bail};
@@ -14,11 +16,13 @@ use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAtt
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_STYLE, GetWindowLongW, GetWindowRect, IsIconic, IsZoomed, SW_MAXIMIZE, SW_MINIMIZE,
     SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow, WINDOW_STYLE,
     WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_THICKFRAME,
 };
+use windows::core::w;
 
 use crate::uia::{ForegroundWindow, Rect};
 use crate::{act, apps, media, screen};
@@ -190,10 +194,142 @@ pub fn parse(text: &str) -> Option<Command> {
     None
 }
 
+/// A browser: what it is called, the app to open, its program and how its `ProgId` starts.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Browser {
+    said: &'static [&'static str],
+    pub name: &'static str,
+    exe: &'static str,
+    prog_id: &'static str,
+}
+
+const BROWSERS: &[Browser] = &[
+    Browser {
+        said: &["chrome", "google chrome", "google"],
+        name: "Google Chrome",
+        exe: "chrome.exe",
+        prog_id: "ChromeHTML",
+    },
+    Browser {
+        said: &["edge", "microsoft edge"],
+        name: "Microsoft Edge",
+        exe: "msedge.exe",
+        prog_id: "MSEdge",
+    },
+    Browser {
+        said: &["firefox", "mozilla firefox"],
+        name: "Firefox",
+        exe: "firefox.exe",
+        prog_id: "Firefox",
+    },
+    Browser {
+        said: &["brave"],
+        name: "Brave",
+        exe: "brave.exe",
+        prog_id: "Brave",
+    },
+    Browser {
+        said: &["opera"],
+        name: "Opera",
+        exe: "opera.exe",
+        prog_id: "Opera",
+    },
+    Browser {
+        said: &["vivaldi"],
+        name: "Vivaldi",
+        exe: "vivaldi.exe",
+        prog_id: "Vivaldi",
+    },
+];
+
+/// "Open a new tab in the browser", "abre una pestaña nueva en Chrome": the browser it names, or
+/// `Some(None)` for any. `None`: that is not what is asked, or not all of it.
+pub fn new_tab_in(text: &str) -> Option<Option<&'static Browser>> {
+    let plain = apps::plain(text).replace('ñ', "n");
+    let words: Vec<&str> = plain
+        .split_whitespace()
+        .filter(|w| !FILLERS.contains(w))
+        .collect();
+    let at = words.iter().rposition(|w| matches!(*w, "in" | "en"))?;
+    let (tab, browser) = if at == 0 {
+        // "En el navegador, abre una pestaña nueva".
+        let verb = words
+            .iter()
+            .position(|w| OPEN.contains(w) || matches!(*w, "new" | "nueva" | "otra"))?;
+        (&words[verb..], &words[1..verb])
+    } else {
+        (&words[..at], &words[at + 1..])
+    };
+    if parse(&tab.join(" ")) != Some(Command::NewTab) {
+        return None;
+    }
+    let browser = browser.join(" ");
+    if matches!(
+        browser.as_str(),
+        "browser" | "web browser" | "navegador" | "navegador web"
+    ) {
+        return Some(None);
+    }
+    BROWSERS
+        .iter()
+        .find(|b| b.said.contains(&browser.as_str()))
+        .map(Some)
+}
+
+/// Windows' default browser, when it is one of those known here.
+pub fn default_browser() -> Option<&'static Browser> {
+    let mut id = [0u16; 128];
+    let mut bytes = size_of_val(&id) as u32;
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice"),
+            w!("ProgId"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(id.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        )
+    }
+    .ok()
+    .ok()?;
+    let len = id.iter().position(|c| *c == 0).unwrap_or(id.len());
+    let id = String::from_utf16_lossy(&id[..len]);
+    BROWSERS.iter().find(|b| id.starts_with(b.prog_id))
+}
+
+/// The window, among those `open` (the one in front first), where a new tab goes: the browser
+/// asked for; else the one in front when it is a browser, the default one, or any.
+pub fn browser_window<'a>(
+    asked: Option<&Browser>,
+    default: Option<&Browser>,
+    front: &'a ForegroundWindow,
+    open: &'a [ForegroundWindow],
+) -> Option<&'a ForegroundWindow> {
+    let of = |b: &Browser| {
+        std::iter::once(front)
+            .chain(open)
+            .find(|w| w.app.eq_ignore_ascii_case(b.exe))
+    };
+    if let Some(asked) = asked {
+        return of(asked);
+    }
+    if is_browser(front) {
+        return Some(front);
+    }
+    default
+        .and_then(of)
+        .or_else(|| open.iter().find(|w| is_browser(w)))
+}
+
+pub fn is_browser(window: &ForegroundWindow) -> bool {
+    media::BROWSER_EXES.contains(&window.app.to_lowercase().as_str())
+}
+
 /// The app's own shortcut for a command about tabs or pages, when it is known.
 fn shortcut(command: Command, window: &ForegroundWindow) -> Option<&'static str> {
     let app = window.app.to_lowercase();
-    let browser = media::BROWSER_EXES.contains(&app.as_str());
+    let browser = is_browser(window);
     let explorer =
         app == "explorer.exe" && !matches!(window.title.as_str(), "" | "Program Manager");
     let terminal = app == "windowsterminal.exe";
@@ -418,6 +554,61 @@ mod tests {
         ] {
             assert_eq!(parse(text), None, "{text}");
         }
+    }
+
+    #[test]
+    fn a_new_tab_is_asked_for_in_a_browser() {
+        let name = |text| new_tab_in(text).map(|b| b.map(|b| b.name));
+        for text in [
+            "Abre una nueva pestaña en el navegador.",
+            "open a new tab in my browser, please",
+            "En el navegador, abre una pestaña nueva",
+        ] {
+            assert_eq!(name(text), Some(None), "{text}");
+        }
+        for text in [
+            "Abre una nueva pestaña en Google.",
+            "abre otra pestaña en Chrome",
+            "new tab in Google Chrome",
+        ] {
+            assert_eq!(name(text), Some(Some("Google Chrome")), "{text}");
+        }
+        for text in [
+            "abre una pestaña nueva",
+            "abre una nueva pestaña en el navegador y busca el clima",
+            "abre una pestaña nueva en el bloc de notas",
+            "cierra la pestaña en el navegador",
+            "abre el correo en el navegador",
+            "en el navegador",
+        ] {
+            assert_eq!(name(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_new_tab_goes_to_the_right_window() {
+        let window = |hwnd, app: &str| ForegroundWindow {
+            hwnd,
+            title: "Something".into(),
+            process: app.into(),
+            app: app.into(),
+            rect: Rect::default(),
+            vm: None,
+        };
+        let open = [
+            window(1, "WindowsTerminal.exe"),
+            window(2, "msedge.exe"),
+            window(3, "Chrome.exe"),
+        ];
+        let (chrome, edge, firefox) = (&BROWSERS[0], &BROWSERS[1], &BROWSERS[2]);
+        let goes = |asked, default, front: &ForegroundWindow| {
+            browser_window(asked, default, front, &open).map(|w| w.hwnd)
+        };
+        assert_eq!(goes(None, Some(chrome), &open[0]), Some(3));
+        assert_eq!(goes(None, None, &open[0]), Some(2));
+        assert_eq!(goes(None, Some(chrome), &open[1]), Some(2));
+        assert_eq!(goes(Some(edge), Some(chrome), &open[2]), Some(2));
+        assert_eq!(goes(Some(firefox), Some(chrome), &open[2]), None);
     }
 
     #[test]

@@ -2467,7 +2467,7 @@ fn pick_window<'a>(wanted: &str, others: &'a [ForegroundWindow]) -> Option<&'a F
 }
 
 /// Goes to a window that is already open (see `act::bring_to_front`) and returns it as it is now.
-fn switch_to(
+pub(crate) fn switch_to(
     to: &ForegroundWindow,
     blocked: Blocked,
     say: &Strings,

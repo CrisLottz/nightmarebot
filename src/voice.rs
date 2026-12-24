@@ -1007,7 +1007,7 @@ impl Assistant {
         // is answered by pointing. Just "hazlo" does what was shown last in this window.
         // "Next tab", "minimiza", "go back": at once, without the model.
         if (obey || mode == Mode::Do)
-            && let Some(done) = self.window_command(&text, lang, &window)
+            && let Some(done) = self.window_command(&text, lang, &window, flags)
         {
             return Ok(done);
         }
@@ -1455,10 +1455,22 @@ impl Assistant {
         text: &str,
         lang: Language,
         window: &ForegroundWindow,
+        flags: &Flags,
     ) -> Option<Outcome> {
         let asked = agent::do_prefix(text);
-        let command = window_commands::parse(asked.as_deref().unwrap_or(text))?;
+        let asked = asked.as_deref().unwrap_or(text);
         let started = Instant::now();
+        if let Some(browser) = window_commands::new_tab_in(asked) {
+            let front = self.new_tab_in(browser, lang, window, flags)?;
+            return Some(self.window_done(
+                window_commands::Command::NewTab,
+                text,
+                lang,
+                front.rect,
+                started,
+            ));
+        }
+        let command = window_commands::parse(asked)?;
         match window_commands::run(command, window) {
             Ok(true) => info!("window: {command:?} in {}", window.app),
             Ok(false) => {
@@ -1473,9 +1485,73 @@ impl Assistant {
                 return None;
             }
         }
+        Some(self.window_done(command, text, lang, window.rect, started))
+    }
+
+    /// Brings a browser to the front, or opens it, with a new tab. Its window; `None` when it did
+    /// not come, and the model takes the request.
+    fn new_tab_in(
+        &self,
+        browser: Option<&window_commands::Browser>,
+        lang: Language,
+        window: &ForegroundWindow,
+        flags: &Flags,
+    ) -> Option<ForegroundWindow> {
+        if window.vm.is_some() {
+            return None;
+        }
+        let say = strings::for_language(lang);
+        let (config, journal) = (&self.config, &self.journal);
+        // Nothing of the browser is read here.
+        let blocked = |w: &ForegroundWindow| off_limits(config, journal, say, true, w);
+        let default = window_commands::default_browser();
+        let open = uia::open_windows(64);
+        let done = match window_commands::browser_window(browser, default, window, &open) {
+            Some(to) => {
+                let front = if to.hwnd == window.hwnd {
+                    Ok(to.clone())
+                } else {
+                    agent::switch_to(to, &blocked, say)
+                };
+                front.and_then(|front| {
+                    window_commands::run(window_commands::Command::NewTab, &front)
+                        .map(|_| front)
+                        .map_err(|e| format!("{e:#}"))
+                })
+            }
+            // Just opened, it starts on a new tab.
+            None => {
+                let name = browser.or(default)?.name;
+                agent::open_app(name, "", window, flags, &blocked, say)
+            }
+        };
+        match done {
+            Ok(front) if window_commands::is_browser(&front) => {
+                info!("window: a new tab in {}", front.app);
+                Some(front)
+            }
+            Ok(front) => {
+                info!("window: {} came instead of the browser", front.app);
+                None
+            }
+            Err(why) => {
+                info!("window: no new tab: {}", logged::unquoted(&why));
+                None
+            }
+        }
+    }
+
+    fn window_done(
+        &self,
+        command: window_commands::Command,
+        text: &str,
+        lang: Language,
+        rect: Rect,
+        started: Instant,
+    ) -> Outcome {
         let reply = strings::for_language(lang).window_done[command as usize];
-        self.show(Status::Answer, reply, Some(window.rect));
-        Some(Outcome::Answered {
+        self.show(Status::Answer, reply, Some(rect));
+        Outcome::Answered {
             request: text.to_string(),
             language: lang,
             target: None,
@@ -1485,7 +1561,7 @@ impl Assistant {
             took: started.elapsed(),
             from_memory: false,
             correction: false,
-        })
+        }
     }
 
     /// Opens a player's search for a "play…" request, and turns shuffle on when it was asked

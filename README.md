@@ -332,7 +332,7 @@ The clock and the PC, the same way:
 
 **Routines.** "When I say work mode, open mail, chat and the browser" / "cuando diga modo trabajo, abre el correo, el chat y el navegador" keeps a routine, and "work mode" runs it from then on. One that only opens apps runs without the model; any other is done as if you had said it, behind the same [safety gate](#safety). "What routines do I have?" and "forget the routine work mode" do what they say. They live in `routines.md`, next to `config.toml`, one per line as `name: what to do`, so you can also write them by hand.
 
-Tabs and pages work in the browsers, File Explorer and Windows Terminal, whose shortcuts are known; in any other app, inside a VM for the window itself, or with more words in the request ("open a new tab and look for the weather"), the model does it. Closing is asked about first (see [Safety](#safety)).
+"Open a new tab in the browser" and "abre una pestaña nueva en Chrome" work from any other app: the browser comes to the front, or opens. Tabs and pages work in the browsers, File Explorer and Windows Terminal, whose shortcuts are known; in any other app, inside a VM for the window itself, or with more words in the request ("open a new tab and look for the weather"), the model does it. Closing is asked about first (see [Safety](#safety)).
 
 ## Settings
 

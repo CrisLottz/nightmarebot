@@ -9,6 +9,7 @@ What changed in Wayfinder, one entry per version, newest first. The commits and 
 
 ## Unreleased
 
+- "Open a new tab in the browser" and "abre una pestaña nueva en Chrome" work at once from any other app, instead of ending as done with no new tab (#263, closes #257).
 - "¿Cuánto falta para que tome agua?" / "how long until I drink water?" tells what is left of the timer for that, instead of asking the model, which knows of no timers (#262, closes #256).
 - A request dropped with Esc while a server was still loading no longer makes the next one fail at once with "did not become ready in 180 s" (#261, closes #255).
 - With **Say when there is a new version** on in the settings, Wayfinder asks GitHub once a day and offers a new version in its menu, downloaded only when picked and checked against its SHA-256 (#254, closes #142).

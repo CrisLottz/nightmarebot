@@ -1341,6 +1341,15 @@ impl Assistant {
         let command = timers::parse(asked.as_deref().unwrap_or(text))?;
         let say = strings::for_language(lang);
         let time = |t| timers::in_words(t, lang);
+        let tell = |left: Vec<(Duration, Option<String>)>| {
+            left.into_iter()
+                .map(|(t, what)| {
+                    let left = say.timer_left.replace("{time}", &time(t));
+                    what.map_or(left.clone(), |what| format!("{what}: {left}"))
+                })
+                .collect::<Vec<_>>()
+                .join(". ")
+        };
         let reply = match command {
             Command::Time => Ok(timers::time_in_words(Stamp::now(), lang)),
             Command::Date => Ok(timers::date_in_words(Stamp::now(), lang)),
@@ -1356,14 +1365,20 @@ impl Assistant {
             Command::Left => match timers::left() {
                 // It may be about something on the screen: "¿cuánto falta?" of a download.
                 Ok(left) if left.is_empty() => return None,
-                Ok(left) => Ok(left
-                    .into_iter()
-                    .map(|(t, what)| {
-                        let left = say.timer_left.replace("{time}", &time(t));
-                        what.map_or(left.clone(), |what| format!("{what}: {left}"))
-                    })
-                    .collect::<Vec<_>>()
-                    .join(". ")),
+                Ok(left) => Ok(tell(left)),
+                Err(e) => Err(e),
+            },
+            // Of no timer: a download on the screen, a holiday. The model answers.
+            Command::LeftUntil(asked) => match timers::left() {
+                Ok(mut left) => {
+                    left.retain(|(_, what)| {
+                        what.as_ref().is_some_and(|w| timers::is_about(&asked, w))
+                    });
+                    if left.is_empty() {
+                        return None;
+                    }
+                    Ok(tell(left))
+                }
                 Err(e) => Err(e),
             },
             Command::Cancel => timers::cancel().map(|n| {

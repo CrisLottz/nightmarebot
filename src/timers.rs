@@ -44,6 +44,9 @@ pub enum Command {
     },
     /// How much is left.
     Left,
+    /// How much is left until this, in plain words: a timer's, or something Wayfinder does not
+    /// know of.
+    LeftUntil(String),
     Cancel,
 }
 
@@ -127,6 +130,24 @@ const LEFT: &[&str] = &[
     "cuanto le falta al temporizador",
     "cuanto le queda al temporizador",
 ];
+/// Starts that ask how much is left until something, which comes next.
+const LEFT_UNTIL: &[&str] = &[
+    "how long until",
+    "how much time until",
+    "how much longer until",
+    "how long is left until",
+    "how long is left to",
+    "how long is left for",
+    "how much time is left until",
+    "how much time is left to",
+    "how much time is left for",
+    "cuanto falta para",
+    "cuanto me falta para",
+    "cuanto tiempo falta para",
+    "cuanto tiempo me falta para",
+    "cuanto queda para",
+    "cuanto tiempo queda para",
+];
 /// Starts that ask for a timer; how long comes next.
 const SET: &[&str] = &[
     "set a timer for",
@@ -184,6 +205,12 @@ pub fn parse(text: &str) -> Option<Command> {
     }
     if is(LEFT) {
         return Some(Command::Left);
+    }
+    if let Some(what) = LEFT_UNTIL
+        .iter()
+        .find_map(|l| said.strip_prefix(l).and_then(|rest| rest.strip_prefix(' ')))
+    {
+        return Some(Command::LeftUntil(what.to_string()));
     }
     let words: Vec<&str> = said
         .split_whitespace()
@@ -570,6 +597,33 @@ pub fn left() -> Result<Vec<(Duration, Option<String>)>> {
         .collect())
 }
 
+/// Whether a timer for `what` is the one asked about as `asked`: every word that counts is one of
+/// its own, however the verb ends ("tome agua" and "tomar agua").
+pub fn is_about(asked: &str, what: &str) -> bool {
+    const LITTLE: &[&str] = &[
+        "que", "tenga", "tengo", "los", "las", "una", "uno", "del", "for", "have", "need",
+        "should", "can", "and", "suene", "rings", "ring", "ends",
+    ];
+    let words = |text: &str| -> Vec<Vec<char>> {
+        apps::plain(text)
+            .split_whitespace()
+            .filter(|w| w.chars().count() > 2 && !LITTLE.contains(w) && !SMALL.contains(w))
+            .filter(|w| !TIMER.contains(w))
+            .map(|w| w.chars().collect())
+            .collect()
+    };
+    let what = words(what);
+    let asked = words(asked);
+    !asked.is_empty()
+        && asked.iter().all(|a| {
+            what.iter().any(|w| {
+                let shorter = a.len().min(w.len());
+                let start = shorter.saturating_sub(2).max(3);
+                a[..start] == w[..start] && a.len().abs_diff(w.len()) <= 4
+            })
+        })
+}
+
 /// Takes every timer out; how many there were.
 pub fn cancel() -> Result<usize> {
     Timers::open()?.change(|timers| std::mem::take(timers).len())
@@ -732,10 +786,39 @@ mod tests {
             "how do I lock the PC?",
             "cancel",
             "cancel the download",
-            "¿cuánto falta para que termine la descarga?",
         ] {
             assert_eq!(parse(other), None, "{other}");
         }
+    }
+
+    #[test]
+    fn a_timer_is_asked_about_by_what_it_is_for() {
+        let until = |text: &str| match parse(text) {
+            Some(Command::LeftUntil(what)) => what,
+            other => panic!("{text}: {other:?}"),
+        };
+        for (asked, what) in [
+            ("¿Cuánto falta para que tome agua?", "tomar agua"),
+            ("¿cuánto tiempo falta para tomar agua?", "tome agua"),
+            ("How long until I drink water?", "drink water"),
+            (
+                "¿cuánto falta para que saque la ropa?",
+                "saque la ropa de la secadora",
+            ),
+            ("how much time is left to call Ana?", "call Ana"),
+        ] {
+            assert!(is_about(&until(asked), what), "{asked}");
+        }
+        for asked in [
+            "¿cuánto falta para que termine la descarga?",
+            "¿cuánto falta para Navidad?",
+            "¿cuánto falta para que tome la medicina?",
+            "how long until the meeting?",
+        ] {
+            assert!(!is_about(&until(asked), "tomar agua"), "{asked}");
+        }
+        // The timer itself, with no word of its own.
+        assert_eq!(parse("¿cuánto falta para la alarma?"), Some(Command::Left));
     }
 
     #[test]

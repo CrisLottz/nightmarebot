@@ -323,7 +323,7 @@ The clock and the PC, the same way:
 |---|---|
 | "What time is it?", "¿qué día es hoy?" | Says it |
 | "Tell me in 10 minutes", "recuérdame en media hora que saque la ropa", "remind me to call Ana in an hour" | Rings and says it then, up to 24 hours later; a timer outlives a restart, and one that ended meanwhile rings at the next start |
-| "How much time is left?", "cancela el temporizador" | Tells what is left, or cancels every timer |
+| "How much time is left?", "¿cuánto falta para que saque la ropa?", "cancela el temporizador" | Tells what is left (of the timer for that), or cancels every timer |
 | "Lock the PC", "bloquea la compu" | Locks Windows |
 | "Dicta: nos vemos a las 5", "dictate" | Types your words where the keyboard is, or what you say next when you say only "dictate". It never presses Enter and never types into a password field |
 | "Repeat that", "¿qué dijiste?" | Says the last answer again, up to 10 minutes later |

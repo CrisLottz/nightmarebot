@@ -311,7 +311,9 @@ impl Server {
         let Some(started) = self.loading_since else {
             return Ok(true);
         };
-        while started.elapsed() < READY_TIMEOUT {
+        // Its health is looked at once however long ago it was started: a request dropped while it
+        // loaded leaves it to load on, and the next one may come much later.
+        loop {
             if cancel.load(Ordering::Relaxed) {
                 return Ok(false);
             }
@@ -346,6 +348,9 @@ impl Server {
                 );
                 self.loading_since = None;
                 return Ok(true);
+            }
+            if started.elapsed() >= READY_TIMEOUT {
+                break;
             }
             std::thread::sleep(Duration::from_millis(200));
         }
@@ -749,6 +754,24 @@ mod tests {
         assert!(server.is_running());
         drop(open);
         assert!(!server.is_running() && server.adopted.is_none());
+    }
+
+    #[test]
+    fn a_server_left_loading_long_ago_is_used() {
+        let long_ago = Instant::now().checked_sub(READY_TIMEOUT * 2);
+        let url = crate::stub::serve(|_, out| crate::stub::json(out, 200, "{}"));
+        let mut server = of_this_program(url.rsplit(':').next().unwrap().parse().unwrap());
+        server.adopted = Some(std::process::id());
+        server.loading_since = long_ago;
+        assert!(server.wait_ready(&AtomicBool::new(false)).unwrap());
+        assert!(server.is_ready());
+
+        // One that still does not answer is given up.
+        let url = crate::stub::serve(|_, out| crate::stub::json(out, 503, "{}"));
+        let mut server = of_this_program(url.rsplit(':').next().unwrap().parse().unwrap());
+        server.adopted = Some(std::process::id());
+        server.loading_since = long_ago;
+        assert!(long_ago.is_none() || server.wait_ready(&AtomicBool::new(false)).is_err());
     }
 
     #[test]

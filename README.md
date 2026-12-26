@@ -702,6 +702,28 @@ cargo test
 
 A pull request that changes what Wayfinder does adds a line under **Unreleased** in the changelog.
 
+## More projects
+
+<table>
+  <tr>
+    <td width="33%" valign="top">
+      <a href="https://github.com/CrisLottz/vaultscapes"><img src="https://raw.githubusercontent.com/CrisLottz/vaultscapes/main/docs/brand/vaultscapes_social_preview.jpg" alt="Vaultscapes"></a><br>
+      <a href="https://github.com/CrisLottz/vaultscapes"><b>Vaultscapes</b></a><br>
+      Your Obsidian vault as a galaxy, a brain or a synoptic chart.
+    </td>
+    <td width="33%" valign="top">
+      <a href="https://github.com/CrisLottz/herdr-dashboard"><img src="https://raw.githubusercontent.com/CrisLottz/herdr-dashboard/main/docs/brand/herdr-dashboard_social_preview.jpg" alt="herdr-dashboard"></a><br>
+      <a href="https://github.com/CrisLottz/herdr-dashboard"><b>herdr-dashboard</b></a><br>
+      A Herdr plugin: your agents, dev ports, worktrees and system stats, live.
+    </td>
+    <td width="33%" valign="top">
+      <a href="https://github.com/CrisLottz/app-walkthrough-skill"><img src="https://raw.githubusercontent.com/CrisLottz/app-walkthrough-skill/main/docs/brand/app-walkthrough-skill_social_preview.jpg" alt="App Walkthrough Skill"></a><br>
+      <a href="https://github.com/CrisLottz/app-walkthrough-skill"><b>App Walkthrough Skill</b></a><br>
+      Your AI agent records a narrated demo video of your web app.
+    </td>
+  </tr>
+</table>
+
 ## License
 
 MIT, except the built-in wake-word model `wake/wayfinder.json`, which is CC BY-NC-SA 4.0 (see [The wake word](#the-wake-word)). `vad/silero_vad_v6.onnx`, which tells speech from other sounds, is Silero VAD, also MIT ([its license](vad/LICENSE)).
